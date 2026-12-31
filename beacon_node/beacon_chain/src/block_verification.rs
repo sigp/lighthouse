@@ -82,7 +82,8 @@ use ssz::Encode;
 use ssz_derive::{Decode, Encode};
 use state_processing::per_block_processing::errors::IntoWithIndex;
 use state_processing::per_block_processing::{
-    process_operations::verify_operation_list_lengths, verify_execution_request_list_lengths,
+    process_operations::{validate_izar_attestation_counts, verify_operation_list_lengths},
+    verify_execution_request_list_lengths,
 };
 use state_processing::{
     AllCaches, BlockProcessingError, BlockSignatureStrategy, ConsensusContext,
@@ -494,6 +495,9 @@ impl std::fmt::Display for BlockError {
 impl From<BlockSignatureVerifierError> for BlockError {
     fn from(e: BlockSignatureVerifierError) -> Self {
         match e {
+            BlockSignatureVerifierError::SignatureInvalid => {
+                BlockError::InvalidSignature(InvalidSignature::Unknown)
+            }
             // Make a special distinction for `IncorrectBlockProposer` since it indicates an
             // invalid block, not an internal error.
             BlockSignatureVerifierError::IncorrectBlockProposer {
@@ -950,6 +954,11 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
                 .map_err(BlockError::PerBlockProcessingError)?;
         }
 
+        if block.fork_name_unchecked().izar_enabled() {
+            validate_izar_attestation_counts(block.message().body())
+                .map_err(BlockError::PerBlockProcessingError)?;
+        }
+
         // Do not gossip a block from a finalized slot.
         check_block_against_finalized_slot(block.message(), block_root, chain)?;
 
@@ -1062,7 +1071,30 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
         let expected_proposer = proposer.index;
         let fork = proposer.fork;
 
-        let signature_is_valid = {
+        let signature_is_valid = if block.fork_name_unchecked().izar_enabled() {
+            let mut parent = match opt_parent.take() {
+                Some(parent) => parent,
+                None => load_parent(block.clone(), chain)?.0,
+            };
+            let parent_state = cheap_state_advance_to_obtain_committees::<_, BlockError>(
+                &mut parent.pre_state,
+                parent.beacon_state_root,
+                block.slot(),
+                chain.builder_onboarding_cache.as_deref(),
+                &chain.spec,
+            )?;
+            let validator =
+                parent_state.get_validator_record(block.message().proposer_index() as usize)?;
+            let valid = block.verify_signature(
+                Some(block_root),
+                validator.pubkey_xmss()?,
+                &parent_state.fork(),
+                chain.genesis_validators_root,
+                &chain.spec,
+            )?;
+            opt_parent = Some(parent);
+            valid
+        } else {
             let pubkeys = chain.head_pubkeys();
             let pubkey = pubkeys
                 .get(block.message().proposer_index() as usize)

@@ -9,10 +9,11 @@ use tree_hash_derive::TreeHash;
 use xmss::XmssSignature;
 
 use crate::{
-    block::{BeaconBlockHeader, BlockPublicKey, signed_beacon_block::xmss_message},
+    block::{BeaconBlockHeader, BlockPublicKey},
     core::{ChainSpec, Domain, EthSpec, Hash256, SignedRoot},
     fork::{Fork, ForkName},
     state::BeaconStateError,
+    xmss_ext::xmss_message,
 };
 
 /// A signed header of a `BeaconBlock`.

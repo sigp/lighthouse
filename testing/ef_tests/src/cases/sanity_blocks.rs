@@ -70,7 +70,22 @@ impl<E: EthSpec> Case for SanityBlocks<E> {
     }
 
     fn result(&self, _case_index: usize, fork_name: ForkName) -> Result<(), Error> {
-        self.metadata.bls_setting.unwrap_or_default().check()?;
+        let bls_setting = self.metadata.bls_setting.unwrap_or_default();
+        bls_setting.check()?;
+        let (individual, bulk) =
+            if fork_name.izar_enabled() && matches!(bls_setting, BlsSetting::Ignored) {
+                // The reference disables XMSS for these fixtures. The VRF and operation checks
+                // still run, and the state roots are compared to the reference.
+                (
+                    BlockSignatureStrategy::VerifyRandao,
+                    BlockSignatureStrategy::VerifyRandao,
+                )
+            } else {
+                (
+                    BlockSignatureStrategy::VerifyIndividual,
+                    BlockSignatureStrategy::VerifyBulk,
+                )
+            };
 
         let blocks = match self
             .blocks
@@ -126,7 +141,7 @@ impl<E: EthSpec> Case for SanityBlocks<E> {
                 per_block_processing(
                     &mut indiv_state,
                     signed_block,
-                    BlockSignatureStrategy::VerifyIndividual,
+                    individual,
                     VerifyBlockRoot::True,
                     &mut ctxt,
                     spec,
@@ -136,7 +151,7 @@ impl<E: EthSpec> Case for SanityBlocks<E> {
                 per_block_processing(
                     &mut bulk_state,
                     signed_block,
-                    BlockSignatureStrategy::VerifyBulk,
+                    bulk,
                     VerifyBlockRoot::True,
                     &mut ctxt,
                     spec,

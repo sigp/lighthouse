@@ -48,7 +48,7 @@ fn operations_izar_randao() {
 
 #[test]
 fn operations_proposer_slashing() {
-    OperationsHandler::<Spec, ProposerSlashingBase>::default().run();
+    OperationsHandler::<Spec, ProposerSlashing>::default().run();
 }
 
 #[test]

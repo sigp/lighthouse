@@ -136,6 +136,7 @@ impl ResetPayloadStatuses {
 pub enum InvalidBlock {
     UnknownParent(Hash256),
     ParentPayloadNotVerified(Hash256),
+    AttesterSlashingsDisabled,
     FutureSlot {
         current_slot: Slot,
         block_slot: Slot,
@@ -807,6 +808,12 @@ where
             return Ok(());
         }
 
+        if block.body().fork_name().izar_enabled()
+            && block.epoch() >= spec.attester_slashings_disabled_epoch
+            && block.body().attester_slashings_len() != 0
+        {
+            return Err(Error::InvalidBlock(InvalidBlock::AttesterSlashingsDisabled));
+        }
         let head_root = if system_time_current_slot == self.fc_store.get_current_slot() {
             // Fork choice has already run for the current slot, so we can safely use the cached
             // head without recomputing it.

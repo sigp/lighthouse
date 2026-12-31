@@ -36,7 +36,7 @@ use types::{
     BeaconBlockBodyCapella, BeaconBlockBodyDeneb, BeaconBlockBodyElectra, BeaconBlockBodyFulu,
     BeaconState, BlindedPayload, BuilderDepositRequest, BuilderExitRequest,
     BuilderPqRegistrationRequest, ConsolidationRequest, Deposit, DepositRequest, ExecutionPayload,
-    ForkVersionDecode, FullPayload, PayloadAttestation, ProposerSlashingBase,
+    ForkVersionDecode, FullPayload, PayloadAttestation, ProposerSlashing,
     SignedBlsToExecutionChange, SignedExecutionPayloadBidBase, SignedExecutionPayloadEnvelope,
     SignedVoluntaryExit, SyncAggregate, ValidatorPqRegistrationRequest, WithdrawalRequest,
 };
@@ -152,7 +152,9 @@ impl<E: EthSpec> Operation<E> for Attestation<E> {
     }
 
     fn decode(path: &Path, fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
-        if fork_name < ForkName::Electra {
+        if fork_name.izar_enabled() {
+            Ok(Self::Izar(ssz_decode_file(path)?))
+        } else if fork_name < ForkName::Electra {
             Ok(Self::Base(ssz_decode_file(path)?))
         } else {
             Ok(Self::Electra(ssz_decode_file(path)?))
@@ -208,7 +210,9 @@ impl<E: EthSpec> Operation<E> for AttesterSlashing<E> {
     }
 
     fn decode(path: &Path, fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
-        if fork_name.gloas_enabled() {
+        if fork_name.izar_enabled() {
+            Ok(Self::Izar(ssz_decode_file(path)?))
+        } else if fork_name.gloas_enabled() {
             Ok(Self::Gloas(ssz_decode_file(path)?))
         } else if fork_name.electra_enabled() {
             Ok(Self::Electra(ssz_decode_file(path)?))
@@ -266,15 +270,19 @@ impl<E: EthSpec> Operation<E> for Deposit {
     }
 }
 
-impl<E: EthSpec> Operation<E> for ProposerSlashingBase {
+impl<E: EthSpec> Operation<E> for ProposerSlashing {
     type Error = BlockProcessingError;
 
     fn handler_name() -> String {
         "proposer_slashing".into()
     }
 
-    fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
-        ssz_decode_file(path)
+    fn decode(path: &Path, fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
+        if fork_name.izar_enabled() {
+            Ok(Self::Izar(ssz_decode_file(path)?))
+        } else {
+            Ok(Self::Base(ssz_decode_file(path)?))
+        }
     }
 
     fn apply_to(
@@ -287,7 +295,7 @@ impl<E: EthSpec> Operation<E> for ProposerSlashingBase {
         initialize_progressive_balances_cache(state, spec)?;
         process_proposer_slashings(
             state,
-            std::slice::from_ref(self),
+            [self.to_ref()],
             VerifySignatures::True,
             &mut ctxt,
             spec,

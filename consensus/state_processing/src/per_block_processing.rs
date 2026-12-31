@@ -134,6 +134,10 @@ pub fn per_block_processing<E: EthSpec, Payload: AbstractExecPayload<E>>(
         .fork_name(spec)
         .map_err(BlockProcessingError::InconsistentStateFork)?;
 
+    if fork_name.izar_enabled() {
+        process_operations::validate_izar_attestation_counts(block.body())?;
+    }
+
     // Process deferred execution requests from the parent's envelope.
     if fork_name.gloas_enabled() {
         process_parent_execution_payload(state, block, spec)?;
@@ -145,6 +149,7 @@ pub fn per_block_processing<E: EthSpec, Payload: AbstractExecPayload<E>>(
     state.build_slashings_cache()?;
 
     let verify_signatures = match block_signature_strategy {
+        BlockSignatureStrategy::VerifyBulk if fork_name.izar_enabled() => VerifySignatures::True,
         BlockSignatureStrategy::VerifyBulk => {
             // Verify all signatures in the block at once.
             block_verify!(
@@ -292,7 +297,9 @@ pub fn process_block_header<E: EthSpec>(
 
     // Verify proposer is not slashed
     verify!(
-        !state.get_validator(proposer_index as usize)?.slashed,
+        !state
+            .get_validator_record(proposer_index as usize)?
+            .slashed(),
         HeaderInvalid::ProposerSlashed(proposer_index)
     );
 
@@ -309,7 +316,22 @@ pub fn verify_block_signature<E: EthSpec, Payload: AbstractExecPayload<E>>(
     spec: &ChainSpec,
 ) -> Result<(), BlockOperationError<HeaderInvalid>> {
     let block_root = Some(ctxt.get_current_block_root(block)?);
-    let proposer_index = Some(ctxt.get_proposer_index(state, spec)?);
+    let index = ctxt.get_proposer_index(state, spec)?;
+    if state.fork_name_unchecked().izar_enabled() {
+        let proposer = state.get_validator_record(index as usize)?;
+        verify!(
+            block.verify_signature(
+                block_root,
+                proposer.pubkey_xmss()?,
+                &state.fork(),
+                state.genesis_validators_root(),
+                spec
+            )?,
+            HeaderInvalid::ProposalSignatureInvalid
+        );
+        return Ok(());
+    }
+    let proposer_index = Some(index);
     verify!(
         block_proposal_signature_set(
             state,
@@ -369,12 +391,7 @@ pub fn process_izar_randao<E: EthSpec>(
 ) -> Result<(), BlockProcessingError> {
     let slot = state.slot();
     let proposer = state.get_beacon_proposer_index(slot, spec)?;
-    let root = state.get_validator_record(proposer)?.vrf_root()?;
-    let proof: lean_vrf::VrfProof = std::array::from_fn(|index| proof[index].0);
-    block_verify!(
-        lean_vrf::verify_vrf_proof(&root.0, slot.as_u64(), &proof),
-        BlockProcessingError::RandaoSignatureInvalid
-    );
+    verify_izar_vrf(state, proposer, slot, proof)?;
 
     let epoch = state.current_epoch();
     let previous_mix = state.get_randao_mix(epoch)?;
@@ -382,10 +399,25 @@ pub fn process_izar_randao<E: EthSpec>(
     let (mix, remainder) = input.split_at_mut(32);
     let (secret, domain) = remainder.split_at_mut(40);
     mix.copy_from_slice(previous_mix.as_slice());
-    secret.copy_from_slice(&proof[0]);
+    secret.copy_from_slice(proof[0].as_slice());
     domain.copy_from_slice(&spec.get_domain_constant(Domain::Randao).to_le_bytes());
     let updated_mix = Hash256::from_slice(&ethereum_hashing::hash(&input));
     state.set_randao_mix(epoch, updated_mix)?;
+    Ok(())
+}
+
+fn verify_izar_vrf<E: EthSpec>(
+    state: &BeaconState<E>,
+    proposer: usize,
+    slot: Slot,
+    proof: &types::xmss_ext::VrfProof,
+) -> Result<(), BlockProcessingError> {
+    let root = state.get_validator_record(proposer)?.vrf_root()?;
+    let proof: lean_vrf::VrfProof = std::array::from_fn(|index| proof[index].0);
+    block_verify!(
+        lean_vrf::verify_vrf_proof(&root.0, slot.as_u64(), &proof),
+        BlockProcessingError::RandaoSignatureInvalid
+    );
     Ok(())
 }
 
@@ -977,6 +1009,40 @@ pub fn settle_builder_payment<E: EthSpec>(
     Ok(())
 }
 
+fn verify_izar_bid_signature<E: EthSpec>(
+    state: &BeaconState<E>,
+    signed_bid: SignedExecutionPayloadBidRef<'_, E>,
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    let bid = signed_bid.message();
+    if bid.builder_index == BUILDER_INDEX_SELF_BUILD {
+        block_verify!(
+            signed_bid.has_self_build_signature(),
+            ExecutionPayloadBidInvalid::BadSignature.into()
+        );
+        return Ok(());
+    }
+
+    let builder = state.get_builder_record(bid.builder_index)?;
+    let (BuilderRecordRef::Izar(builder), BlockSignatureRef::Xmss(signature)) =
+        (builder, signed_bid.signature())
+    else {
+        return Err(ExecutionPayloadBidInvalid::BadSignature.into());
+    };
+    let domain = spec.get_domain(
+        bid.epoch(),
+        Domain::BeaconBuilder,
+        &state.fork(),
+        state.genesis_validators_root(),
+    );
+    let message = types::xmss_ext::xmss_message(bid.signing_root(domain));
+    block_verify!(
+        xmss::verify(&builder.pubkey, &message, signature),
+        ExecutionPayloadBidInvalid::BadSignature.into()
+    );
+    Ok(())
+}
+
 pub fn process_execution_payload_bid<E: EthSpec>(
     state: &mut BeaconState<E>,
     signed_bid: SignedExecutionPayloadBidRef<'_, E>,
@@ -999,7 +1065,7 @@ pub fn process_execution_payload_bid<E: EthSpec>(
             ExecutionPayloadBidInvalid::BadSignature.into()
         );
     } else {
-        let builder = state.get_builder(builder_index)?;
+        let builder = state.get_builder_record(builder_index)?;
 
         // Verify that the builder is active
         block_verify!(
@@ -1009,10 +1075,10 @@ pub fn process_execution_payload_bid<E: EthSpec>(
 
         // Verify that the builder is a payload builder
         block_verify!(
-            builder.version == PAYLOAD_BUILDER_VERSION,
+            builder.version() == PAYLOAD_BUILDER_VERSION,
             ExecutionPayloadBidInvalid::InvalidBuilderVersion {
                 builder_index,
-                version: builder.version,
+                version: builder.version(),
             }
             .into()
         );
@@ -1022,13 +1088,15 @@ pub fn process_execution_payload_bid<E: EthSpec>(
             state.can_builder_cover_bid(builder_index, amount, spec)?,
             ExecutionPayloadBidInvalid::InsufficientBalance {
                 builder_index,
-                builder_balance: builder.balance,
+                builder_balance: builder.balance(),
                 bid_value: amount,
             }
             .into()
         );
 
-        if verify_signatures.is_true() {
+        if verify_signatures.is_true() && state.fork_name_unchecked().izar_enabled() {
+            verify_izar_bid_signature(state, signed_bid, spec)?;
+        } else if verify_signatures.is_true() {
             block_verify!(
                 // We know this is NOT a self-build, so there MUST be a signature set (func does not
                 // return None).

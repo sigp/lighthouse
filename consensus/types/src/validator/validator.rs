@@ -212,6 +212,19 @@ impl ValidatorRecordRef<'_> {
 }
 
 impl ValidatorRecordRefMut<'_> {
+    pub fn mark_slashed(&mut self, withdrawable_epoch: Epoch) {
+        match self {
+            Self::Base(validator) => {
+                validator.slashed = true;
+                validator.withdrawable_epoch = withdrawable_epoch;
+            }
+            Self::Izar(validator) => {
+                validator.slashed = true;
+                validator.withdrawable_epoch = withdrawable_epoch;
+            }
+        }
+    }
+
     pub fn set_exit_epochs(&mut self, exit_epoch: Epoch, withdrawable_epoch: Epoch) {
         match self {
             Self::Base(v) => {

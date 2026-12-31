@@ -1,5 +1,6 @@
 use std::{fmt, sync::Arc};
 
+use crate::xmss_ext::xmss_message;
 use bls::{PublicKey, SecretKey, Signature};
 use context_deserialize::ContextDeserialize;
 use educe::Educe;
@@ -12,10 +13,7 @@ use superstruct::superstruct;
 use tracing::instrument;
 use tree_hash::TreeHash;
 use tree_hash_derive::TreeHash;
-use xmss::{
-    LeafIndex, XMSS_MESSAGE_BYTES_LEN, XMSS_SIGNATURE_BYTES_LEN, XmssPublicKey, XmssSecretKey,
-    XmssSignature,
-};
+use xmss::{LeafIndex, XMSS_SIGNATURE_BYTES_LEN, XmssPublicKey, XmssSecretKey, XmssSignature};
 
 use crate::{
     ExecutionBlockHash,
@@ -123,15 +121,6 @@ impl<'a> From<&'a XmssPublicKey> for BlockPublicKey<'a> {
     fn from(public_key: &'a XmssPublicKey) -> Self {
         BlockPublicKey::Xmss(public_key)
     }
-}
-
-/// The spec pads the signing root with zeros to the length of an XMSS message.
-pub(super) fn xmss_message(signing_root: Hash256) -> [u8; XMSS_MESSAGE_BYTES_LEN] {
-    let mut message = [0; XMSS_MESSAGE_BYTES_LEN];
-    for (byte, root_byte) in message.iter_mut().zip(signing_root) {
-        *byte = root_byte;
-    }
-    message
 }
 
 /// A key that signs blocks: a BLS key, or an XMSS key and the leaf to use from Izar on.

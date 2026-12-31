@@ -28,6 +28,11 @@ pub fn process_operations<E: EthSpec, Payload: AbstractExecPayload<E>>(
         verify_operation_list_lengths(block_body)?;
     }
 
+    let izar = state.fork_name_unchecked().izar_enabled();
+    if izar {
+        validate_izar_attestation_counts(block_body)?;
+    }
+
     process_proposer_slashings(
         state,
         block_body.proposer_slashings(),
@@ -50,6 +55,30 @@ pub fn process_operations<E: EthSpec, Payload: AbstractExecPayload<E>>(
         ctxt,
         spec,
     )?;
+    if izar {
+        let mut orbit_signature_count = 0;
+        for attestation in block_body.attestations() {
+            let epoch = attestation.data().target.epoch;
+            let orbit = &state.get_attesting_set(epoch)?.orbit;
+            let indexed = ctxt
+                .get_indexed_attestation(state, attestation)
+                .map_err(|error| error.into_with_index(0))?;
+            orbit_signature_count += indexed
+                .attesting_indices_iter()
+                .filter(|index| orbit.binary_search(index).is_ok())
+                .count();
+        }
+        let max = E::MaxOrbitAttestationSignaturesPerBlock::to_usize();
+        block_verify!(
+            orbit_signature_count <= max,
+            BlockProcessingError::OperationListTooLong {
+                kind: "orbit_attestation_signatures",
+                length: orbit_signature_count,
+                max,
+            }
+        );
+        return Ok(());
+    }
     if !state.fork_name_unchecked().heze_enabled() {
         process_deposits(state, block_body.deposits(), spec)?;
     }
@@ -99,6 +128,12 @@ pub fn process_operations<E: EthSpec, Payload: AbstractExecPayload<E>>(
 pub fn verify_operation_list_lengths<E: EthSpec, Payload: AbstractExecPayload<E>>(
     block_body: BeaconBlockBodyRef<E, Payload>,
 ) -> Result<(), BlockProcessingError> {
+    let izar = block_body.fork_name().izar_enabled();
+    let max_attestations = if izar {
+        E::MaxAttestationsIzar::to_usize()
+    } else {
+        E::MaxAttestationsElectra::to_usize()
+    };
     let checks: [(&str, usize, usize); 7] = [
         (
             "proposer_slashings",
@@ -113,13 +148,16 @@ pub fn verify_operation_list_lengths<E: EthSpec, Payload: AbstractExecPayload<E>
         (
             "attestations",
             block_body.attestations_len(),
-            E::MaxAttestationsElectra::to_usize(),
+            max_attestations,
         ),
         // Legacy deposits are no longer processed: `assert len(body.deposits) == 0`.
         ("deposits", block_body.deposits().len(), 0),
         (
             "voluntary_exits",
-            block_body.voluntary_exits()?.len(),
+            block_body
+                .voluntary_exits()
+                .map(|exits| exits.len())
+                .unwrap_or(0),
             E::MaxVoluntaryExits::to_usize(),
         ),
         (
@@ -147,6 +185,40 @@ pub fn verify_operation_list_lengths<E: EthSpec, Payload: AbstractExecPayload<E>
         );
     }
 
+    Ok(())
+}
+
+/// Check Izar attestation signature counts before doing shuffle or signature work.
+pub fn validate_izar_attestation_counts<E: EthSpec, Payload: AbstractExecPayload<E>>(
+    body: BeaconBlockBodyRef<'_, E, Payload>,
+) -> Result<(), BlockProcessingError> {
+    let mut count = 0;
+    for (index, attestation) in body.attestations().enumerate() {
+        let participants = attestation.num_set_aggregation_bits();
+        let AttestationSignatureRef::Xmss(signatures) = attestation.signature() else {
+            return Err(BlockProcessingError::IncorrectStateType);
+        };
+        block_verify!(
+            signatures.len() == participants,
+            BlockProcessingError::IndexedAttestationInvalid {
+                index,
+                reason: super::errors::IndexedAttestationInvalid::SignatureCountMismatch {
+                    indices: participants,
+                    signatures: signatures.len(),
+                },
+            }
+        );
+        count += participants;
+    }
+    let max = E::MaxAttestationSignaturesPerBlock::to_usize();
+    block_verify!(
+        count <= max,
+        BlockProcessingError::OperationListTooLong {
+            kind: "attestation_signatures",
+            length: count,
+            max,
+        }
+    );
     Ok(())
 }
 
@@ -362,6 +434,12 @@ pub mod gloas {
 
         // Matching roots, participation flag indices
         let data = attestation.data();
+        let izar = state.fork_name_unchecked().izar_enabled();
+        let weights = if izar {
+            types::consts::izar::PARTICIPATION_FLAG_WEIGHTS_IZAR
+        } else {
+            PARTICIPATION_FLAG_WEIGHTS
+        };
         let inclusion_delay = state.slot().safe_sub(data.slot)?.as_u64();
         let participation_flag_indices = get_attestation_participation_flag_indices(
             state,
@@ -400,6 +478,15 @@ pub mod gloas {
 
             let validator_effective_balance = state.epoch_cache().get_effective_balance(index)?;
             let validator_slashed = state.slashings_cache().is_slashed(index);
+            let mut base_reward = state.get_base_reward(index)?;
+            if izar {
+                let set = state.get_attesting_set(data.target.epoch)?;
+                if set.orbit.binary_search(&(index as u64)).is_ok() {
+                    base_reward = base_reward
+                        .safe_mul(set.orbit_candidate_count)?
+                        .safe_div(set.orbit.len() as u64)?;
+                }
+            }
 
             // [New in Gloas:EIP7732]
             let had_no_participation = state
@@ -412,7 +499,7 @@ pub mod gloas {
             // [New in Gloas:EIP7732]
             let mut will_set_new_flag = false;
 
-            for (flag_index, &weight) in PARTICIPATION_FLAG_WEIGHTS.iter().enumerate() {
+            for (flag_index, &weight) in weights.iter().enumerate() {
                 let mut epoch_participation = state.get_epoch_participation_mut(
                     data.target.epoch,
                     previous_epoch,
@@ -426,8 +513,7 @@ pub mod gloas {
 
                     if !validator_participation.has_flag(flag_index)? {
                         validator_participation.add_flag(flag_index)?;
-                        proposer_reward_numerator
-                            .safe_add_assign(state.get_base_reward(index)?.safe_mul(weight)?)?;
+                        proposer_reward_numerator.safe_add_assign(base_reward.safe_mul(weight)?)?;
                         will_set_new_flag = true;
 
                         update_progressive_balances_on_attestation(

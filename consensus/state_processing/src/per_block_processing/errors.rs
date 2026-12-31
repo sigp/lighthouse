@@ -439,7 +439,9 @@ pub enum IndexedAttestationInvalid {
     BadValidatorIndicesOrdering(usize),
     /// The validator index is unknown. One cannot slash one who does not exist.
     UnknownValidator(u64),
-    /// The indexed attestation aggregate signature was not valid.
+    /// Izar requires one signature for every participant.
+    SignatureCountMismatch { indices: usize, signatures: usize },
+    /// The indexed attestation signature was not valid.
     BadSignature,
     /// There was an error whilst attempting to get a set of signatures. The signatures may have
     /// been invalid or an internal error occurred.

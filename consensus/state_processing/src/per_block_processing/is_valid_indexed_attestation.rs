@@ -50,6 +50,38 @@ pub fn is_valid_indexed_attestation<E: EthSpec>(
     };
     check_sorted(&indices)?;
 
+    if let AttestationSignatureRef::Xmss(signatures) = indexed_attestation.signature() {
+        verify!(
+            signatures.len() == indices.len(),
+            Invalid::SignatureCountMismatch {
+                indices: indices.len(),
+                signatures: signatures.len()
+            }
+        );
+        if verify_signatures.is_true() {
+            let data = indexed_attestation.data();
+            let domain = spec.get_domain(
+                data.target.epoch,
+                Domain::BeaconAttester,
+                &state.fork(),
+                state.genesis_validators_root(),
+            );
+            let message = types::xmss_ext::xmss_message(data.signing_root(domain));
+            for (&index, signature) in indices.iter().zip(signatures.iter()) {
+                let validator = state.get_validator_record(index as usize)?;
+                verify!(
+                    xmss::verify(validator.pubkey_xmss()?, &message, signature),
+                    Invalid::BadSignature
+                );
+            }
+        }
+        return Ok(());
+    }
+    verify!(
+        !state.fork_name_unchecked().izar_enabled(),
+        Invalid::BadSignature
+    );
+
     if verify_signatures.is_true() {
         verify!(
             indexed_attestation_signature_set(

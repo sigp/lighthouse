@@ -628,10 +628,10 @@ impl<E: EthSpec + TypeName> Handler for SanityBlocksHandler<E> {
         "blocks".into()
     }
 
-    fn is_enabled_for_fork(&self, _fork_name: ForkName) -> bool {
-        // NOTE: v1.1.0-beta.4 doesn't mark the historical blocks test as requiring real crypto, so
-        // only run these tests with real crypto for now.
-        cfg!(not(feature = "fake_crypto"))
+    fn is_enabled_for_fork(&self, fork_name: ForkName) -> bool {
+        // Older fixtures did not always declare their signature requirements. Izar cases
+        // declare them explicitly and can be split across both crypto profiles.
+        fork_name.izar_enabled() || cfg!(not(feature = "fake_crypto"))
     }
 }
 

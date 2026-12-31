@@ -4,7 +4,7 @@ use super::signature_sets::{Error as SignatureSetError, *};
 use crate::per_block_processing::errors::{
     AttestationInvalid, BlockOperationError, PayloadAttestationInvalid,
 };
-use crate::{ConsensusContext, ContextError};
+use crate::{ConsensusContext, ContextError, VerifySignatures};
 use bls::{PublicKey, PublicKeyBytes, SignatureSet, verify_signature_sets};
 use std::borrow::Cow;
 use types::{
@@ -172,6 +172,10 @@ where
     ) -> Result<()> {
         let verified_proposer_index =
             Some(ctxt.get_proposer_index_from_epoch_state(self.state, self.spec)?);
+        if block.fork_name_unchecked().izar_enabled() {
+            let proposer = verified_proposer_index.ok_or(Error::SignatureInvalid)?;
+            return self.verify_izar_body_signatures(block, proposer as usize, ctxt);
+        }
         self.include_randao_reveal(block, verified_proposer_index)?;
         self.include_proposer_slashings(block)?;
         self.include_attester_slashings(block)?;
@@ -186,6 +190,59 @@ where
         Ok(())
     }
 
+    fn verify_izar_body_signatures<Payload: AbstractExecPayload<E>>(
+        &self,
+        block: &'a SignedBeaconBlock<E, Payload>,
+        proposer: usize,
+        ctxt: &mut ConsensusContext<E>,
+    ) -> Result<()> {
+        let body = block.message().body();
+        super::process_operations::validate_izar_attestation_counts(body)
+            .map_err(|_| Error::SignatureInvalid)?;
+        super::verify_izar_vrf(
+            self.state,
+            proposer,
+            block.slot(),
+            body.randao_reveal_izar()?,
+        )
+        .map_err(|_| Error::SignatureInvalid)?;
+        for slashing in body.proposer_slashings() {
+            super::verify_proposer_slashing(
+                slashing,
+                self.state,
+                VerifySignatures::True,
+                self.spec,
+            )
+            .map_err(|_| Error::SignatureInvalid)?;
+        }
+        for slashing in body.attester_slashings() {
+            super::verify_attester_slashing(
+                self.state,
+                slashing,
+                VerifySignatures::True,
+                self.spec,
+            )
+            .map_err(|_| Error::SignatureInvalid)?;
+        }
+        for attestation in body.attestations() {
+            let indexed = ctxt.get_indexed_attestation(self.state, attestation)?;
+            super::is_valid_indexed_attestation(
+                self.state,
+                indexed,
+                VerifySignatures::True,
+                self.spec,
+            )
+            .map_err(|_| Error::SignatureInvalid)?;
+        }
+        super::verify_izar_bid_signature(
+            self.state,
+            body.signed_execution_payload_bid()?,
+            self.spec,
+        )
+        .map_err(|_| Error::SignatureInvalid)?;
+        Ok(())
+    }
+
     /// Includes the block signature for `self.block` for verification.
     pub fn include_block_proposal<Payload: AbstractExecPayload<E>>(
         &mut self,
@@ -193,6 +250,29 @@ where
         block_root: Option<Hash256>,
         verified_proposer_index: Option<u64>,
     ) -> Result<()> {
+        if block.fork_name_unchecked().izar_enabled() {
+            let proposer = block.message().proposer_index();
+            if let Some(expected) = verified_proposer_index
+                && proposer != expected
+            {
+                return Err(Error::IncorrectBlockProposer {
+                    block: proposer,
+                    local_shuffling: expected,
+                });
+            }
+            let validator = self.state.get_validator_record(proposer as usize)?;
+            if block.verify_signature(
+                block_root,
+                validator.pubkey_xmss()?,
+                &self.state.fork(),
+                self.state.genesis_validators_root(),
+                self.spec,
+            )? {
+                return Ok(());
+            }
+            return Err(Error::SignatureInvalid);
+        }
+
         let set = block_proposal_signature_set(
             self.state,
             self.get_pubkey.clone(),
@@ -456,6 +536,6 @@ impl<'a> ParallelSignatureSets<'a> {
     /// this function is already parallelized.
     #[must_use]
     pub fn verify(self) -> bool {
-        verify_signature_sets(self.sets.iter())
+        self.sets.is_empty() || verify_signature_sets(self.sets.iter())
     }
 }
