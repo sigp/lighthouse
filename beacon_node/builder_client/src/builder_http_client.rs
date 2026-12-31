@@ -8,15 +8,13 @@ use eth2::types::{
     ForkVersionDecode, ForkVersionedResponse, Hash256, SignedBeaconBlock,
     SignedExecutionPayloadBid, SignedRequestAuth, Slot,
 };
-use eth2::{
-    CONSENSUS_VERSION_HEADER, CONTENT_TYPE_HEADER, JSON_CONTENT_TYPE_HEADER,
-    SSZ_CONTENT_TYPE_HEADER,
-};
-use reqwest::header::{ACCEPT, HeaderMap, HeaderName, HeaderValue};
-use reqwest::{StatusCode, Url};
+use eth2::{CONSENSUS_VERSION_HEADER, SSZ_CONTENT_TYPE_HEADER};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::{RequestBuilder, Response, StatusCode, Url};
 use sensitive_url::SensitiveUrl;
+use serde::Serialize;
 use ssz::Encode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::warn;
 
 /// Default bid request timeout, the spec's `BUILDER_PROPOSAL_DELAY_TOLERANCE`.
@@ -55,13 +53,19 @@ pub(crate) fn bid_url(
     Some(url)
 }
 
+enum BuilderPost {
+    Bid(Duration),
+    Preferences,
+    SignedBlock,
+}
+
 /// A client for the Gloas (ePBS) Builder API.
 ///
 /// This client is **not** bound to a single builder URL and holds **no** per-connection state:
 /// every request takes the target `builder_url` as a parameter, so one instance can fan out to any
-/// number of builders. SSZ negotiation is done per-request rather than cached, because in Gloas the
-/// bid request and the signed-block submission are separated by a full VC round-trip
-/// (produce -> sign -> publish) and so cannot share instance state.
+/// number of builders. POST requests prefer SSZ unless disabled, with one JSON retry if the
+/// builder returns HTTP 415. This lets signed-block submission negotiate independently of the bid
+/// request, across the VC round-trip (produce -> sign -> publish).
 #[derive(Clone)]
 pub struct BuilderHttpClient {
     client: reqwest::Client,
@@ -93,6 +97,55 @@ impl BuilderHttpClient {
 
     pub fn get_user_agent(&self) -> &str {
         &self.user_agent
+    }
+
+    async fn post_ssz_with_json_fallback<T: Encode + Serialize>(
+        &self,
+        endpoint: BuilderPost,
+        url: Url,
+        fork: ForkName,
+        body: &T,
+    ) -> Result<Response, reqwest::Error> {
+        let submit_timeout = Duration::from_millis(DEFAULT_SUBMIT_TIMEOUT_MILLIS);
+        let (client, timeout) = match endpoint {
+            BuilderPost::Bid(timeout) => (&self.client, timeout),
+            BuilderPost::Preferences => (&self.client, submit_timeout),
+            BuilderPost::SignedBlock => (&self.no_redirect_client, submit_timeout),
+        };
+        let post = || {
+            client
+                .post(url.clone())
+                .header(CONSENSUS_VERSION_HEADER, fork.to_string())
+        };
+        let send = |request: RequestBuilder, remaining| {
+            let request = match endpoint {
+                BuilderPost::Bid(_) => {
+                    request.headers(self.compute_get_execution_payload_bid_headers(remaining))
+                }
+                _ => request,
+            };
+            request.timeout(remaining).send()
+        };
+
+        if self.disable_ssz {
+            return send(post().json(body), timeout).await;
+        }
+        let request = post()
+            .header(CONTENT_TYPE, SSZ_CONTENT_TYPE_HEADER)
+            .body(body.as_ssz_bytes());
+        let started = Instant::now();
+        let response = send(request, timeout).await?;
+        if response.status() != StatusCode::UNSUPPORTED_MEDIA_TYPE || started.elapsed() >= timeout {
+            return Ok(response);
+        }
+
+        let retry = post().json(body);
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Ok(response);
+        }
+        drop(response);
+        send(retry, remaining).await
     }
 
     /// Build the HTTP headers sent with a `getExecutionPayloadBid` request.
@@ -150,12 +203,12 @@ impl BuilderHttpClient {
     /// Request a bid from a single builder. Returns `Ok(None)` if the builder has no bid available
     /// (HTTP 204).
     ///
-    /// `timeout` bounds the whole request and is sent to the builder as `X-Timeout-Ms`.
+    /// `timeout` bounds both attempts and is sent to the builder as `X-Timeout-Ms`. A retry
+    /// carries the remaining budget and a fresh `Date-Milliseconds` timestamp.
     ///
     /// The `SignedRequestAuth` body is required by the builder spec (a builder returns 400 if it
     /// is missing), and `RequestAuth` is fork-versioned, so the `Eth-Consensus-Version` header is
-    /// required too. The body is small and always sent as JSON; SSZ is only negotiated for the
-    /// (larger) response via the `Accept` header, and the response is decoded according to its
+    /// required too. The response is negotiated via `Accept` and decoded according to its
     /// `Content-Type`.
     #[allow(clippy::too_many_arguments)]
     pub async fn get_execution_payload_bid<E: EthSpec>(
@@ -179,18 +232,15 @@ impl BuilderHttpClient {
         )
         .ok_or_else(|| Error::InvalidUrl(builder_url.clone()))?;
 
-        let headers = self.compute_get_execution_payload_bid_headers(timeout);
-        // The auth body is tiny; always send it as JSON. SSZ-encoding it buys nothing and avoids
-        // having to probe the builder's SSZ request-ingest support.
-        let request = self
-            .client
-            .post(path)
-            .timeout(timeout)
-            .headers(headers)
-            .header(CONSENSUS_VERSION_HEADER, fork_name.to_string())
-            .json(signed_request_auth);
-
-        let response = ok_or_error(request.send().await.map_err(Error::from)?).await?;
+        let response = self
+            .post_ssz_with_json_fallback(
+                BuilderPost::Bid(timeout),
+                path,
+                fork_name,
+                signed_request_auth,
+            )
+            .await?;
+        let response = ok_or_error(response).await?;
 
         if response.status() == StatusCode::NO_CONTENT {
             return Ok(None);
@@ -229,7 +279,7 @@ impl BuilderHttpClient {
     /// arrives). Success is HTTP 202.
     ///
     /// `BuilderPreferencesRequest` is fork-versioned, so `fork_name` is sent as the required
-    /// `Eth-Consensus-Version` header (builder-specs #165); the body is small and sent as JSON.
+    /// `Eth-Consensus-Version` header (builder-specs #165).
     pub async fn submit_builder_preferences(
         &self,
         builder_url: &SensitiveUrl,
@@ -247,15 +297,10 @@ impl BuilderHttpClient {
             .push("builder_preferences")
             .push(proposer_pubkey.as_hex_string().as_str());
 
-        let timeout = Duration::from_millis(DEFAULT_SUBMIT_TIMEOUT_MILLIS);
-        let request = self
-            .client
-            .post(path)
-            .timeout(timeout)
-            .header(CONSENSUS_VERSION_HEADER, fork_name.to_string())
-            .json(preferences);
-
-        let response = success_or_error(request.send().await.map_err(Error::from)?).await?;
+        let response = self
+            .post_ssz_with_json_fallback(BuilderPost::Preferences, path, fork_name, preferences)
+            .await?;
+        let response = success_or_error(response).await?;
 
         if response.status() == StatusCode::ACCEPTED {
             Ok(())
@@ -270,17 +315,12 @@ impl BuilderHttpClient {
     /// Submit the signed Gloas beacon block to the builder that won selection. On success (HTTP
     /// 202) the builder becomes responsible for publishing the execution payload envelope.
     ///
-    /// `ssz_request` selects the request-body encoding: SSZ when `true` and the client has SSZ
-    /// enabled, otherwise JSON.
-    ///
     /// Sent via [`Self::no_redirect_client`]: `builder_url` is wire input (`Eth-Builder-Url`), and
-    /// the spec forbids following redirects on this request. A redirect response surfaces as
-    /// [`Error::StatusCode`] like any other non-202.
+    /// the spec forbids following redirects on this request. A redirect response is an error.
     pub async fn submit_signed_beacon_block<E: EthSpec>(
         &self,
         builder_url: &SensitiveUrl,
         block: &SignedBeaconBlock<E>,
-        ssz_request: bool,
     ) -> Result<(), Error> {
         let mut path = builder_url.expose_full().clone();
 
@@ -291,39 +331,15 @@ impl BuilderHttpClient {
             .push("builder")
             .push("beacon_blocks");
 
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            CONSENSUS_VERSION_HEADER,
-            HeaderValue::from_str(&block.fork_name_unchecked().to_string())
-                .map_err(|e| Error::InvalidHeaders(format!("{}", e)))?,
-        );
-
-        let timeout = Duration::from_millis(DEFAULT_SUBMIT_TIMEOUT_MILLIS);
-        let request = if ssz_request && !self.disable_ssz {
-            headers.insert(
-                CONTENT_TYPE_HEADER,
-                HeaderValue::from_str(SSZ_CONTENT_TYPE_HEADER)
-                    .map_err(|e| Error::InvalidHeaders(format!("{}", e)))?,
-            );
-            self.no_redirect_client
-                .post(path)
-                .timeout(timeout)
-                .headers(headers)
-                .body(block.as_ssz_bytes())
-        } else {
-            headers.insert(
-                CONTENT_TYPE_HEADER,
-                HeaderValue::from_str(JSON_CONTENT_TYPE_HEADER)
-                    .map_err(|e| Error::InvalidHeaders(format!("{}", e)))?,
-            );
-            self.no_redirect_client
-                .post(path)
-                .timeout(timeout)
-                .headers(headers)
-                .json(block)
-        };
-
-        let response = success_or_error(request.send().await.map_err(Error::from)?).await?;
+        let response = self
+            .post_ssz_with_json_fallback(
+                BuilderPost::SignedBlock,
+                path,
+                block.fork_name_unchecked(),
+                block,
+            )
+            .await?;
+        let response = success_or_error(response).await?;
 
         if response.status() == StatusCode::ACCEPTED {
             Ok(())
@@ -340,8 +356,11 @@ mod tests {
     use arbitrary::Arbitrary;
     use eth2::types::beacon_response::EmptyMetadata;
     use eth2::types::{ForkName, SignedExecutionPayloadBid, SignedExecutionPayloadBidBase, Spec};
+    use eth2::{CONTENT_TYPE_HEADER, JSON_CONTENT_TYPE_HEADER, SSZ_CONTENT_TYPE_HEADER};
     use mockito::{Matcher, Server, ServerGuard};
     use std::str::FromStr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     type E = Spec;
 
@@ -389,16 +408,17 @@ mod tests {
     }
 
     async fn request_bid(server: &ServerGuard) -> Option<SignedExecutionPayloadBid<E>> {
-        request_bid_with(&builder_url(server), DEFAULT_BID_TIMEOUT)
+        request_bid_with(&client_for(), &builder_url(server), DEFAULT_BID_TIMEOUT)
             .await
             .expect("bid request should succeed")
     }
 
     async fn request_bid_with(
+        client: &BuilderHttpClient,
         url: &SensitiveUrl,
         timeout: Duration,
     ) -> Result<Option<SignedExecutionPayloadBid<E>>, Error> {
-        client_for()
+        client
             .get_execution_payload_bid::<E>(
                 url,
                 Slot::new(1),
@@ -429,33 +449,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn submit_builder_preferences_accepted() {
-        use arbitrary::Arbitrary;
-        let mut server = Server::new_async().await;
-        server
-            .mock(
-                "POST",
-                Matcher::Regex(r"^/eth/v1/builder/builder_preferences/.+$".to_string()),
-            )
-            .with_status(202)
-            .create();
-
+    async fn submit_builder_preferences_uses_json_after_415_or_when_disabled() {
         let mut u = types::test_utils::test_unstructured();
         let preferences = BuilderPreferencesRequest::arbitrary(&mut u).unwrap();
 
-        client_for()
-            .submit_builder_preferences(
-                &builder_url(&server),
-                &PublicKeyBytes::empty(),
-                &preferences,
-                ForkName::Gloas,
-            )
-            .await
-            .expect("preferences should be accepted");
+        for disable_ssz in [false, true] {
+            let mut server = Server::new_async().await;
+            let path = format!(
+                "/eth/v1/builder/builder_preferences/{}",
+                PublicKeyBytes::empty().as_hex_string()
+            );
+            let ssz = server
+                .mock("POST", path.as_str())
+                .match_header(CONSENSUS_VERSION_HEADER, "gloas")
+                .match_header(CONTENT_TYPE_HEADER, SSZ_CONTENT_TYPE_HEADER)
+                .match_body(preferences.as_ssz_bytes())
+                .with_status(415)
+                .expect(usize::from(!disable_ssz))
+                .create();
+            let json = server
+                .mock("POST", path.as_str())
+                .match_header(CONSENSUS_VERSION_HEADER, "gloas")
+                .match_header(CONTENT_TYPE_HEADER, JSON_CONTENT_TYPE_HEADER)
+                .match_body(Matcher::Json(serde_json::to_value(&preferences).unwrap()))
+                .with_status(202)
+                .create();
+
+            BuilderHttpClient::new(None, disable_ssz)
+                .unwrap()
+                .submit_builder_preferences(
+                    &builder_url(&server),
+                    &PublicKeyBytes::empty(),
+                    &preferences,
+                    ForkName::Gloas,
+                )
+                .await
+                .expect("preferences should be accepted");
+            ssz.assert_async().await;
+            json.assert_async().await;
+        }
     }
 
     /// The bid request must carry the spec-required headers: `Eth-Consensus-Version` (fork of the
-    /// auth body), `Date-Milliseconds` + `X-Timeout-Ms` (timing), a JSON `Content-Type` for the
+    /// auth body), `Date-Milliseconds` + `X-Timeout-Ms` (timing), an SSZ `Content-Type` for the
     /// auth body, and an `Accept` preferring SSZ for the response.
     #[tokio::test]
     async fn bid_request_sends_expected_headers() {
@@ -467,7 +503,8 @@ mod tests {
             )
             .match_header("accept", PREFERENCE_ACCEPT_VALUE)
             .match_header(CONSENSUS_VERSION_HEADER, "gloas")
-            .match_header(CONTENT_TYPE_HEADER, JSON_CONTENT_TYPE_HEADER)
+            .match_header(CONTENT_TYPE_HEADER, SSZ_CONTENT_TYPE_HEADER)
+            .match_body(signed_request_auth().as_ssz_bytes())
             .match_header(
                 X_TIMEOUT_MS.as_str(),
                 DEFAULT_GET_EXECUTION_PAYLOAD_BID_TIMEOUT_MILLIS
@@ -499,11 +536,81 @@ mod tests {
             .with_status(204)
             .create();
 
-        let result = request_bid_with(&builder_url(&server), Duration::from_millis(750))
-            .await
-            .expect("bid request should succeed");
+        let result = request_bid_with(
+            &client_for(),
+            &builder_url(&server),
+            Duration::from_millis(750),
+        )
+        .await
+        .expect("bid request should succeed");
         assert!(result.is_none());
         mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn bid_request_json_retry_uses_remaining_timeout() {
+        let mut server = Server::new_async().await;
+        let path = Matcher::Regex(r"^/eth/v1/builder/execution_payload_bid/.+$".to_string());
+        let first_date = Arc::new(AtomicU64::new(0));
+        let date_on_first_attempt = first_date.clone();
+        let ssz = server
+            .mock("POST", path.clone())
+            .match_header(CONTENT_TYPE_HEADER, SSZ_CONTENT_TYPE_HEADER)
+            .match_header(X_TIMEOUT_MS, "700")
+            .match_body(signed_request_auth().as_ssz_bytes())
+            .with_status_code_from_request(move |request| {
+                date_on_first_attempt.store(
+                    request.headers()[DATE_MILLISECONDS]
+                        .to_str()
+                        .unwrap()
+                        .parse()
+                        .unwrap(),
+                    Ordering::Relaxed,
+                );
+                std::thread::sleep(Duration::from_millis(250));
+                415
+            })
+            .create();
+        let json = server
+            .mock("POST", path)
+            .match_header(CONTENT_TYPE_HEADER, JSON_CONTENT_TYPE_HEADER)
+            .match_header(CONSENSUS_VERSION_HEADER, "gloas")
+            .match_header(ACCEPT, PREFERENCE_ACCEPT_VALUE)
+            .match_body(Matcher::Json(
+                serde_json::to_value(signed_request_auth()).unwrap(),
+            ))
+            .match_request(move |request| {
+                let timeout: u64 = request.headers()[X_TIMEOUT_MS]
+                    .to_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let date: u64 = request.headers()[DATE_MILLISECONDS]
+                    .to_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                (1..=450).contains(&timeout) && date > first_date.load(Ordering::Relaxed)
+            })
+            .with_status_code_from_request(|_| {
+                // A fresh 700 ms timeout would let this response through.
+                std::thread::sleep(Duration::from_millis(550));
+                204
+            })
+            .create();
+
+        let result = request_bid_with(
+            &client_for(),
+            &builder_url(&server),
+            Duration::from_millis(700),
+        )
+        .await;
+        assert!(
+            matches!(&result, Err(Error::Reqwest(e)) if e.inner().is_timeout()),
+            "{result:?}"
+        );
+        ssz.assert_async().await;
+        json.assert_async().await;
     }
 
     /// A builder that accepts the connection but never answers fails the bid request once its
@@ -521,9 +628,10 @@ mod tests {
             }
         });
 
+        let client = client_for();
         let result = tokio::time::timeout(
             Duration::from_millis(250),
-            request_bid_with(&url, Duration::from_millis(50)),
+            request_bid_with(&client, &url, Duration::from_millis(50)),
         )
         .await
         .expect("bid request should time out at its 50 ms timeout");
@@ -533,53 +641,61 @@ mod tests {
         );
     }
 
-    /// With SSZ responses disabled, the bid request's `Accept` asks for JSON only.
     #[tokio::test]
-    async fn bid_request_accepts_json_only_when_ssz_disabled() {
-        let mut server = Server::new_async().await;
-        let mock = server
-            .mock(
-                "POST",
-                Matcher::Regex(r"^/eth/v1/builder/execution_payload_bid/.+$".to_string()),
-            )
-            .match_header("accept", JSON_ACCEPT_VALUE)
-            .with_status(204)
-            .create();
+    async fn bid_request_uses_json_after_415_or_when_disabled() {
+        let path = Matcher::Regex(r"^/eth/v1/builder/execution_payload_bid/.+$".to_string());
+        for (disable_ssz, accept) in [(false, PREFERENCE_ACCEPT_VALUE), (true, JSON_ACCEPT_VALUE)] {
+            let mut server = Server::new_async().await;
+            let ssz = server
+                .mock("POST", path.clone())
+                .match_header(ACCEPT, PREFERENCE_ACCEPT_VALUE)
+                .match_header(CONTENT_TYPE_HEADER, SSZ_CONTENT_TYPE_HEADER)
+                .match_body(signed_request_auth().as_ssz_bytes())
+                .with_status(415)
+                .expect(usize::from(!disable_ssz))
+                .create();
+            let json = server
+                .mock("POST", path.clone())
+                .match_header(ACCEPT, accept)
+                .match_header(CONSENSUS_VERSION_HEADER, "gloas")
+                .match_header(CONTENT_TYPE_HEADER, JSON_CONTENT_TYPE_HEADER)
+                .match_body(Matcher::Json(
+                    serde_json::to_value(signed_request_auth()).unwrap(),
+                ))
+                .with_status(204)
+                .create();
 
-        BuilderHttpClient::new(None, true)
-            .unwrap()
-            .get_execution_payload_bid::<E>(
+            let result = request_bid_with(
+                &BuilderHttpClient::new(None, disable_ssz).unwrap(),
                 &builder_url(&server),
-                Slot::new(1),
-                ExecutionBlockHash::repeat_byte(1),
-                Hash256::repeat_byte(2),
-                &PublicKeyBytes::empty(),
-                &signed_request_auth(),
-                ForkName::Gloas,
                 DEFAULT_BID_TIMEOUT,
             )
             .await
             .expect("bid request should succeed");
-        mock.assert_async().await;
+            assert!(result.is_none());
+            ssz.assert_async().await;
+            json.assert_async().await;
+        }
     }
 
     /// The preferences submission must carry `Eth-Consensus-Version` (the body is fork-versioned)
-    /// and a JSON `Content-Type`.
+    /// and an SSZ `Content-Type`.
     #[tokio::test]
     async fn submit_builder_preferences_sends_expected_headers() {
         let mut server = Server::new_async().await;
+        let mut u = types::test_utils::test_unstructured();
+        let preferences = BuilderPreferencesRequest::arbitrary(&mut u).unwrap();
         let mock = server
             .mock(
                 "POST",
                 Matcher::Regex(r"^/eth/v1/builder/builder_preferences/.+$".to_string()),
             )
             .match_header(CONSENSUS_VERSION_HEADER, "gloas")
-            .match_header(CONTENT_TYPE_HEADER, JSON_CONTENT_TYPE_HEADER)
+            .match_header(CONTENT_TYPE_HEADER, SSZ_CONTENT_TYPE_HEADER)
+            .match_body(preferences.as_ssz_bytes())
             .with_status(202)
             .create();
 
-        let mut u = types::test_utils::test_unstructured();
-        let preferences = BuilderPreferencesRequest::arbitrary(&mut u).unwrap();
         client_for()
             .submit_builder_preferences(
                 &builder_url(&server),
@@ -609,6 +725,14 @@ mod tests {
     async fn get_execution_payload_bid_rejects_invalid_fork() {
         let mut server = Server::new_async().await;
         mock_bid(&mut server, ContentType::Json);
+        let json = server
+            .mock(
+                "POST",
+                Matcher::Regex(r"^/eth/v1/builder/execution_payload_bid/.+$".to_string()),
+            )
+            .match_header(CONTENT_TYPE_HEADER, JSON_CONTENT_TYPE_HEADER)
+            .expect(0)
+            .create();
         let result = client_for()
             .get_execution_payload_bid::<E>(
                 &builder_url(&server),
@@ -628,5 +752,6 @@ mod tests {
                 received: ForkName::Gloas,
             })
         ));
+        json.assert_async().await;
     }
 }

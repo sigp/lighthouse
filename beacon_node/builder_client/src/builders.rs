@@ -111,16 +111,13 @@ impl<E: EthSpec> Builders<E> {
 
     /// Forward a signed beacon block to the builder that won this slot's bid, via
     /// `submitSignedBeaconBlock`.
-    ///
-    /// Submitted as JSON: the builder's SSZ preference from bid time isn't carried across the
-    /// `Eth-Builder-Url` header round-trip, and builders must accept JSON.
     pub async fn forward_signed_block(
         &self,
         builder_url: &SensitiveUrl,
         block: &SignedBeaconBlock<E>,
     ) -> Result<(), BuilderClientError> {
         self.client
-            .submit_signed_beacon_block(builder_url, block, false)
+            .submit_signed_beacon_block(builder_url, block)
             .await
     }
 
@@ -435,15 +432,22 @@ mod tests {
     use bls::Signature;
     use eth2::types::beacon_response::EmptyMetadata;
     use eth2::types::{
-        ExecutionPayloadBid, ForkName, ForkVersionedResponse, RequestAuth, RequestAuthData,
-        SignedExecutionPayloadBidBase, SignedRequestAuth, Spec,
+        BeaconBlock, ExecutionPayloadBid, ForkName, ForkVersionDecode, ForkVersionedResponse,
+        RequestAuth, RequestAuthData, SignedExecutionPayloadBidBase, SignedRequestAuth, Spec,
     };
-    use eth2::{CONSENSUS_VERSION_HEADER, CONTENT_TYPE_HEADER, JSON_CONTENT_TYPE_HEADER};
+    use eth2::{
+        CONSENSUS_VERSION_HEADER, CONTENT_TYPE_HEADER, JSON_CONTENT_TYPE_HEADER,
+        SSZ_CONTENT_TYPE_HEADER,
+    };
     use mockito::{Matcher, Mock, Server, ServerGuard};
+    use reqwest::StatusCode;
+    use ssz::Encode;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
     type E = Spec;
 
     const BID_PATH: &str = r"^/eth/v1/builder/execution_payload_bid/.+$";
+    const BLOCK_PATH: &str = "/eth/v1/builder/beacon_blocks";
 
     fn entry(url: &str, max_execution_payment: u64) -> BuilderEntry {
         BuilderEntry {
@@ -506,6 +510,185 @@ mod tests {
 
     fn builders() -> Builders<E> {
         Builders::new(Arc::new(BuilderHttpClient::new(None, false).unwrap()))
+    }
+
+    fn signed_block() -> SignedBeaconBlock<E> {
+        let spec = ForkName::Gloas.make_genesis_spec(E::default_spec());
+        SignedBeaconBlock::from_block(BeaconBlock::empty(&spec), Signature::empty())
+            .expect("Gloas block accepts a BLS signature")
+    }
+
+    fn block_mock(server: &mut ServerGuard, content_type: &str) -> Mock {
+        server
+            .mock("POST", BLOCK_PATH)
+            .match_header(CONSENSUS_VERSION_HEADER, "gloas")
+            .match_header(CONTENT_TYPE_HEADER, content_type)
+    }
+
+    #[tokio::test]
+    async fn forward_signed_block_uses_ssz() {
+        let mut server = Server::new_async().await;
+        let block = signed_block();
+        let expected = block.clone();
+        let ssz = block_mock(&mut server, SSZ_CONTENT_TYPE_HEADER)
+            .match_request(move |request| {
+                SignedBeaconBlock::<E>::from_ssz_bytes_by_fork(
+                    request.body().unwrap(),
+                    ForkName::Gloas,
+                )
+                .is_ok_and(|decoded| decoded == expected)
+            })
+            .with_status(202)
+            .create();
+
+        builders()
+            .forward_signed_block(&server.url().parse().unwrap(), &block)
+            .await
+            .unwrap();
+        ssz.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn forward_signed_block_uses_json_after_415_or_when_disabled() {
+        let block = signed_block();
+        for disable_ssz in [false, true] {
+            let mut server = Server::new_async().await;
+            let ssz = block_mock(&mut server, SSZ_CONTENT_TYPE_HEADER)
+                .match_body(block.as_ssz_bytes())
+                .with_status(415)
+                .expect(usize::from(!disable_ssz))
+                .create();
+            let json = block_mock(&mut server, JSON_CONTENT_TYPE_HEADER)
+                .match_body(Matcher::Json(serde_json::to_value(&block).unwrap()))
+                .with_status(202)
+                .create();
+
+            Builders::<E>::new(Arc::new(BuilderHttpClient::new(None, disable_ssz).unwrap()))
+                .forward_signed_block(&server.url().parse().unwrap(), &block)
+                .await
+                .unwrap();
+            ssz.assert_async().await;
+            json.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn forward_signed_block_does_not_retry_on_error_body() {
+        let mut server = Server::new_async().await;
+        let ssz = block_mock(&mut server, SSZ_CONTENT_TYPE_HEADER)
+            .with_status(400)
+            .with_header(CONTENT_TYPE_HEADER, JSON_CONTENT_TYPE_HEADER)
+            .with_body(r#"{"code":415,"message":"Unsupported media type"}"#)
+            .create();
+        let json = block_mock(&mut server, JSON_CONTENT_TYPE_HEADER)
+            .expect(0)
+            .create();
+
+        let result = builders()
+            .forward_signed_block(&server.url().parse().unwrap(), &signed_block())
+            .await;
+        assert!(
+            matches!(result, Err(BuilderClientError::ServerMessage(message)) if message.code == 415)
+        );
+        ssz.assert_async().await;
+        json.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn forward_signed_block_stops_after_json_415() {
+        let mut server = Server::new_async().await;
+        let ssz = block_mock(&mut server, SSZ_CONTENT_TYPE_HEADER)
+            .with_status(415)
+            .create();
+        let json = block_mock(&mut server, JSON_CONTENT_TYPE_HEADER)
+            .with_status(415)
+            .create();
+
+        let result = builders()
+            .forward_signed_block(&server.url().parse().unwrap(), &signed_block())
+            .await;
+        assert!(matches!(
+            result,
+            Err(BuilderClientError::StatusCode(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE
+            ))
+        ));
+        ssz.assert_async().await;
+        json.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn forward_signed_block_does_not_follow_redirects() {
+        for retry in [false, true] {
+            let mut server = Server::new_async().await;
+            let redirected = server
+                .mock("POST", "/redirected")
+                .with_status(202)
+                .expect(0)
+                .create();
+            let ssz = block_mock(&mut server, SSZ_CONTENT_TYPE_HEADER)
+                .with_status(if retry { 415 } else { 307 })
+                .with_header("location", "/redirected")
+                .create();
+            let json = block_mock(&mut server, JSON_CONTENT_TYPE_HEADER)
+                .with_status(307)
+                .with_header("location", "/redirected")
+                .expect(usize::from(retry))
+                .create();
+
+            let result = builders()
+                .forward_signed_block(&server.url().parse().unwrap(), &signed_block())
+                .await;
+            assert!(matches!(
+                result,
+                Err(BuilderClientError::StatusCode(
+                    StatusCode::TEMPORARY_REDIRECT
+                ))
+            ));
+            ssz.assert_async().await;
+            json.assert_async().await;
+            redirected.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn forward_signed_block_does_not_retry_after_connection_lost() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let block = signed_block();
+        let expected = block.as_ssz_bytes();
+        let receive_block = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            loop {
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                line.clear();
+            }
+            let mut body = vec![0; expected.len()];
+            reader.read_exact(&mut body).await.unwrap();
+            assert_eq!(body, expected);
+            // The builder has already received the block when the connection closes.
+            drop(reader);
+            listener
+        });
+
+        let result = builders().forward_signed_block(&url, &block).await;
+        assert!(matches!(result, Err(BuilderClientError::Reqwest(_))));
+        let listener = tokio::time::timeout(Duration::from_secs(2), receive_block)
+            .await
+            .expect("builder should receive the signed block")
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), listener.accept())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
