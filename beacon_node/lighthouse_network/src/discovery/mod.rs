@@ -407,6 +407,29 @@ impl<E: EthSpec> Discovery<E> {
         self.discv5.table_entries_enr()
     }
 
+    /// Handle a discv5 `SocketUpdated` event.
+    ///
+    /// The socket address is the NAT-observed *UDP* socket. Discv5 will have
+    /// already updated the `ip`/`udp` fields of our local ENR, so we only
+    /// persist the updated ENR and refresh the network globals here.
+    ///
+    /// The observed UDP port must not be written into the ENR `tcp`/`tcp6`
+    /// fields: the TCP listener is not necessarily mapped to that port, so
+    /// peers dialing the advertised TCP port would fail. The TCP port is
+    /// maintained separately from the libp2p listen addresses (see
+    /// `on_swarm_event`), unless it was explicitly configured.
+    fn handle_socket_updated(&mut self, socket_addr: SocketAddr) {
+        info!(ip = %socket_addr.ip(), udp_port = %socket_addr.port(),"Address updated");
+        metrics::inc_counter(&metrics::ADDRESS_UPDATE_COUNT);
+        let enr = self.discv5.local_enr();
+        enr::save_enr_to_disk(Path::new(&self.enr_dir), &enr);
+        // update network globals
+        *self.network_globals.local_enr.write() = enr;
+        // A new UDP socket has been detected.
+        // NOTE: We assume libp2p itself can keep track of IP changes and we do
+        // not inform it about IP changes found via discovery.
+    }
+
     /// Updates the local ENR TCP port.
     /// There currently isn't a case to update the address here. We opt for discovery to
     /// automatically update the external address.
@@ -1053,7 +1076,9 @@ impl<E: EthSpec> NetworkBehaviour for Discovery<E> {
             return Poll::Ready(ToSwarm::GenerateEvent(DiscoveredPeers { peers }));
         }
 
-        // Process the server event stream
+        // Process the server event stream. Socket updates are collected and
+        // handled after the stream borrow ends.
+        let mut socket_updates = Vec::new();
         match self.event_stream {
             EventStream::Awaiting(ref mut fut) => {
                 // Still awaiting the event stream, poll it
@@ -1090,29 +1115,15 @@ impl<E: EthSpec> NetworkBehaviour for Discovery<E> {
                             */
                         }
                         discv5::Event::SocketUpdated(socket_addr) => {
-                            info!(ip = %socket_addr.ip(), udp_port = %socket_addr.port(),"Address updated");
-                            metrics::inc_counter(&metrics::ADDRESS_UPDATE_COUNT);
-                            // Discv5 will have updated our local ENR. We save the updated version
-                            // to disk.
-
-                            if (self.update_ports.tcp4 && socket_addr.is_ipv4())
-                                || (self.update_ports.tcp6 && socket_addr.is_ipv6())
-                            {
-                                // Update the TCP port in the ENR
-                                self.discv5.update_local_enr_socket(socket_addr, true);
-                            }
-                            let enr = self.discv5.local_enr();
-                            enr::save_enr_to_disk(Path::new(&self.enr_dir), &enr);
-                            // update  network globals
-                            *self.network_globals.local_enr.write() = enr;
-                            // A new UDP socket has been detected.
-                            // NOTE: We assume libp2p itself can keep track of IP changes and we do
-                            // not inform it about IP changes found via discovery.
+                            socket_updates.push(socket_addr);
                         }
                         _ => {} // Ignore all other discv5 server events
                     }
                 }
             }
+        }
+        for socket_addr in socket_updates {
+            self.handle_socket_updated(socket_addr);
         }
         Poll::Pending
     }
@@ -1384,5 +1395,23 @@ mod tests {
 
         // when a peer belongs to multiple subnet ids, we use the highest ttl.
         assert_eq!(results.get(&enr1).unwrap(), &instant1);
+    }
+
+    #[tokio::test]
+    async fn test_socket_updated_does_not_overwrite_enr_tcp_port() {
+        let mut discovery = build_discovery().await;
+
+        // The ENR TCP port reflects the actual TCP listen port.
+        discovery.update_enr_tcp_port(9000, false).unwrap();
+        assert_eq!(discovery.local_enr().tcp4(), Some(9000));
+        let seq_before = discovery.local_enr().seq();
+
+        // A NAT-observed UDP socket on a different port must not leak into
+        // the ENR `tcp` field, nor bump the ENR sequence number.
+        let udp_socket: SocketAddr = "203.0.113.7:12345".parse().unwrap();
+        discovery.handle_socket_updated(udp_socket);
+
+        assert_eq!(discovery.local_enr().tcp4(), Some(9000));
+        assert_eq!(discovery.local_enr().seq(), seq_before);
     }
 }
