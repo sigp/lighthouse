@@ -1,3 +1,4 @@
+use super::common::{load_config, testing_spec_with_config};
 use super::*;
 use crate::case_result::compare_beacon_state_results_without_caches;
 use crate::decode::{ssz_decode_state, yaml_decode_file};
@@ -28,6 +29,7 @@ impl Metadata {
 #[derive(Debug)]
 pub struct ForkTest<E: EthSpec> {
     pub metadata: Metadata,
+    pub config: Option<types::Config>,
     pub pre: BeaconState<E>,
     pub post: BeaconState<E>,
 }
@@ -36,6 +38,7 @@ impl<E: EthSpec> LoadCase for ForkTest<E> {
     fn load_from_dir(path: &Path, fork_name: ForkName) -> Result<Self, Error> {
         let metadata: Metadata = yaml_decode_file(&path.join("meta.yaml"))?;
         assert_eq!(metadata.fork_name(), fork_name);
+        let config = load_config::<E>(path, fork_name)?;
 
         // Decode pre-state with previous fork.
         let pre_spec = &fork_name
@@ -50,6 +53,7 @@ impl<E: EthSpec> LoadCase for ForkTest<E> {
 
         Ok(Self {
             metadata,
+            config,
             pre,
             post,
         })
@@ -66,7 +70,7 @@ impl<E: EthSpec> Case for ForkTest<E> {
     fn result(&self, _case_index: usize, fork_name: ForkName) -> Result<(), Error> {
         let mut result_state = self.pre.clone();
         let mut expected = Some(self.post.clone());
-        let spec = &fork_name.make_genesis_spec(E::default_spec());
+        let spec = &testing_spec_with_config::<E>(fork_name, self.config.as_ref())?;
 
         let mut result = match fork_name {
             ForkName::Base => panic!("phase0 not supported"),
@@ -124,4 +128,21 @@ impl<E: EthSpec> ForkTest<E> {
         }
         Ok(())
     }
+}
+
+#[cfg(all(test, feature = "ef_tests", not(feature = "fake_crypto")))]
+#[test]
+fn orb2_mid_hold_fork_matches_reference() {
+    use types::{Epoch, MinimalEthSpec};
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("orb2-fixtures/mid_hold_fork");
+    let case = ForkTest::<MinimalEthSpec>::load_from_dir(&path, ForkName::Izar).unwrap();
+    assert_eq!(case.pre.current_epoch(), Epoch::new(3));
+    let late = case.post.validators().len().checked_sub(1).unwrap() as u64;
+    let core = &case.post.get_attesting_set(Epoch::new(3)).unwrap().core;
+    let next = &case.post.get_attesting_set(Epoch::new(4)).unwrap().core;
+    assert!(!core.as_slice().contains(&late));
+    assert!(next.as_slice().contains(&late));
+
+    case.result(0, ForkName::Izar).unwrap();
 }

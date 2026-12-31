@@ -122,8 +122,9 @@ def normalize_path(path):
 # Determine the list of filenames which were accessed during tests.
 passed = set()
 for line in open(accessed_files_filename, 'r').readlines():
-    file = normalize_path(line.strip().strip('"'))
-    passed.add(file)
+    file = line.strip().strip('"')
+    if 'consensus-spec-tests/' in file:
+        passed.add(normalize_path(file))
 
 missed = set()
 accessed_files = 0

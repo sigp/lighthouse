@@ -82,3 +82,26 @@ impl<E: EthSpec> Case for SanitySlots<E> {
         compare_beacon_state_results_without_caches(&mut result, &mut expected)
     }
 }
+
+#[cfg(all(test, feature = "ef_tests", not(feature = "fake_crypto")))]
+#[test]
+fn orb2_epoch_32_reset_matches_reference() {
+    use ssz::Encode;
+    use state_processing::per_epoch_processing::izar_attesting_set::initialize_attesting_sets;
+    use types::{Epoch, MinimalEthSpec};
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("orb2-fixtures/epoch_32_reset");
+    let case = SanitySlots::<MinimalEthSpec>::load_from_dir(&path, ForkName::Izar).unwrap();
+    let spec =
+        testing_spec_with_config::<MinimalEthSpec>(ForkName::Izar, case.config.as_ref()).unwrap();
+    assert_eq!(case.pre.current_epoch(), Epoch::new(0));
+    assert_eq!(spec.izar_fork_epoch, Some(Epoch::new(0)));
+    assert_eq!(spec.attester_slashings_disabled_epoch, Epoch::new(0));
+
+    let mut genesis = case.pre.clone();
+    *genesis.attesting_sets_mut().unwrap() = Default::default();
+    initialize_attesting_sets(&mut genesis, &spec).unwrap();
+    assert_eq!(genesis.as_ssz_bytes(), case.pre.as_ssz_bytes());
+
+    case.result(0, ForkName::Izar).unwrap();
+}
