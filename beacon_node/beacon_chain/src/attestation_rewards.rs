@@ -155,7 +155,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         state.build_committee_cache(RelativeEpoch::Current, spec)?;
 
         // Calculate ideal_rewards
-        process_justification_and_finalization(&state)?.apply_changes_to_state(&mut state);
+        process_justification_and_finalization(&state, spec)?.apply_changes_to_state(&mut state);
         process_inactivity_updates_slow(&mut state, spec)?;
 
         let previous_epoch = state.previous_epoch();

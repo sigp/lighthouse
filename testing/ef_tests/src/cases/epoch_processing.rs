@@ -19,6 +19,7 @@ use state_processing::per_epoch_processing::single_pass::{
 use state_processing::per_epoch_processing::{
     altair, base,
     historical_roots_update::process_historical_roots_update,
+    izar_attesting_set::process_attesting_set_update,
     process_registry_updates, process_registry_updates_slow, process_slashings,
     process_slashings_slow,
     resets::{process_eth1_data_reset, process_randao_mixes_reset, process_slashings_reset},
@@ -89,6 +90,8 @@ pub struct ProposerLookahead;
 #[derive(Debug)]
 pub struct PtcWindow;
 #[derive(Debug)]
+pub struct AttestingSetUpdate;
+#[derive(Debug)]
 pub struct BuilderPendingPayments;
 
 type_name!(
@@ -113,6 +116,7 @@ type_name!(InactivityUpdates, "inactivity_updates");
 type_name!(ParticipationFlagUpdates, "participation_flag_updates");
 type_name!(ProposerLookahead, "proposer_lookahead");
 type_name!(PtcWindow, "ptc_window");
+type_name!(AttestingSetUpdate, "attesting_set_update");
 type_name!(BuilderPendingPayments, "builder_pending_payments");
 
 impl<E: EthSpec> EpochTransition<E> for JustificationAndFinalization {
@@ -120,7 +124,7 @@ impl<E: EthSpec> EpochTransition<E> for JustificationAndFinalization {
         if state.fork_name_unchecked().altair_enabled() {
             initialize_progressive_balances_cache(state, spec)?;
             let justification_and_finalization_state =
-                altair::process_justification_and_finalization(state)?;
+                altair::process_justification_and_finalization(state, spec)?;
             justification_and_finalization_state.apply_changes_to_state(state);
             Ok(())
         } else {
@@ -321,6 +325,12 @@ impl<E: EthSpec> EpochTransition<E> for ProposerLookahead {
     }
 }
 
+impl<E: EthSpec> EpochTransition<E> for AttestingSetUpdate {
+    fn run(state: &mut BeaconState<E>, spec: &ChainSpec) -> Result<(), EpochProcessingError> {
+        Ok(process_attesting_set_update(state, spec)?)
+    }
+}
+
 impl<E: EthSpec> EpochTransition<E> for PtcWindow {
     fn run(state: &mut BeaconState<E>, spec: &ChainSpec) -> Result<(), EpochProcessingError> {
         if state.fork_name_unchecked().gloas_enabled() {
@@ -345,10 +355,24 @@ impl<E: EthSpec> EpochTransition<E> for BuilderPendingPayments {
     }
 }
 
+fn epoch_processing_spec<E: EthSpec>(
+    fork_name: ForkName,
+    config: Option<&types::Config>,
+) -> Result<ChainSpec, Error> {
+    let spec = testing_spec_with_config::<E>(fork_name, config)?;
+    // An Izar epoch fixture is already an Izar state. Some deposit cases override a churn
+    // quotient on the network config, whose fork schedule still has Izar disabled.
+    if fork_name.izar_enabled() && spec.izar_fork_epoch.is_none() {
+        Ok(fork_name.make_genesis_spec(spec))
+    } else {
+        Ok(spec)
+    }
+}
+
 impl<E: EthSpec, T: EpochTransition<E>> LoadCase for EpochProcessing<E, T> {
     fn load_from_dir(path: &Path, fork_name: ForkName) -> Result<Self, Error> {
         let config = load_config::<E>(path, fork_name)?;
-        let spec = &testing_spec_with_config::<E>(fork_name, config.as_ref())?;
+        let spec = &epoch_processing_spec::<E>(fork_name, config.as_ref())?;
         let metadata_path = path.join("meta.yaml");
         let metadata: Metadata = if metadata_path.is_file() {
             yaml_decode_file(&metadata_path)?
@@ -443,7 +467,7 @@ impl<E: EthSpec, T: EpochTransition<E>> Case for EpochProcessing<E, T> {
     fn result(&self, _case_index: usize, fork_name: ForkName) -> Result<(), Error> {
         self.metadata.bls_setting.unwrap_or_default().check()?;
 
-        let spec = &testing_spec_with_config::<E>(fork_name, self.config.as_ref())?;
+        let spec = &epoch_processing_spec::<E>(fork_name, self.config.as_ref())?;
         let mut pre_state = self.pre.clone();
 
         // Processing requires the committee caches.

@@ -42,3 +42,9 @@ pub mod gloas {
     pub const PTC_TIMELINESS_INDEX: usize = 1;
     pub const NUM_BLOCK_TIMELINESS_DEADLINES: usize = 2;
 }
+
+pub mod izar {
+    pub const PARTICIPATION_FLAG_WEIGHTS_IZAR: [u64; super::altair::NUM_FLAG_INDICES] =
+        [15, super::altair::TIMELY_TARGET_WEIGHT, 15];
+    pub const PQ_VALIDATOR_VERSION: u8 = 3;
+}

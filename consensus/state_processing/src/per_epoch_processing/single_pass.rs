@@ -5,7 +5,10 @@ use crate::{
     },
     epoch_cache::{PreEpochCache, initialize_epoch_cache},
     per_block_processing::is_valid_deposit_signature,
-    per_epoch_processing::{Delta, Error, ParticipationEpochSummary},
+    per_epoch_processing::{
+        Delta, Error, ParticipationEpochSummary, izar_attesting_set::process_attesting_set_update,
+        izar_deposits::process_pending_validator_deposits,
+    },
 };
 use itertools::izip;
 use milhouse::{Cow, List, Vector};
@@ -84,6 +87,7 @@ struct StateContext {
     is_in_inactivity_leak: bool,
     total_active_balance: u64,
     churn_limit: u64,
+    izar_exit_churn_limit: Option<u64>,
     fork_name: ForkName,
 }
 
@@ -168,11 +172,30 @@ pub fn process_epoch_single_pass<E: EthSpec>(
     let current_epoch = state.current_epoch();
     let next_epoch = state.next_epoch()?;
     let is_in_inactivity_leak = state.is_in_inactivity_leak(previous_epoch, spec)?;
-    let total_active_balance = state.get_total_active_balance()?;
+    let fork_name = state.fork_name_unchecked();
+    let izar = fork_name.izar_enabled();
+    let (total_active_balance, izar_exit_churn_limit) = if izar {
+        let indices = state.get_active_validator_indices(current_epoch, spec)?;
+        (
+            sum_effective_balances(state, &indices, spec)?,
+            Some(state.get_exit_churn_limit(spec)?),
+        )
+    } else {
+        (state.get_total_active_balance()?, None)
+    };
     let churn_limit = state.get_validator_churn_limit(spec)?;
     let activation_churn_limit = state.get_activation_churn_limit(spec)?;
     let finalized_checkpoint = state.finalized_checkpoint();
-    let fork_name = state.fork_name_unchecked();
+    let previous_set = if izar {
+        Some(state.get_attesting_set(previous_epoch)?.clone())
+    } else {
+        None
+    };
+    let izar_rewards_ctxt = if izar {
+        Some(RewardsAndPenaltiesContext::new_izar(state, spec)?)
+    } else {
+        None
+    };
 
     let state_ctxt = &StateContext {
         current_epoch,
@@ -181,6 +204,7 @@ pub fn process_epoch_single_pass<E: EthSpec>(
         is_in_inactivity_leak,
         total_active_balance,
         churn_limit,
+        izar_exit_churn_limit,
         fork_name,
     };
 
@@ -188,7 +212,7 @@ pub fn process_epoch_single_pass<E: EthSpec>(
     let slashings_ctxt = &SlashingsContext::new(state, state_ctxt, spec)?;
     let mut next_epoch_cache = PreEpochCache::new_for_next_epoch(state)?;
 
-    let pending_deposits_ctxt = if fork_name.electra_enabled() && conf.pending_deposits {
+    let pending_deposits_ctxt = if fork_name.electra_enabled() && !izar && conf.pending_deposits {
         Some(PendingDepositsContext::new(state, spec, &conf)?)
     } else {
         None
@@ -223,7 +247,10 @@ pub fn process_epoch_single_pass<E: EthSpec>(
     );
 
     // Compute shared values required for different parts of epoch processing.
-    let rewards_ctxt = &RewardsAndPenaltiesContext::new(progressive_balances, state_ctxt, spec)?;
+    let rewards_ctxt = &match izar_rewards_ctxt {
+        Some(rewards_ctxt) => rewards_ctxt,
+        None => RewardsAndPenaltiesContext::new(progressive_balances, state_ctxt, spec)?,
+    };
 
     let mut activation_queues = if !fork_name.electra_enabled() {
         let activation_queue = epoch_cache
@@ -260,7 +287,19 @@ pub fn process_epoch_single_pass<E: EthSpec>(
             .ok_or(BeaconStateError::UnknownValidator(index))?;
 
         let is_active_current_epoch = validator.as_ref().is_active_at(current_epoch);
-        let is_active_previous_epoch = validator.as_ref().is_active_at(previous_epoch);
+        let is_active_previous_epoch = previous_set.as_ref().map_or_else(
+            || validator.as_ref().is_active_at(previous_epoch),
+            |set| {
+                set.core.binary_search(&(index as u64)).is_ok()
+                    || set.orbit.binary_search(&(index as u64)).is_ok()
+            },
+        );
+        let orbit_scaling = previous_set
+            .as_ref()
+            .filter(|set| {
+                !validator.as_ref().slashed() && set.orbit.binary_search(&(index as u64)).is_ok()
+            })
+            .map(|set| (set.orbit_candidate_count, set.orbit.len() as u64));
         let is_eligible = is_active_previous_epoch
             || (validator.as_ref().slashed()
                 && previous_epoch.safe_add(1)? < validator.as_ref().withdrawable_epoch());
@@ -302,6 +341,7 @@ pub fn process_epoch_single_pass<E: EthSpec>(
                     validator_info,
                     rewards_ctxt,
                     state_ctxt,
+                    orbit_scaling,
                     spec,
                 )?;
             }
@@ -345,7 +385,7 @@ pub fn process_epoch_single_pass<E: EthSpec>(
         }
 
         // `process_effective_balance_updates`
-        if conf.effective_balance_updates {
+        if conf.effective_balance_updates && !izar {
             if validators_in_consolidations.contains(&validator_info.index) {
                 process_single_dummy_effective_balance_update(
                     validator_info.index,
@@ -475,6 +515,10 @@ pub fn process_epoch_single_pass<E: EthSpec>(
         }
     }
 
+    if izar && conf.pending_deposits {
+        process_pending_validator_deposits(state, spec)?;
+    }
+
     // Process consolidations outside the single-pass loop, as they depend on balances for multiple
     // validators and cannot be computed accurately inside the loop.
     if fork_name.electra_enabled() && conf.pending_consolidations {
@@ -483,7 +527,7 @@ pub fn process_epoch_single_pass<E: EthSpec>(
             &validators_in_consolidations,
             &mut next_epoch_cache,
             effective_balances_ctxt,
-            conf.effective_balance_updates,
+            conf.effective_balance_updates && !izar,
             state_ctxt,
             spec,
         )?;
@@ -495,6 +539,31 @@ pub fn process_epoch_single_pass<E: EthSpec>(
         process_builder_pending_payments(state, state_ctxt, spec)?;
     }
 
+    if izar && conf.effective_balance_updates {
+        let (mut validators, balances, _, participation, _, progressive_balances, _, _) =
+            state.mutable_validator_fields()?;
+        let mut records = validators.iter_cow();
+        while let Some((index, mut validator)) = records.next_cow() {
+            let balance = *balances
+                .get(index)
+                .ok_or(BeaconStateError::BalancesOutOfBounds(index))?;
+            let flags = *participation
+                .get(index)
+                .ok_or(BeaconStateError::ParticipationOutOfBounds(index))?;
+            process_single_effective_balance_update(
+                index,
+                balance,
+                &mut validator,
+                flags,
+                &mut next_epoch_cache,
+                progressive_balances,
+                effective_balances_ctxt,
+                state_ctxt,
+                spec,
+            )?;
+        }
+    }
+
     // Finally, finish updating effective balance caches. We need this to happen *after* processing
     // of pending consolidations, which recomputes some effective balances.
     if conf.effective_balance_updates {
@@ -503,7 +572,7 @@ pub fn process_epoch_single_pass<E: EthSpec>(
         let next_epoch_activation_queue =
             activation_queues.map_or_else(ActivationQueue::default, |(_, queue)| queue);
         *state.epoch_cache_mut() =
-            next_epoch_cache.into_epoch_cache(next_epoch_activation_queue, spec)?;
+            next_epoch_cache.into_epoch_cache::<E>(next_epoch_activation_queue, spec)?;
     }
 
     if conf.proposer_lookahead && fork_name.fulu_enabled() {
@@ -511,6 +580,9 @@ pub fn process_epoch_single_pass<E: EthSpec>(
     }
 
     let lookahead_committee_cache = if conf.ptc_window && fork_name.gloas_enabled() {
+        if izar {
+            process_attesting_set_update(state, spec)?;
+        }
         Some(process_ptc_window(state, spec)?)
     } else {
         None
@@ -560,51 +632,49 @@ pub fn process_ptc_window<E: EthSpec>(
     state: &mut BeaconState<E>,
     spec: &ChainSpec,
 ) -> Result<Arc<CommitteeCache>, Error> {
-    let slots_per_epoch = E::slots_per_epoch() as usize;
-
-    // Convert Vector -> List to use tree-efficient pop_front.
-    let ptc_window = state.ptc_window()?.clone();
-    let mut window: List<_, E::PtcWindowLength> = List::from(ptc_window);
-
-    // Drop the oldest epoch from the front (reuses shared tree nodes).
-    window
-        .pop_front(slots_per_epoch)
-        .map_err(|e| Error::BeaconStateError(BeaconStateError::MilhouseError(e)))?;
-
-    // Compute PTC for the new lookahead epoch
     let next_epoch = state
         .current_epoch()
-        .safe_add(spec.min_seed_lookahead.as_u64())?
+        .safe_add(spec.min_seed_lookahead)?
         .safe_add(1)?;
-    let start_slot = next_epoch.start_slot(E::slots_per_epoch());
-
-    // Build a committee cache for the lookahead epoch (beyond the normal Next bound)
     let committee_cache = state.initialize_committee_cache_for_lookahead(next_epoch, spec)?;
-    // Collect the effective balances once, as looking up each candidate in the tree is slow.
-    // TODO(gloas): consider using the epoch cache here.
     let effective_balances: Vec<u64> = state
         .validators()
         .iter()
         .map(|validator| validator.effective_balance())
         .collect();
-
-    for i in 0..slots_per_epoch {
-        let slot = start_slot.safe_add(i as u64)?;
+    let mut entries = Vec::with_capacity(E::slots_per_epoch() as usize);
+    for slot in next_epoch.slot_iter(E::slots_per_epoch()) {
         let ptc =
             state.compute_ptc_with_cache(slot, &committee_cache, &effective_balances, spec)?;
-        let ptc_u64: Vec<u64> = ptc.into_iter().map(|v| v as u64).collect();
-        let entry = ssz_types::FixedVector::new(ptc_u64)
-            .map_err(|e| Error::BeaconStateError(BeaconStateError::SszTypesError(e)))?;
-        window
-            .push(entry)
-            .map_err(|e| Error::BeaconStateError(BeaconStateError::MilhouseError(e)))?;
+        entries.push(ptc.into_iter().map(|v| v as u64).collect::<Vec<_>>());
     }
 
-    // Convert List back to Vector.
-    *state.ptc_window_mut()? = Vector::try_from(window)
-        .map_err(|e| Error::BeaconStateError(BeaconStateError::MilhouseError(e)))?;
+    if state.fork_name_unchecked().izar_enabled() {
+        let window = state.ptc_window_izar_mut()?;
+        *window = rotate_ptc_window(window, entries, E::slots_per_epoch() as usize)?;
+    } else {
+        let window = state.ptc_window_mut()?;
+        *window = rotate_ptc_window(window, entries, E::slots_per_epoch() as usize)?;
+    }
 
     Ok(committee_cache)
+}
+
+fn rotate_ptc_window<N, L>(
+    window: &Vector<ssz_types::FixedVector<u64, N>, L>,
+    entries: Vec<Vec<u64>>,
+    slots_per_epoch: usize,
+) -> Result<Vector<ssz_types::FixedVector<u64, N>, L>, Error>
+where
+    N: Unsigned + Clone + Send + Sync + PartialEq,
+    L: Unsigned + Clone + Send + Sync + PartialEq,
+{
+    let mut window: List<_, L> = List::from(window.clone());
+    window.pop_front(slots_per_epoch)?;
+    for entry in entries {
+        window.push(ssz_types::FixedVector::new(entry)?)?;
+    }
+    Ok(Vector::try_from(window)?)
 }
 
 /// Calculate the quorum threshold for builder payments based on total active balance.
@@ -698,6 +768,7 @@ fn process_single_reward_and_penalty(
     validator_info: &ValidatorInfo,
     rewards_ctxt: &RewardsAndPenaltiesContext,
     state_ctxt: &StateContext,
+    orbit_scaling: Option<(u64, u64)>,
     spec: &ChainSpec,
 ) -> Result<(), Error> {
     if !validator_info.is_eligible {
@@ -706,13 +777,26 @@ fn process_single_reward_and_penalty(
 
     let mut delta = Delta::default();
     for flag_index in 0..NUM_FLAG_INDICES {
+        let mut flag_delta = Delta::default();
         get_flag_index_delta(
-            &mut delta,
+            &mut flag_delta,
             validator_info,
             flag_index,
             rewards_ctxt,
             state_ctxt,
         )?;
+        if let Some((candidates, orbit_size)) = orbit_scaling {
+            flag_delta.rewards = flag_delta
+                .rewards
+                .safe_mul(candidates)?
+                .safe_div(orbit_size)?;
+            flag_delta.penalties = flag_delta
+                .penalties
+                .safe_mul(candidates)?
+                .safe_div(orbit_size)?;
+        }
+        delta.reward(flag_delta.rewards)?;
+        delta.penalize(flag_delta.penalties)?;
     }
     get_inactivity_penalty_delta(
         &mut delta,
@@ -739,7 +823,7 @@ fn get_flag_index_delta(
     state_ctxt: &StateContext,
 ) -> Result<(), Error> {
     let base_reward = validator_info.base_reward;
-    let weight = get_flag_weight(flag_index)?;
+    let weight = get_flag_weight(flag_index, state_ctxt.fork_name)?;
     let unslashed_participating_increments =
         rewards_ctxt.get_unslashed_participating_increments(flag_index)?;
 
@@ -763,8 +847,13 @@ fn get_flag_index_delta(
 }
 
 /// Get the weight for a `flag_index` from the constant list of all weights.
-fn get_flag_weight(flag_index: usize) -> Result<u64, Error> {
-    PARTICIPATION_FLAG_WEIGHTS
+fn get_flag_weight(flag_index: usize, fork: ForkName) -> Result<u64, Error> {
+    let weights = if fork.izar_enabled() {
+        types::consts::izar::PARTICIPATION_FLAG_WEIGHTS_IZAR
+    } else {
+        PARTICIPATION_FLAG_WEIGHTS
+    };
+    weights
         .get(flag_index)
         .copied()
         .ok_or(Error::InvalidFlagIndex(flag_index))
@@ -787,6 +876,18 @@ fn get_inactivity_penalty_delta(
         delta.penalize(penalty_numerator.safe_div(penalty_denominator)?)?;
     }
     Ok(())
+}
+
+fn sum_effective_balances<E: EthSpec>(
+    state: &BeaconState<E>,
+    indices: &[usize],
+    spec: &ChainSpec,
+) -> Result<u64, Error> {
+    let mut balance = 0u64;
+    for &index in indices {
+        balance.safe_add_assign(state.get_effective_balance(index)?)?;
+    }
+    Ok(balance.max(spec.effective_balance_increment))
 }
 
 impl RewardsAndPenaltiesContext {
@@ -813,6 +914,39 @@ impl RewardsAndPenaltiesContext {
         Ok(Self {
             unslashed_participating_increments_array,
             active_increments,
+        })
+    }
+
+    fn new_izar<E: EthSpec>(state: &BeaconState<E>, spec: &ChainSpec) -> Result<Self, Error> {
+        let previous_epoch = state.previous_epoch();
+        let active = state.get_active_validator_indices(previous_epoch, spec)?;
+        let participation = state.previous_epoch_participation()?;
+        let mut rewards_balances = [0u64; NUM_FLAG_INDICES];
+        for &index in &active {
+            let validator = state.get_validator_record(index)?;
+            if validator.slashed() {
+                continue;
+            }
+            let flags = participation
+                .get(index)
+                .ok_or(BeaconStateError::ParticipationOutOfBounds(index))?;
+            for (flag_index, balance) in rewards_balances.iter_mut().enumerate() {
+                if flags.has_flag(flag_index)? {
+                    balance.safe_add_assign(validator.effective_balance())?;
+                }
+            }
+        }
+        let increment = spec.effective_balance_increment;
+        let mut unslashed_participating_increments_array = [0u64; NUM_FLAG_INDICES];
+        for (increments, balance) in unslashed_participating_increments_array
+            .iter_mut()
+            .zip(rewards_balances)
+        {
+            *increments = balance.max(increment).safe_div(increment)?;
+        }
+        Ok(Self {
+            unslashed_participating_increments_array,
+            active_increments: sum_effective_balances(state, &active, spec)?.safe_div(increment)?,
         })
     }
 
@@ -1001,7 +1135,9 @@ fn compute_exit_epoch_and_update_churn(
         spec.compute_activation_exit_epoch(state_ctxt.current_epoch)?,
     );
 
-    let per_epoch_churn = if state_ctxt.fork_name.gloas_enabled() {
+    let per_epoch_churn = if let Some(churn) = state_ctxt.izar_exit_churn_limit {
+        churn
+    } else if state_ctxt.fork_name.gloas_enabled() {
         get_balance_churn_limit(state_ctxt, spec)?
     } else {
         get_activation_exit_churn_limit(state_ctxt, spec)?
@@ -1307,12 +1443,12 @@ fn process_pending_consolidations<E: EthSpec>(
     for pending_consolidation in pending_consolidations.iter() {
         let source_index = pending_consolidation.source_index as usize;
         let target_index = pending_consolidation.target_index as usize;
-        let source_validator = state.get_validator(source_index)?;
-        if source_validator.slashed {
+        let source_validator = state.get_validator_record(source_index)?;
+        if source_validator.slashed() {
             next_pending_consolidation.safe_add_assign(1)?;
             continue;
         }
-        if source_validator.withdrawable_epoch > next_epoch {
+        if source_validator.withdrawable_epoch() > next_epoch {
             break;
         }
 
@@ -1322,7 +1458,7 @@ fn process_pending_consolidations<E: EthSpec>(
                 .balances()
                 .get(source_index)
                 .ok_or(BeaconStateError::UnknownValidator(source_index))?,
-            source_validator.effective_balance,
+            source_validator.effective_balance(),
         );
 
         // Move active balance to target. Excess balance is withdrawable.

@@ -1,5 +1,11 @@
 # Enabled Izar handlers, one runner/handler path per line.
 # The access audit reports each available handler omitted here as pending.
+epoch_processing/attesting_set_update
+epoch_processing/justification_and_finalization
+epoch_processing/pending_consolidations
+epoch_processing/pending_deposits
+epoch_processing/proposer_lookahead
+epoch_processing/rewards_and_penalties
 fork/fork
 operations/builder_deposit_request
 operations/builder_exit_request

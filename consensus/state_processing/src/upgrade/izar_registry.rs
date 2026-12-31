@@ -4,14 +4,13 @@ use safe_arith::SafeArith;
 use std::collections::HashMap;
 use types::{
     Address, BeaconStateError, BeaconStateHeze, BuilderIzar, Bytes40, ChainSpec, EthSpec, ForkName,
-    ValidatorIzar, ValidatorsIzar,
+    ValidatorIzar, ValidatorsIzar, consts::izar::PQ_VALIDATOR_VERSION,
 };
 use xmss::{XMSS_PUBLIC_KEY_BYTES_LEN, XmssPublicKey};
 
 const BLS_VALIDATOR_VERSION: u8 = 0;
 const ETH1_VALIDATOR_VERSION: u8 = 1;
 const COMPOUNDING_VALIDATOR_VERSION: u8 = 2;
-const PQ_VALIDATOR_VERSION: u8 = 3;
 
 pub fn legacy_xmss_pubkey(pubkey: &PublicKeyBytes) -> XmssPublicKey {
     let mut legacy = [0; XMSS_PUBLIC_KEY_BYTES_LEN];

@@ -80,7 +80,7 @@ impl PreEpochCache {
         self.total_active_balance
     }
 
-    pub fn into_epoch_cache(
+    pub fn into_epoch_cache<E: EthSpec>(
         self,
         activation_queue: ActivationQueue,
         spec: &ChainSpec,
@@ -96,8 +96,12 @@ impl PreEpochCache {
         let base_reward_per_increment = BaseRewardPerIncrement::new(total_active_balance, spec)?;
 
         let effective_balance_increment = spec.effective_balance_increment;
-        let max_effective_balance =
-            spec.max_effective_balance_for_fork(spec.fork_name_at_epoch(epoch));
+        let fork = spec.fork_name_at_epoch(epoch);
+        let max_effective_balance = if fork.izar_enabled() {
+            E::MAX_EFFECTIVE_BALANCE_IZAR
+        } else {
+            spec.max_effective_balance_for_fork(fork)
+        };
         let max_effective_balance_eth =
             max_effective_balance.safe_div(effective_balance_increment)?;
 
@@ -179,7 +183,7 @@ pub fn initialize_epoch_cache<E: EthSpec>(
         effective_balances,
         total_active_balance,
     };
-    *state.epoch_cache_mut() = pre_epoch_cache.into_epoch_cache(activation_queue, spec)?;
+    *state.epoch_cache_mut() = pre_epoch_cache.into_epoch_cache::<E>(activation_queue, spec)?;
 
     Ok(())
 }
@@ -213,7 +217,7 @@ mod tests {
 
         // This should succeed, not panic with division by zero.
         let epoch_cache = cache
-            .into_epoch_cache(ActivationQueue::default(), &spec)
+            .into_epoch_cache::<Spec>(ActivationQueue::default(), &spec)
             .expect("into_epoch_cache should not fail with zero total_active_balance");
 
         // Base reward for validator index 0 should be 0.
