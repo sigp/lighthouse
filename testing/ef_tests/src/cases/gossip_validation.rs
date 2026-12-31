@@ -270,23 +270,18 @@ impl<E: EthSpec> GossipTester<E> {
         tester.seed_partial_data_column_headers(case)?;
         let finalized_checkpoint = case.finalized_checkpoint(&blocks)?;
         tester.set_finalized_checkpoint(finalized_checkpoint);
-        if matches!(
-            case.meta.topic,
-            Topic::ExecutionPayloadBid | Topic::ProposerPreferences | Topic::ExecutionPayload
-        ) {
-            tester.block_on_dangerous(tester.harness.chain.recompute_head_at_current_slot())?;
-            // Bid fixtures override finalization after producing their block and state files, so
-            // replaying the blocks yields a head state whose finalized checkpoint (used by
-            // `is_active_builder`) differs from the one the fixture was generated with.
-            if case.meta.topic == Topic::ExecutionPayloadBid
-                && let Some(checkpoint) = finalized_checkpoint
-            {
-                tester
-                    .harness
-                    .chain
-                    .canonical_head
-                    .testing_set_cached_head_state_finalized_checkpoint(checkpoint);
-            }
+        tester.block_on_dangerous(tester.harness.chain.recompute_head_at_current_slot())?;
+        // Bid fixtures override finalization after producing their block and state files, so
+        // replaying the blocks yields a head state whose finalized checkpoint (used by
+        // `is_active_builder`) differs from the one the fixture was generated with.
+        if case.meta.topic == Topic::ExecutionPayloadBid
+            && let Some(checkpoint) = finalized_checkpoint
+        {
+            tester
+                .harness
+                .chain
+                .canonical_head
+                .testing_set_cached_head_state_finalized_checkpoint(checkpoint);
         }
 
         Ok(tester)
