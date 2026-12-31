@@ -398,3 +398,6 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         });
     }
 }
+
+#[cfg(test)]
+mod izar_tests;

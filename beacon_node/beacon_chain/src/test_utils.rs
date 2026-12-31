@@ -390,6 +390,25 @@ impl<E: EthSpec> Builder<EphemeralHarnessType<E>> {
         self.store_mutator(Box::new(mutator))
     }
 
+    #[cfg(test)]
+    pub fn checkpoint_sync_ephemeral_store(
+        mut self,
+        state: BeaconState<E>,
+        block: SignedBeaconBlock<E>,
+        genesis_state: BeaconState<E>,
+    ) -> Self {
+        let spec = self.spec.as_ref().expect("cannot build without spec");
+        self.store = Some(Arc::new(
+            HotColdDB::open_ephemeral(self.store_config.clone().unwrap_or_default(), spec.clone())
+                .unwrap(),
+        ));
+        self.store_mutator(Box::new(move |builder| {
+            builder
+                .weak_subjectivity_state(state, block, None, genesis_state)
+                .expect("should initialize the checkpoint sync store")
+        }))
+    }
+
     /// Manually restore from a given `MemoryStore`.
     pub fn resumed_ephemeral_store(
         mut self,
@@ -438,6 +457,20 @@ impl<E: EthSpec> Builder<DiskHarnessType<E>> {
         };
         self.store = Some(store);
         self.store_mutator(Box::new(mutator))
+    }
+
+    #[cfg(test)]
+    pub fn genesis_state_disk_store(
+        mut self,
+        store: Arc<HotColdDB<E, BeaconNodeBackend, BeaconNodeBackend>>,
+        genesis_state: BeaconState<E>,
+    ) -> Self {
+        self.store = Some(store);
+        self.store_mutator(Box::new(move |builder| {
+            builder
+                .genesis_state(genesis_state)
+                .expect("should initialize the disk store")
+        }))
     }
 
     /// Disk store, resume.

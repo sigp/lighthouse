@@ -61,6 +61,8 @@ safe_arith = { workspace = true }
 sensitive_url = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+slashing_protection = { workspace = true }
+xmss_leaf_counter = { workspace = true }
 slasher = { workspace = true }
 slot_clock = { workspace = true }
 smallvec = { workspace = true }
@@ -82,14 +84,19 @@ xmss = { workspace = true }
 zstd = { workspace = true }
 
 [dev-dependencies]
+lean_vrf = { workspace = true }
 arbitrary = { workspace = true }
 beacon_chain = { path = ".", features = ["arbitrary"] }
 criterion = { workspace = true }
 maplit = { workspace = true }
 mockall = { workspace = true }
 mockall_double = { workspace = true }
+mockito = { workspace = true }
 rand_xorshift = { workspace = true }
 serde_json = { workspace = true }
+slasher = { workspace = true, features = ["redb"] }
+slashing_protection = { workspace = true }
+xmss_leaf_counter = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "net"] }
 tokio-tungstenite = { workspace = true }
 types = { workspace = true, features = ["arbitrary"] }

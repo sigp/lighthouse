@@ -1456,6 +1456,7 @@ dependencies = [
  "int_to_bytes",
  "itertools 0.14.0",
  "kzg",
+ "lean_vrf",
  "lighthouse_version",
  "logging",
  "maplit",
@@ -1464,6 +1465,7 @@ dependencies = [
  "milhouse",
  "mockall",
  "mockall_double",
+ "mockito",
  "once_cell",
  "oneshot_broadcast",
  "operation_pool",
@@ -1478,6 +1480,7 @@ dependencies = [
  "serde",
  "serde_json",
  "slasher",
+ "slashing_protection",
  "slot_clock",
  "smallvec",
  "ssz_types",
@@ -1496,6 +1499,7 @@ dependencies = [
  "typenum",
  "types",
  "xmss",
+ "xmss_leaf_counter",
  "zstd",
 ]
 
