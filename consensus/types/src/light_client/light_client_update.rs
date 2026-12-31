@@ -147,7 +147,7 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for LightClientUpdate<E>
             serde::de::Error::custom(format!("LightClientUpdate failed to deserialize: {:?}", e))
         };
         Ok(match context {
-            ForkName::Base | ForkName::Heze | ForkName::Izar => {
+            ForkName::Base | ForkName::Izar => {
                 return Err(serde::de::Error::custom(format!(
                     "LightClientUpdate failed to deserialize: unsupported fork '{}'",
                     context
@@ -168,7 +168,7 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for LightClientUpdate<E>
             ForkName::Fulu => {
                 Self::Fulu(Deserialize::deserialize(deserializer).map_err(convert_err)?)
             }
-            ForkName::Gloas => {
+            ForkName::Gloas | ForkName::Heze => {
                 Self::Gloas(Deserialize::deserialize(deserializer).map_err(convert_err)?)
             }
         })
@@ -358,8 +358,10 @@ impl<E: EthSpec> LightClientUpdate<E> {
             ForkName::Deneb => Self::Deneb(LightClientUpdateDeneb::from_ssz_bytes(bytes)?),
             ForkName::Electra => Self::Electra(LightClientUpdateElectra::from_ssz_bytes(bytes)?),
             ForkName::Fulu => Self::Fulu(LightClientUpdateFulu::from_ssz_bytes(bytes)?),
-            ForkName::Gloas => Self::Gloas(LightClientUpdateGloas::from_ssz_bytes(bytes)?),
-            ForkName::Base | ForkName::Heze | ForkName::Izar => {
+            ForkName::Gloas | ForkName::Heze => {
+                Self::Gloas(LightClientUpdateGloas::from_ssz_bytes(bytes)?)
+            }
+            ForkName::Base | ForkName::Izar => {
                 return Err(ssz::DecodeError::BytesInvalid(format!(
                     "LightClientUpdate decoding for {fork_name} not implemented"
                 )));
@@ -524,8 +526,7 @@ impl<E: EthSpec> LightClientUpdate<E> {
             ForkName::Deneb => min_len!(LightClientUpdateDeneb),
             ForkName::Electra => min_len!(LightClientUpdateElectra),
             ForkName::Fulu => min_len!(LightClientUpdateFulu),
-            ForkName::Gloas => min_len!(LightClientUpdateGloas),
-            ForkName::Heze => 0,
+            ForkName::Gloas | ForkName::Heze => min_len!(LightClientUpdateGloas),
             ForkName::Izar => 0,
         };
         min_len + 2 * LightClientHeader::<E>::ssz_max_var_len_for_fork(fork_name)

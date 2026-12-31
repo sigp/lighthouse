@@ -624,9 +624,12 @@ pub fn verify_signed_aggregate_signatures<T: BeaconChainTypes>(
         return Err(Error::AggregatorPubkeyUnknown(aggregator_index));
     }
 
-    let next_slot_epoch =
-        (signed_aggregate.message.contribution.slot + 1).epoch(T::EthSpec::slots_per_epoch());
-    let fork = chain.spec.fork_at_epoch(next_slot_epoch);
+    let signing_epoch = signed_aggregate
+        .message
+        .contribution
+        .slot
+        .epoch(T::EthSpec::slots_per_epoch());
+    let fork = chain.spec.fork_at_epoch(signing_epoch);
 
     let signature_sets = [
         signed_sync_aggregate_selection_proof_signature_set(
@@ -649,11 +652,7 @@ pub fn verify_signed_aggregate_signatures<T: BeaconChainTypes>(
             |pubkey_bytes| pubkeys.get_or_decompress(pubkey_bytes),
             participant_pubkeys,
             &signed_aggregate.message.contribution.signature,
-            signed_aggregate
-                .message
-                .contribution
-                .slot
-                .epoch(T::EthSpec::slots_per_epoch()),
+            signing_epoch,
             signed_aggregate.message.contribution.beacon_block_root,
             &fork,
             chain.genesis_validators_root,
@@ -680,14 +679,14 @@ pub fn verify_sync_committee_message<T: BeaconChainTypes>(
         .get_or_decompress(pubkey_bytes)
         .ok_or(Error::UnknownValidatorPubkey(*pubkey_bytes))?;
 
-    let next_slot_epoch = (sync_message.get_slot() + 1).epoch(T::EthSpec::slots_per_epoch());
-    let fork = chain.spec.fork_at_epoch(next_slot_epoch);
+    let signing_epoch = sync_message.slot.epoch(T::EthSpec::slots_per_epoch());
+    let fork = chain.spec.fork_at_epoch(signing_epoch);
 
     let agg_sig = AggregateSignature::from(&sync_message.signature);
     let signature_set = sync_committee_message_set_from_pubkeys::<T::EthSpec>(
         pubkey,
         &agg_sig,
-        sync_message.slot.epoch(T::EthSpec::slots_per_epoch()),
+        signing_epoch,
         sync_message.beacon_block_root,
         &fork,
         chain.genesis_validators_root,

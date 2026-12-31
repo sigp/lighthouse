@@ -1028,8 +1028,13 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             inbound_request_id,
             match self
                 .chain
-                .light_client_server_cache
-                .get_latest_optimistic_update()
+                .latest_light_client_updates_enabled()
+                .then(|| {
+                    self.chain
+                        .light_client_server_cache
+                        .get_latest_optimistic_update()
+                })
+                .flatten()
             {
                 Some(update) => Ok(Arc::new(update)),
                 None => Err((
@@ -1062,8 +1067,13 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             inbound_request_id,
             match self
                 .chain
-                .light_client_server_cache
-                .get_latest_finality_update()
+                .latest_light_client_updates_enabled()
+                .then(|| {
+                    self.chain
+                        .light_client_server_cache
+                        .get_latest_finality_update()
+                })
+                .flatten()
             {
                 Some(update) => Ok(Arc::new(update)),
                 None => Err((

@@ -1810,6 +1810,11 @@ pub async fn serve<T: BeaconChainTypes>(
              accept_header: Option<api_types::Accept>| {
                 task_spawner.blocking_response_task(Priority::P1, move || {
                     light_client_server_enabled?;
+                    if !chain.latest_light_client_updates_enabled() {
+                        return Err(warp_utils::reject::custom_not_found(
+                            "The current fork has no light client update".into(),
+                        ));
+                    }
                     let update = chain
                         .light_client_server_cache
                         .get_latest_optimistic_update()
@@ -1858,6 +1863,11 @@ pub async fn serve<T: BeaconChainTypes>(
              accept_header: Option<api_types::Accept>| {
                 task_spawner.blocking_response_task(Priority::P1, move || {
                     light_client_server_enabled?;
+                    if !chain.latest_light_client_updates_enabled() {
+                        return Err(warp_utils::reject::custom_not_found(
+                            "The current fork has no light client update".into(),
+                        ));
+                    }
                     let update = chain
                         .light_client_server_cache
                         .get_latest_finality_update()

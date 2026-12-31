@@ -1490,10 +1490,25 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         self.state_at_slot(load_slot, StateSkipConfig::WithoutStateRoots)
     }
 
+    pub fn latest_light_client_updates_enabled(&self) -> bool {
+        !self.slot().is_ok_and(|slot| {
+            self.spec
+                .fork_name_at_slot::<T::EthSpec>(slot)
+                .izar_enabled()
+        })
+    }
+
     pub fn recompute_and_cache_light_client_updates(
         &self,
         (parent_root, slot, sync_aggregate): LightClientProducerEvent<T::EthSpec>,
     ) -> Result<(), Error> {
+        if self
+            .spec
+            .fork_name_at_slot::<T::EthSpec>(slot)
+            .izar_enabled()
+        {
+            return Ok(());
+        }
         self.light_client_server_cache.recompute_and_cache_updates(
             self.store.clone(),
             slot,
@@ -4902,7 +4917,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         // compute state proofs for light client updates before inserting the state into the
         // snapshot cache.
-        if self.config.enable_light_client_server {
+        if self.config.enable_light_client_server && !block.fork_name_unchecked().izar_enabled() {
             self.light_client_server_cache
                 .cache_state_data(
                     &self.spec, block, block_root,

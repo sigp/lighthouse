@@ -1423,6 +1423,10 @@ fn validate_partial_data_column_sidecar_for_gossip_fulu<T: BeaconChainTypes>(
         return PartialColumnVerificationResult::HeaderOnly(header);
     }
 
+    if let Err(err) = validate_partial_data_column_counts(PartialDataColumnRef::Fulu(&column)) {
+        return PartialColumnVerificationResult::ErrWithValidHeader { err, header };
+    }
+
     match validate_partial_data_column_common(
         PartialDataColumnRef::Fulu(&column),
         header.as_header().kzg_commitments.as_ref(),
@@ -1447,8 +1451,14 @@ fn validate_partial_data_column_sidecar_for_gossip_gloas<T: BeaconChainTypes>(
     let block_root = column.block_root;
     let slot = column.slot;
 
-    // While these checks are not required by the spec since we cross-check with the bid, we retain
-    // them to avoid potentially expensive bid lookups.
+    // Reject malformed columns before applying the finalized-slot cutoff or looking up the bid.
+    if column.sidecar.cells_present_bitmap.num_set_bits() == 0 {
+        return PartialColumnVerificationResult::Err(GossipPartialDataColumnError::EmptyMessage);
+    }
+    if let Err(err) = validate_partial_data_column_counts(PartialDataColumnRef::Gloas(&column)) {
+        return PartialColumnVerificationResult::Err(err);
+    }
+
     if let Err(e) = verify_sidecar_not_from_future_slot(chain, slot)
         .and_then(|()| verify_slot_greater_than_latest_finalized_slot(chain, slot))
     {
@@ -1477,11 +1487,6 @@ fn validate_partial_data_column_sidecar_for_gossip_gloas<T: BeaconChainTypes>(
         });
     }
 
-    // A Gloas partial column has no header to take, so it must always carry at least one cell.
-    if column.sidecar.column.is_empty() {
-        return PartialColumnVerificationResult::Err(GossipPartialDataColumnError::EmptyMessage);
-    }
-
     match validate_partial_data_column_common(
         PartialDataColumnRef::Gloas(&column),
         bid.blob_kzg_commitments.as_ref(),
@@ -1498,12 +1503,8 @@ fn validate_partial_data_column_sidecar_for_gossip_gloas<T: BeaconChainTypes>(
     }
 }
 
-/// Shared structural + KZG checks for partial data columns, agnostic to which fork the
-/// commitments came from (Fulu header vs Gloas bid).
-fn validate_partial_data_column_common<T: BeaconChainTypes>(
-    column: PartialDataColumnRef<'_, T::EthSpec>,
-    kzg_commitments: &[KzgCommitment],
-    chain: &BeaconChain<T>,
+fn validate_partial_data_column_counts<E: EthSpec>(
+    column: PartialDataColumnRef<'_, E>,
 ) -> Result<(), GossipPartialDataColumnError> {
     // The number of cells and proofs must match the population count of the bitmap.
     let bitmap_num_set = column.sidecar().cells_present_bitmap().num_set_bits();
@@ -1516,7 +1517,15 @@ fn validate_partial_data_column_common<T: BeaconChainTypes>(
             proofs_len,
         });
     }
+    Ok(())
+}
 
+/// Shared commitment count and proof checks for Fulu headers and Gloas bids.
+fn validate_partial_data_column_common<T: BeaconChainTypes>(
+    column: PartialDataColumnRef<'_, T::EthSpec>,
+    kzg_commitments: &[KzgCommitment],
+    chain: &BeaconChain<T>,
+) -> Result<(), GossipPartialDataColumnError> {
     let bitmap_len = column.sidecar().cells_present_bitmap().len();
     let commitments_len = kzg_commitments.len();
     if bitmap_len != commitments_len {
@@ -2793,6 +2802,78 @@ mod test {
         harness.extend_to_slot(Slot::new(2)).await;
 
         gloas_partial_slot_mismatch_returns_error(&harness).await;
+    }
+
+    #[tokio::test]
+    async fn gloas_column_gossip_finalized_slot_boundary() {
+        let harness = gossip_harness(ForkName::Gloas);
+        harness
+            .extend_to_slot(Epoch::new(4).start_slot(E::slots_per_epoch()))
+            .await;
+        let finalized_slot = harness
+            .chain
+            .head()
+            .finalized_checkpoint()
+            .epoch
+            .start_slot(E::slots_per_epoch());
+        assert!(finalized_slot > Slot::new(0));
+        let block_root = Hash256::repeat_byte(0xa5);
+
+        let verify_full = |slot| {
+            validate_data_column_sidecar_for_gossip_gloas::<_, Observe>(
+                Arc::new(empty_gloas_sidecar(slot, block_root)),
+                DataColumnSubnetId::from_column_index(0, &harness.spec),
+                &harness.chain,
+            )
+            .err()
+            .unwrap()
+        };
+        let verify_partial = |slot, present_cells| {
+            validate_partial_data_column_sidecar_for_gossip(
+                Box::new(gloas_partial_column(block_root, slot, present_cells)),
+                &harness.chain,
+                UNIX_EPOCH.elapsed().unwrap(),
+            )
+        };
+
+        for slot in [finalized_slot - 1, finalized_slot] {
+            let is_finalized = |error: &GossipDataColumnError| {
+                matches!(
+                    error,
+                    GossipDataColumnError::PastFinalizedSlot {
+                        column_slot,
+                        finalized_slot: cutoff,
+                    } if *column_slot == slot && *cutoff == finalized_slot
+                )
+            };
+            assert!(is_finalized(&verify_full(slot)));
+            assert!(matches!(
+                verify_partial(slot, 1),
+                PartialColumnVerificationResult::Err(
+                    GossipPartialDataColumnError::GossipDataColumnError(err)
+                ) if is_finalized(&err)
+            ));
+        }
+
+        let slot = finalized_slot + 1;
+        let is_unknown = |error: &GossipDataColumnError| {
+            matches!(
+                error,
+                GossipDataColumnError::BlockRootUnknown { block_root: root, slot: column_slot }
+                    if *root == block_root && *column_slot == slot
+            )
+        };
+        assert!(is_unknown(&verify_full(slot)));
+        assert!(matches!(
+            verify_partial(slot, 1),
+            PartialColumnVerificationResult::Err(
+                GossipPartialDataColumnError::GossipDataColumnError(err)
+            ) if is_unknown(&err)
+        ));
+        assert!(matches!(
+            verify_partial(finalized_slot, 0),
+            PartialColumnVerificationResult::Err(GossipPartialDataColumnError::EmptyMessage)
+        ));
     }
 
     /// Build a Gloas partial column carrying `present_cells` cells. Cell contents are irrelevant for

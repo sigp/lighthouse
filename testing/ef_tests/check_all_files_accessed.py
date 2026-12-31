@@ -52,9 +52,9 @@ excluded_paths = [
     "bls12-381-tests/hash_to_G2",
     "tests/.*/eip7732",
     "tests/.*/eip7805",
-    # Heze light client types are not implemented
+    # Heze light client production and data collection are not implemented.
     "tests/.*/heze/ssz_static/LightClient.*/.*",
-    "tests/.*/heze/light_client/.*",
+    "tests/.*/heze/light_client/data_collection/.*",
     # Every case has a config.yaml since v1.7.0-beta.5, only some handlers apply it.
     "tests/.*/config\\.yaml",
     # Ignore MatrixEntry SSZ tests for now.

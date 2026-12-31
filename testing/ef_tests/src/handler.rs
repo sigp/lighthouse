@@ -1357,8 +1357,7 @@ impl<E: EthSpec + TypeName> Handler for MerkleProofValidityHandler<E> {
     }
 
     fn disabled_forks(&self) -> Vec<ForkName> {
-        // TODO(gloas): remove once we have Heze light client tests
-        vec![ForkName::Heze, ForkName::Izar]
+        vec![ForkName::Izar]
     }
 }
 
@@ -1387,7 +1386,7 @@ impl<E: EthSpec + TypeName> Handler for LightClientUpdateHandler<E> {
     }
 
     fn disabled_forks(&self) -> Vec<ForkName> {
-        vec![ForkName::Heze, ForkName::Izar]
+        vec![ForkName::Izar]
     }
 }
 
