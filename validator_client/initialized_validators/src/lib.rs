@@ -248,6 +248,30 @@ impl LoadedValidator {
         }
     }
 
+    fn enable_local(
+        pubkey: ValidatorPubkey,
+        result: Result<Self, Error>,
+        validators: &mut HashMap<PublicKeyBytes, InitializedValidator>,
+        xmss_validators: &mut HashMap<XmssPublicKey, Arc<XmssSigningMethod>>,
+    ) -> Result<(), Error> {
+        let init = result.inspect_err(|e| {
+            error!(error = ?e, signing_method = "local_keystore", validator = ?pubkey,
+                   "Failed to initialize validator");
+        })?;
+        let stale_lock = init
+            .keystore_lockfile()
+            .filter(|lock| lock.file_existed())
+            .map(|lock| lock.path().to_owned());
+        init.insert(validators, xmss_validators);
+        info!(signing_method = "local_keystore", voting_pubkey = ?pubkey, "Enabled validator");
+        if let Some(path) = stale_lock {
+            warn!(path = ?path.display(),
+                cause = "Ungraceful shutdown (harmless) OR non-Lighthouse client using this keystore (risky)",
+                "Ignored stale lockfile");
+        }
+        Ok(())
+    }
+
     fn insert(
         self,
         validators: &mut HashMap<PublicKeyBytes, InitializedValidator>,
@@ -263,6 +287,60 @@ impl LoadedValidator {
             }
         }
     }
+}
+
+const MAX_CONCURRENT_XMSS_LOADS: usize = 4;
+
+fn local_xmss_keystore(def: &ValidatorDefinition) -> Option<(XmssPublicKey, &Path)> {
+    match (&def.voting_public_key, &def.signing_definition) {
+        (
+            ValidatorPubkey::Xmss(key),
+            SigningDefinition::LocalKeystore {
+                voting_keystore_path,
+                ..
+            },
+        ) if def.enabled => Some((*key, voting_keystore_path)),
+        _ => None,
+    }
+}
+
+/// Join every blocking load before applying results. On a failed reload, later keys in
+/// the batch are dropped with their locks before the caller can retry.
+async fn load_xmss_batch(
+    batch: Vec<(XmssPublicKey, &Path, &SigningDefinition)>,
+    deposit_chain_id: u64,
+    allow_devnet_pruning: bool,
+) -> Vec<(XmssPublicKey, Result<LoadedValidator, Error>)> {
+    let mut workers = Vec::with_capacity(batch.len());
+    for (key, path, definition) in batch {
+        let path = path.to_owned();
+        let definition = definition.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            let (secret, vrf_key, lockfile) = pq_keystore::open(
+                key,
+                &path,
+                &definition,
+                deposit_chain_id,
+                allow_devnet_pruning,
+            )?;
+            Ok(LoadedValidator::Xmss(
+                key,
+                Arc::new(XmssSigningMethod::LocalKeystore {
+                    key: Arc::new(secret),
+                    vrf_key: Arc::new(vrf_key),
+                    lockfile: Mutex::new(Some(lockfile)),
+                }),
+            ))
+        });
+        workers.push((key, worker));
+    }
+
+    let mut results = Vec::with_capacity(workers.len());
+    for (key, worker) in workers {
+        let result = worker.await.unwrap_or_else(|e| Err(Error::TokioJoin(e)));
+        results.push((key, result));
+    }
+    results
 }
 
 fn open_keystore(path: &Path) -> Result<Keystore, Error> {
@@ -301,41 +379,12 @@ impl InitializedValidator {
         key_stores: &mut HashMap<PathBuf, Keystore>,
         web3_signer_client_map: &mut Option<HashMap<Web3SignerDefinition, Client>>,
         config: &Config,
-        deposit_chain_id: u64,
     ) -> Result<LoadedValidator, Error> {
         if !def.enabled {
             return Err(Error::UnableToInitializeDisabledValidator);
         }
 
         let signing_method = match def.signing_definition {
-            // Load the XMSS key of an ERC-8519 keystore. This hashes the whole tree cache, so it
-            // also stays off the core executor.
-            SigningDefinition::LocalKeystore {
-                ref voting_keystore_path,
-                ..
-            } if let ValidatorPubkey::Xmss(public_key) = def.voting_public_key => {
-                let path = voting_keystore_path.clone();
-                let definition = def.signing_definition.clone();
-                let allow_devnet_pruning = config.allow_devnet_pruning;
-                let (key, vrf_key, lockfile) = tokio::task::spawn_blocking(move || {
-                    pq_keystore::open(
-                        public_key,
-                        &path,
-                        &definition,
-                        deposit_chain_id,
-                        allow_devnet_pruning,
-                    )
-                })
-                .await
-                .map_err(Error::TokioJoin)??;
-
-                let signing_method = Arc::new(XmssSigningMethod::LocalKeystore {
-                    key: Arc::new(key),
-                    vrf_key: Arc::new(vrf_key),
-                    lockfile: Mutex::new(Some(lockfile)),
-                });
-                return Ok(LoadedValidator::Xmss(public_key, signing_method));
-            }
             // Load the keystore, password, decrypt the keypair and create a lockfile for a
             // EIP-2335 keystore on the local filesystem.
             SigningDefinition::LocalKeystore {
@@ -1396,13 +1445,50 @@ impl InitializedValidators {
         };
 
         let mut disabled_uuids = HashSet::new();
-        for def in self.definitions.as_slice() {
+        let mut definitions = self.definitions.as_slice().iter().peekable();
+        while let Some(def) = definitions.next() {
             if def.enabled {
                 let is_loaded = match &def.voting_public_key {
                     ValidatorPubkey::Bls(pubkey) => self.validators.contains_key(pubkey),
                     ValidatorPubkey::Xmss(pubkey) => self.xmss_validators.contains_key(pubkey),
                 };
                 if is_loaded {
+                    continue;
+                }
+
+                if let Some((key, path)) = local_xmss_keystore(def) {
+                    // Keep definition order at duplicates, disabled entries and other signer types.
+                    let mut batch = vec![(key, path, &def.signing_definition)];
+                    while batch.len() < MAX_CONCURRENT_XMSS_LOADS {
+                        let Some(next) = definitions.peek().copied() else {
+                            break;
+                        };
+                        let Some((key, path)) = local_xmss_keystore(next) else {
+                            break;
+                        };
+                        if self.xmss_validators.contains_key(&key)
+                            || batch.iter().any(|(k, p, _)| *k == key || *p == path)
+                        {
+                            break;
+                        }
+                        batch.push((key, path, &next.signing_definition));
+                        definitions.next();
+                    }
+
+                    let results = load_xmss_batch(
+                        batch,
+                        self.deposit_chain_id,
+                        self.config.allow_devnet_pruning,
+                    )
+                    .await;
+                    for (key, result) in results {
+                        LoadedValidator::enable_local(
+                            ValidatorPubkey::Xmss(key),
+                            result,
+                            &mut self.validators,
+                            &mut self.xmss_validators,
+                        )?;
+                    }
                     continue;
                 }
 
@@ -1415,52 +1501,20 @@ impl InitializedValidators {
                             disabled_uuids.remove(key_store.uuid());
                         }
 
-                        match InitializedValidator::from_definition(
+                        let result = InitializedValidator::from_definition(
                             def.clone(),
                             &mut key_cache,
                             &mut key_stores,
                             &mut None,
                             &self.config,
-                            self.deposit_chain_id,
                         )
-                        .await
-                        {
-                            Ok(init) => {
-                                let existing_lockfile_path = init
-                                    .keystore_lockfile()
-                                    .as_ref()
-                                    .filter(|l| l.file_existed())
-                                    .map(|l| l.path().to_owned());
-
-                                init.insert(&mut self.validators, &mut self.xmss_validators);
-                                info!(
-                                    signing_method = "local_keystore",
-                                    voting_pubkey = format!("{:?}", def.voting_public_key),
-                                    "Enabled validator"
-                                );
-
-                                if let Some(lockfile_path) = existing_lockfile_path {
-                                    warn!(
-                                        path = ?lockfile_path.display(),
-                                        cause = "Ungraceful shutdown (harmless) OR \
-                                                    non-Lighthouse client using this keystore \
-                                                    (risky)",
-                                        "Ignored stale lockfile"
-                                    );
-                                }
-                            }
-                            Err(e) => {
-                                error!(
-                                    error = format!("{:?}", e),
-                                    signing_method = "local_keystore",
-                                    validator = format!("{:?}", def.voting_public_key),
-                                    "Failed to initialize validator"
-                                );
-
-                                // Exit on an invalid validator.
-                                return Err(e);
-                            }
-                        }
+                        .await;
+                        LoadedValidator::enable_local(
+                            def.voting_public_key,
+                            result,
+                            &mut self.validators,
+                            &mut self.xmss_validators,
+                        )?;
                     }
                     SigningDefinition::Web3Signer(Web3SignerDefinition { .. }) => {
                         match InitializedValidator::from_definition(
@@ -1469,7 +1523,6 @@ impl InitializedValidators {
                             &mut key_stores,
                             &mut self.web3_signer_client_map,
                             &self.config,
-                            self.deposit_chain_id,
                         )
                         .await
                         {

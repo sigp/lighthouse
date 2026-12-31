@@ -140,6 +140,42 @@ async fn loads_bls_and_xmss_entries() {
 }
 
 #[tokio::test]
+async fn failed_parallel_load_releases_later_keys_before_retry() {
+    let dir = dir_with_validators(&Keypair::random(), &tree_cache());
+    let config = dir.path().join(CONFIG_FILENAME);
+    let original = fs::read_to_string(&config).unwrap();
+    let bad_path = dir.path().join("missing.json");
+    let invalid = format!(
+        "- enabled: true\n  voting_public_key: \"{REMOTE_XMSS_KEY}\"\n  type: local_keystore\n  voting_keystore_path: {}\n  voting_keystore_password: password\n",
+        bad_path.display()
+    );
+    fs::write(&config, format!("{invalid}{original}")).unwrap();
+
+    let error = load(&dir).await.err().unwrap();
+    assert!(error.contains("UnableToParseVotingKeystore"), "{error}");
+    assert!(!dir.path().join("xmss.json.lock").exists());
+    assert!(!dir.path().join("missing.json.lock").exists());
+
+    fs::write(&config, original).unwrap();
+    assert_eq!(load(&dir).await.unwrap().num_enabled(), 3);
+}
+
+#[tokio::test]
+async fn duplicate_local_xmss_key_uses_first_definition() {
+    let dir = dir_with_validators(&Keypair::random(), &tree_cache());
+    let config = dir.path().join(CONFIG_FILENAME);
+    let original = fs::read_to_string(&config).unwrap();
+    let (local_xmss, rest) = original.trim_start().split_once("\n- enabled:").unwrap();
+    let duplicate = local_xmss.replace("xmss.json", "missing.json");
+    fs::write(
+        &config,
+        format!("{local_xmss}\n{duplicate}\n- enabled:{rest}"),
+    )
+    .unwrap();
+    assert_eq!(load(&dir).await.unwrap().num_enabled(), 3);
+}
+
+#[tokio::test]
 async fn disables_entries_of_both_kinds() {
     let dir = dir_with_validators(&Keypair::random(), &tree_cache());
     let mut validators = load(&dir).await.unwrap();
