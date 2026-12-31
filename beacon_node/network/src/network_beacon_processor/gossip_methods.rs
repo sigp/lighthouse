@@ -30,6 +30,7 @@ use beacon_chain::{
     observed_operations::ObservationOutcome,
     payload_attestation_verification::{
         Error as PayloadAttestationError, VerifiedPayloadAttestationMessage,
+        VerifiedPayloadAttestationMessageIzar,
     },
     sync_committee_verification::{self, Error as SyncCommitteeError},
     validator_monitor::{get_block_delay_ms, get_slot_delay_ms},
@@ -53,8 +54,8 @@ use tracing::{Span, debug, error, info, instrument, trace, warn};
 use types::{
     Attestation, AttestationData, AttestationRef, AttesterSlashing, ColumnIndex, DataColumnSidecar,
     DataColumnSubnetId, EthSpec, Hash256, IndexedAttestation, LightClientFinalityUpdate,
-    LightClientOptimisticUpdate, PartialDataColumn, PayloadAttestationMessage, ProposerSlashing,
-    SignedAggregateAndProof, SignedBeaconBlock, SignedBlsToExecutionChange,
+    LightClientOptimisticUpdate, PartialDataColumn, PayloadAttestationMessageByFork,
+    ProposerSlashing, SignedAggregateAndProof, SignedBeaconBlock, SignedBlsToExecutionChange,
     SignedContributionAndProof, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
     SignedProposerPreferences, SignedVoluntaryExit, SingleAttestation, Slot, SubnetId,
     SyncCommitteeMessage, SyncSubnetId, block::BlockImportSource, data::CellBitmap,
@@ -4490,27 +4491,24 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         }
     }
 
-    #[instrument(
-        level = "trace",
-        skip_all,
-        fields(
-            peer_id = %peer_id,
-            slot = %payload_attestation_message.data.slot,
-            validator_index = payload_attestation_message.validator_index,
-        )
-    )]
     pub fn process_gossip_payload_attestation(
         self: &Arc<Self>,
         message_id: MessageId,
         peer_id: PeerId,
-        payload_attestation_message: Box<PayloadAttestationMessage>,
+        payload_attestation_message: impl Into<PayloadAttestationMessageByFork>,
         reprocess_allowance: ReprocessAllowance,
     ) {
-        // Clone the message for verification, retaining the original so that it can be
-        // re-queued if it references a block we haven't seen yet.
-        let result = self.chain.verify_payload_attestation_message_for_gossip(
-            payload_attestation_message.as_ref().clone(),
-        );
+        let payload_attestation_message = payload_attestation_message.into();
+        let result = match &payload_attestation_message {
+            PayloadAttestationMessageByFork::Gloas(message) => self
+                .chain
+                .verify_payload_attestation_message_for_gossip(message.as_ref().clone())
+                .map(VerifiedPayloadVote::Gloas),
+            PayloadAttestationMessageByFork::Izar(message) => self
+                .chain
+                .verify_izar_payload_attestation_for_gossip(message.as_ref().clone())
+                .map(VerifiedPayloadVote::Izar),
+        };
 
         self.process_gossip_payload_attestation_result(
             result,
@@ -4523,10 +4521,10 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
 
     fn process_gossip_payload_attestation_result(
         self: &Arc<Self>,
-        result: Result<VerifiedPayloadAttestationMessage<T>, PayloadAttestationError>,
+        result: Result<VerifiedPayloadVote<T>, PayloadAttestationError>,
         message_id: MessageId,
         peer_id: PeerId,
-        payload_attestation_message: Box<PayloadAttestationMessage>,
+        payload_attestation_message: PayloadAttestationMessageByFork,
         reprocess_allowance: ReprocessAllowance,
     ) {
         match result {
@@ -4538,16 +4536,24 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                         &metrics::BEACON_PROCESSOR_PAYLOAD_ATTESTATION_FORK_CHOICE_SLOT_START_DELAY_TIME,
                         get_slot_delay_ms(
                             now,
-                            payload_attestation_message.data.slot,
+                            payload_attestation_message.data().slot,
                             &self.chain.slot_clock,
                         ),
                     );
                 }
 
-                if let Err(e) = self.chain.apply_payload_attestation_to_fork_choice(
-                    verified.indexed_payload_attestation(),
-                    verified.ptc(),
-                ) {
+                let result = match &verified {
+                    VerifiedPayloadVote::Gloas(vote) => {
+                        self.chain.apply_payload_attestation_to_fork_choice(
+                            vote.indexed_payload_attestation(),
+                            vote.ptc(),
+                        )
+                    }
+                    VerifiedPayloadVote::Izar(vote) => self
+                        .chain
+                        .apply_izar_payload_attestation_to_fork_choice(vote),
+                };
+                if let Err(e) = result {
                     match e {
                         BeaconChainError::ForkChoiceError(
                             ForkChoiceError::InvalidPayloadAttestation(e),
@@ -4574,7 +4580,9 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     }
                 }
 
-                if let Err(e) = self.chain.add_payload_attestation_to_pool(&verified) {
+                if let VerifiedPayloadVote::Gloas(vote) = &verified
+                    && let Err(e) = self.chain.add_payload_attestation_to_pool(vote)
+                {
                     warn!(
                         reason = ?e,
                         %peer_id,
@@ -4583,7 +4591,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 }
 
                 // The PTC saw the payload but we have not: fetch it before we build on this block.
-                let data = &payload_attestation_message.data;
+                let data = payload_attestation_message.data();
                 if data.payload_present
                     && !self
                         .chain
@@ -4612,10 +4620,10 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         peer_id: PeerId,
         message_id: MessageId,
         error: PayloadAttestationError,
-        payload_attestation_message: Box<PayloadAttestationMessage>,
+        payload_attestation_message: PayloadAttestationMessageByFork,
         reprocess_allowance: ReprocessAllowance,
     ) {
-        let message_slot = payload_attestation_message.data.slot;
+        let message_slot = payload_attestation_message.data().slot;
         match &error {
             PayloadAttestationError::FutureSlot { .. } => {
                 self.gossip_penalize_peer(
@@ -4689,6 +4697,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 self.propagate_validation_result(message_id, peer_id, MessageAcceptance::Ignore);
             }
             PayloadAttestationError::PreGloasSlot { .. }
+            | PayloadAttestationError::WrongFork { .. }
             | PayloadAttestationError::NotInPTC { .. } => {
                 self.propagate_validation_result(message_id, peer_id, MessageAcceptance::Reject);
                 self.gossip_penalize_peer(
@@ -4724,6 +4733,11 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             }
         }
     }
+}
+
+enum VerifiedPayloadVote<T: BeaconChainTypes> {
+    Gloas(VerifiedPayloadAttestationMessage<T>),
+    Izar(VerifiedPayloadAttestationMessageIzar<T::EthSpec>),
 }
 
 #[cfg(test)]

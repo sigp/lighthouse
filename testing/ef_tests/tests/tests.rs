@@ -1087,6 +1087,11 @@ fn fork_choice_get_head() {
 }
 
 #[test]
+fn fork_choice_payload_boost() {
+    ForkChoiceHandler::<Spec>::new("payload_boost").run();
+}
+
+#[test]
 fn fork_choice_on_attestation() {
     ForkChoiceHandler::<Spec>::new("on_attestation").run();
 }

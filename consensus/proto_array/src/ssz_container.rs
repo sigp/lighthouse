@@ -64,6 +64,7 @@ impl TryFrom<(SszContainerV29, JustifiedBalances)> for ProtoArrayForkChoice {
             nodes: from.nodes,
             indices: from.indices.into_iter().collect::<HashMap<_, _>>(),
             children: Vec::new(),
+            boost_parent_equivocating_weight: None,
         };
         proto_array.rebuild_children_index()?;
 

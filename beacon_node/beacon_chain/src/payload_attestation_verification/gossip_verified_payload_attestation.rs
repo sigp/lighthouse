@@ -14,7 +14,7 @@ use state_processing::builder_deposits_cache::OnboardBuildersCache;
 use state_processing::per_block_processing::signature_sets::indexed_payload_attestation_signature_set_from_pubkeys;
 use types::{
     AttestationShufflingId, ChainSpec, EthSpec, Hash256, IndexedPayloadAttestation, PTC,
-    PayloadAttestationMessage, Slot,
+    PayloadAttestationMessage, PayloadAttestationMessageIzar, Slot,
 };
 
 pub struct GossipVerificationContext<'a, T: BeaconChainTypes> {
@@ -47,12 +47,12 @@ impl<T: BeaconChainTypes> VerifiedPayloadAttestationMessage<T> {
         let validator_index = payload_attestation_message.validator_index;
 
         // [REJECT] The payload attestation's slot is at or after the Gloas fork.
-        if !ctx
-            .spec
-            .fork_name_at_slot::<T::EthSpec>(slot)
-            .gloas_enabled()
-        {
+        let fork = ctx.spec.fork_name_at_slot::<T::EthSpec>(slot);
+        if !fork.gloas_enabled() {
             return Err(Error::PreGloasSlot { slot });
+        }
+        if fork.izar_enabled() {
+            return Err(Error::WrongFork { slot });
         }
 
         // [IGNORE] `data.slot` is within the `MAXIMUM_GOSSIP_CLOCK_DISPARITY` allowance.
@@ -199,7 +199,101 @@ impl<T: BeaconChainTypes> VerifiedPayloadAttestationMessage<T> {
     }
 }
 
+/// An Izar payload vote verified against the state of its referenced block.
+#[derive(Debug)]
+pub struct VerifiedPayloadAttestationMessageIzar<E: EthSpec> {
+    message: PayloadAttestationMessageIzar,
+    ptc: PTC<E>,
+}
+
+impl<E: EthSpec> VerifiedPayloadAttestationMessageIzar<E> {
+    pub fn message(&self) -> &PayloadAttestationMessageIzar {
+        &self.message
+    }
+
+    pub fn ptc(&self) -> &PTC<E> {
+        &self.ptc
+    }
+}
+
 impl<T: BeaconChainTypes> BeaconChain<T> {
+    pub fn verify_izar_payload_attestation_for_gossip(
+        &self,
+        message: PayloadAttestationMessageIzar,
+    ) -> Result<VerifiedPayloadAttestationMessageIzar<T::EthSpec>, Error> {
+        let slot = message.data.slot;
+        let validator_index = message.validator_index;
+        let beacon_block_root = message.data.beacon_block_root;
+        if !self
+            .spec
+            .fork_name_at_slot::<T::EthSpec>(slot)
+            .izar_enabled()
+        {
+            return Err(Error::WrongFork { slot });
+        }
+        if self
+            .observed_payload_attesters
+            .read()
+            .validator_has_been_observed(slot, validator_index as usize)
+            .map_err(BeaconChainError::from)?
+        {
+            return Err(Error::PriorPayloadAttestationMessageKnown {
+                validator_index,
+                slot,
+            });
+        }
+        verify_propagation_slot_range(&self.slot_clock, slot, &self.spec)?;
+
+        let block = self
+            .canonical_head
+            .fork_choice_read_lock()
+            .get_block(&beacon_block_root)
+            .ok_or(Error::UnknownHeadBlock { beacon_block_root })?;
+        if block.slot != slot {
+            return Err(Error::BlockNotAtSlot {
+                beacon_block_root,
+                block_slot: block.slot,
+                data_slot: slot,
+            });
+        }
+        let state = self
+            .store
+            .get_state(&block.state_root, Some(block.slot), true)
+            .map_err(BeaconChainError::from)?
+            .ok_or(BeaconChainError::MissingBeaconState(block.state_root))?;
+        if validator_index as usize >= state.validators().len() {
+            return Err(Error::UnknownValidatorIndex(validator_index));
+        }
+        let ptc = state
+            .get_ptc(slot, &self.spec)
+            .map_err(BeaconChainError::from)?;
+        if !ptc.0.contains(&(validator_index as usize)) {
+            return Err(Error::NotInPTC {
+                validator_index,
+                slot,
+            });
+        }
+        if !message
+            .verify_signature(&state, &self.spec)
+            .map_err(BeaconChainError::from)?
+        {
+            return Err(Error::InvalidSignature);
+        }
+        if self
+            .observed_payload_attesters
+            .write()
+            .observe_validator(slot, validator_index as usize, ())
+            .map_err(BeaconChainError::from)?
+        {
+            return Err(Error::PriorPayloadAttestationMessageKnown {
+                validator_index,
+                slot,
+            });
+        }
+
+        Ok(VerifiedPayloadAttestationMessageIzar { message, ptc })
+    }
+
     pub fn payload_attestation_gossip_context(&self) -> GossipVerificationContext<'_, T> {
         GossipVerificationContext {
             slot_clock: &self.slot_clock,

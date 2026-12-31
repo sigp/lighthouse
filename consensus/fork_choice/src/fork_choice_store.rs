@@ -50,6 +50,19 @@ pub trait ForkChoiceStore<E: EthSpec>: Sized {
     /// Returns balances from the `state` identified by `justified_checkpoint.root`.
     fn justified_balances(&self) -> &JustifiedBalances;
 
+    /// Refresh the justification weights for the current fork if the vote set has changed.
+    fn refresh_justified_balances(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// Compute equivocation weight in the boosted block's parent committee using justified balances.
+    fn boost_parent_equivocating_weight(
+        &self,
+        _parent: &proto_array::Block,
+    ) -> Result<u64, Self::Error> {
+        Ok(0)
+    }
+
     /// Returns the `finalized_checkpoint`.
     fn finalized_checkpoint(&self) -> &Checkpoint;
 

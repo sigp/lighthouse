@@ -61,3 +61,5 @@ ssz_static/ValidatorDepositRequests
 ssz_static/ValidatorPQRegistrationRequests
 ssz_static/WithdrawalRequests
 ssz_static/Withdrawals
+fork_choice/get_head
+fork_choice/payload_boost

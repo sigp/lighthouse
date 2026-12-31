@@ -9,8 +9,9 @@ use educe::Educe;
 use fixed_bytes::FixedBytesExtended;
 use fork_choice::ForkChoiceStore;
 use proto_array::JustifiedBalances;
-use safe_arith::ArithError;
+use safe_arith::{ArithError, SafeArith};
 use ssz_derive::{Decode, Encode};
+use state_processing::state_advance::{self, complete_state_advance};
 use std::collections::BTreeSet;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -19,7 +20,7 @@ use superstruct::superstruct;
 use tracing::debug;
 use types::{
     AbstractExecPayload, BeaconBlockRef, BeaconState, BeaconStateError, Checkpoint, Epoch, EthSpec,
-    Hash256, Slot,
+    Hash256, RelativeEpoch, Slot,
 };
 
 #[derive(Debug)]
@@ -31,6 +32,7 @@ pub enum Error {
     BeaconStateError(BeaconStateError),
     UnalignedCheckpoint { block_slot: Slot, state_slot: Slot },
     Arith(ArithError),
+    StateAdvance(state_advance::Error),
 }
 
 impl From<BeaconStateError> for Error {
@@ -72,20 +74,25 @@ impl BalancesCache {
     ) -> Result<(), Error> {
         let epoch = state.current_epoch();
         if self.position(epoch_boundary_root, epoch).is_none() {
-            let item = CacheItem {
-                block_root: epoch_boundary_root,
+            self.insert_balances(
+                epoch_boundary_root,
                 epoch,
-                justified_balances: JustifiedBalances::from_justified_state(state)?,
-            };
-
-            if self.items.len() == MAX_BALANCE_CACHE_SIZE {
-                self.items.remove(0);
-            }
-
-            self.items.push(item);
+                JustifiedBalances::from_justified_state(state)?,
+            );
         }
 
         Ok(())
+    }
+
+    fn insert_balances(&mut self, block_root: Hash256, epoch: Epoch, balances: JustifiedBalances) {
+        if self.items.len() == MAX_BALANCE_CACHE_SIZE {
+            self.items.remove(0);
+        }
+        self.items.push(CacheItem {
+            block_root,
+            epoch,
+            justified_balances: balances,
+        });
     }
 
     fn position(&self, block_root: Hash256, epoch: Epoch) -> Option<usize> {
@@ -115,6 +122,7 @@ pub struct BeaconForkChoiceStore<E: EthSpec, Hot: ItemStore, Cold: ItemStore> {
     finalized_checkpoint: Checkpoint,
     justified_checkpoint: Checkpoint,
     justified_balances: JustifiedBalances,
+    weights_epoch: Epoch,
     justified_state_root: Hash256,
     unrealized_justified_checkpoint: Checkpoint,
     unrealized_justified_state_root: Hash256,
@@ -130,6 +138,62 @@ where
     Hot: ItemStore,
     Cold: ItemStore,
 {
+    fn weights_epoch(&self, checkpoint: Checkpoint) -> Epoch {
+        self.store
+            .spec
+            .izar_fork_epoch
+            .filter(|fork_epoch| *fork_epoch <= self.time.epoch(E::slots_per_epoch()))
+            .map_or(checkpoint.epoch, |fork_epoch| {
+                checkpoint.epoch.max(fork_epoch)
+            })
+    }
+
+    fn get_justified_balances(
+        &mut self,
+        checkpoint: Checkpoint,
+        state_root: Hash256,
+    ) -> Result<(JustifiedBalances, Epoch), Error> {
+        let epoch = self.weights_epoch(checkpoint);
+        if let Some(balances) = self.balances_cache.get(checkpoint.root, epoch) {
+            metrics::inc_counter(&metrics::BALANCES_CACHE_HITS);
+            return Ok((balances, epoch));
+        }
+        metrics::inc_counter(&metrics::BALANCES_CACHE_MISSES);
+
+        let state = if epoch == checkpoint.epoch {
+            self.store
+                .get_state(&state_root, None, true)
+                .map_err(Error::FailedToReadState)?
+                .ok_or(Error::MissingState(state_root))?
+        } else {
+            // Advance the original block at the checkpoint root, independent of the selected head.
+            let block = self
+                .store
+                .get_blinded_block(&checkpoint.root)
+                .map_err(Error::FailedToReadBlock)?
+                .ok_or(Error::MissingBlock(checkpoint.root))?;
+            let state_root = block.state_root();
+            let mut state = self
+                .store
+                .get_state(&state_root, Some(block.slot()), true)
+                .map_err(Error::FailedToReadState)?
+                .ok_or(Error::MissingState(state_root))?;
+            complete_state_advance(
+                &mut state,
+                Some(state_root),
+                epoch.start_slot(E::slots_per_epoch()),
+                None,
+                &self.store.spec,
+            )
+            .map_err(Error::StateAdvance)?;
+            state
+        };
+        let balances = JustifiedBalances::from_justified_state(&state)?;
+        self.balances_cache
+            .insert_balances(checkpoint.root, epoch, balances.clone());
+        Ok((balances, epoch))
+    }
+
     /// Initialize `Self` from some `anchor` checkpoint which may or may not be the genesis state.
     ///
     /// ## Specification
@@ -181,6 +245,7 @@ where
             time: anchor_state.slot(),
             justified_checkpoint,
             justified_balances,
+            weights_epoch: justified_checkpoint.epoch,
             justified_state_root,
             finalized_checkpoint,
             unrealized_justified_checkpoint: justified_checkpoint,
@@ -216,20 +281,14 @@ where
         let justified_checkpoint = persisted.justified_checkpoint;
         let justified_state_root = persisted.justified_state_root;
 
-        let update_cache = true;
-        let justified_state = store
-            .get_hot_state(&justified_state_root, update_cache)
-            .map_err(Error::FailedToReadState)?
-            .ok_or(Error::MissingState(justified_state_root))?;
-
-        let justified_balances = JustifiedBalances::from_justified_state(&justified_state)?;
-        Ok(Self {
+        let mut fc_store = Self {
             store,
             balances_cache: <_>::default(),
             time: persisted.time,
             finalized_checkpoint: persisted.finalized_checkpoint,
             justified_checkpoint,
-            justified_balances,
+            justified_balances: JustifiedBalances::default(),
+            weights_epoch: justified_checkpoint.epoch,
             justified_state_root,
             unrealized_justified_checkpoint: persisted.unrealized_justified_checkpoint,
             unrealized_justified_state_root: persisted.unrealized_justified_state_root,
@@ -237,7 +296,9 @@ where
             proposer_boost_root: persisted.proposer_boost_root,
             equivocating_indices: persisted.equivocating_indices,
             _phantom: PhantomData,
-        })
+        };
+        fc_store.set_justified_checkpoint(justified_checkpoint, justified_state_root)?;
+        Ok(fc_store)
     }
 }
 
@@ -343,30 +404,49 @@ where
         checkpoint: Checkpoint,
         justified_state_root: Hash256,
     ) -> Result<(), Error> {
+        let (balances, epoch) = self.get_justified_balances(checkpoint, justified_state_root)?;
         self.justified_checkpoint = checkpoint;
         self.justified_state_root = justified_state_root;
-
-        if let Some(justified_balances) = self.balances_cache.get(
-            self.justified_checkpoint.root,
-            self.justified_checkpoint.epoch,
-        ) {
-            metrics::inc_counter(&metrics::BALANCES_CACHE_HITS);
-            self.justified_balances = justified_balances;
-        } else {
-            metrics::inc_counter(&metrics::BALANCES_CACHE_MISSES);
-
-            // Justified state is reasonably useful to cache, it might be finalized soon.
-            let update_cache = true;
-            let state = self
-                .store
-                .get_hot_state(&self.justified_state_root, update_cache)
-                .map_err(Error::FailedToReadState)?
-                .ok_or(Error::MissingState(self.justified_state_root))?;
-
-            self.justified_balances = JustifiedBalances::from_justified_state(&state)?;
-        }
-
+        self.justified_balances = balances;
+        self.weights_epoch = epoch;
         Ok(())
+    }
+
+    fn refresh_justified_balances(&mut self) -> Result<(), Error> {
+        if self.weights_epoch != self.weights_epoch(self.justified_checkpoint) {
+            let (balances, epoch) =
+                self.get_justified_balances(self.justified_checkpoint, self.justified_state_root)?;
+            self.justified_balances = balances;
+            self.weights_epoch = epoch;
+        }
+        Ok(())
+    }
+
+    fn boost_parent_equivocating_weight(&self, parent: &proto_array::Block) -> Result<u64, Error> {
+        if self.equivocating_indices.is_empty() {
+            return Ok(0);
+        }
+        let mut state = self
+            .store
+            .get_state(&parent.state_root, Some(parent.slot), true)
+            .map_err(Error::FailedToReadState)?
+            .ok_or(Error::MissingState(parent.state_root))?;
+        state.build_committee_cache(RelativeEpoch::Current, &self.store.spec)?;
+        let balances = &self.justified_balances;
+        state
+            .get_beacon_committees_at_slot(parent.slot)?
+            .iter()
+            .flat_map(|committee| committee.committee)
+            .filter(|&&index| self.equivocating_indices.contains(&(index as u64)))
+            .try_fold(0u64, |total, &index| {
+                let balance = balances.effective_balances.get(index).copied().unwrap_or(0);
+                let slashed = balances
+                    .slashed_balances
+                    .get(&(index as u64))
+                    .copied()
+                    .unwrap_or(0);
+                Ok(total.safe_add(balance)?.safe_add(slashed)?)
+            })
     }
 
     fn set_unrealized_justified_checkpoint(&mut self, checkpoint: Checkpoint, state_root: Hash256) {

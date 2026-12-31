@@ -12,7 +12,7 @@ use ssz_derive::{Decode, Encode};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use superstruct::superstruct;
-use typenum::U512;
+use typenum::{U512, Unsigned};
 use types::{
     AttestationShufflingId, ChainSpec, Checkpoint, Epoch, EthSpec, ExecutionBlockHash, Hash256,
     Slot,
@@ -266,11 +266,23 @@ impl ProtoNode {
         }
     }
 
+    fn ptc_size<E: EthSpec>(&self, spec: &ChainSpec) -> usize {
+        if spec.fork_name_at_slot::<E>(self.slot()).izar_enabled() {
+            E::PtcSizeIzar::to_usize()
+        } else {
+            E::ptc_size()
+        }
+    }
+
     /// Checks if `timely` matches our view of payload timeliness.
     /// Returns whether the execution payload for the node is considered `timely`
     /// (or not `timely` when `timely` is `false`), taking into consideration local
     /// availability and PTC votes.
-    pub fn payload_timeliness<E: EthSpec>(&self, timely: bool) -> Result<bool, Error> {
+    pub fn payload_timeliness<E: EthSpec>(
+        &self,
+        timely: bool,
+        spec: &ChainSpec,
+    ) -> Result<bool, Error> {
         let Ok(node) = self.as_v29() else {
             return Err(Error::InvalidNodeVariant {
                 block_root: self.root(),
@@ -282,7 +294,7 @@ impl ProtoNode {
             return Ok(!timely);
         }
 
-        self.ptc_votes_timeliness::<E>(timely)
+        self.ptc_votes_timeliness::<E>(timely, spec)
     }
 
     /// The PTC's verdict on payload timeliness, from votes alone.
@@ -290,7 +302,11 @@ impl ProtoNode {
     /// Unlike [`Self::payload_timeliness`] this does NOT consult local payload availability, so it
     /// can answer "did the PTC see the payload?" even when this node never received it. Returns
     /// whether more than `PAYLOAD_TIMELY_THRESHOLD` PTC members voted `timely`.
-    pub fn ptc_votes_timeliness<E: EthSpec>(&self, timely: bool) -> Result<bool, Error> {
+    pub fn ptc_votes_timeliness<E: EthSpec>(
+        &self,
+        timely: bool,
+        spec: &ChainSpec,
+    ) -> Result<bool, Error> {
         let Ok(node) = self.as_v29() else {
             return Err(Error::InvalidNodeVariant {
                 block_root: self.root(),
@@ -306,14 +322,18 @@ impl ProtoNode {
                 .num_set_bits()
                 .saturating_sub(node.payload_timeliness_votes.num_set_bits())
         };
-        Ok(matching_votes > E::payload_timely_threshold())
+        Ok(matching_votes > self.ptc_size::<E>(spec) / 2)
     }
 
     /// Checks if `available` matches our view of payload data availability.
     /// Return whether the blob data for the node is considered `available`
     /// (or not, when `available` is `False`), taking into consideration local
     /// availability and PTC votes.
-    pub fn payload_data_availability<E: EthSpec>(&self, available: bool) -> Result<bool, Error> {
+    pub fn payload_data_availability<E: EthSpec>(
+        &self,
+        available: bool,
+        spec: &ChainSpec,
+    ) -> Result<bool, Error> {
         let Ok(node) = self.as_v29() else {
             return Err(Error::InvalidNodeVariant {
                 block_root: self.root(),
@@ -325,7 +345,7 @@ impl ProtoNode {
             return Ok(!available);
         }
 
-        self.ptc_votes_data_availability::<E>(available)
+        self.ptc_votes_data_availability::<E>(available, spec)
     }
 
     /// The PTC's verdict on blob data availability, from votes alone.
@@ -334,7 +354,11 @@ impl ProtoNode {
     /// availability, so it can answer "did the PTC see the data?" even when this node never
     /// received the payload. Returns whether more than `DATA_AVAILABILITY_TIMELY_THRESHOLD`
     /// PTC members voted `available`.
-    pub fn ptc_votes_data_availability<E: EthSpec>(&self, available: bool) -> Result<bool, Error> {
+    pub fn ptc_votes_data_availability<E: EthSpec>(
+        &self,
+        available: bool,
+        spec: &ChainSpec,
+    ) -> Result<bool, Error> {
         let Ok(node) = self.as_v29() else {
             return Err(Error::InvalidNodeVariant {
                 block_root: self.root(),
@@ -350,7 +374,7 @@ impl ProtoNode {
                 .num_set_bits()
                 .saturating_sub(node.payload_data_availability_votes.num_set_bits())
         };
-        Ok(matching_votes > E::data_availability_timely_threshold())
+        Ok(matching_votes > self.ptc_size::<E>(spec) / 2)
     }
 }
 
@@ -472,6 +496,9 @@ pub struct ProtoArray {
     /// node `i`. Maintained incrementally by `on_block` and `maybe_prune`.
     #[serde(skip)]
     pub children: Vec<Vec<usize>>,
+    /// Equivocating core weight in the boosted block's parent committee.
+    #[serde(skip)]
+    pub boost_parent_equivocating_weight: Option<(Hash256, u64)>,
 }
 
 impl ProtoArray {
@@ -827,9 +854,16 @@ impl ProtoArray {
             calculate_committee_fraction::<E>(justified_balances, spec.reorg_head_weight_threshold)
                 .unwrap_or(0);
 
+        let equivocating_weight = self
+            .boost_parent_equivocating_weight
+            .filter(|(root, _)| *root == head_node.root())
+            .map_or_else(
+                || head_node.equivocating_attestation_score().unwrap_or(0),
+                |(_, weight)| weight,
+            );
         let head_weight = head_node
             .attestation_score(PayloadStatus::Pending)
-            .saturating_add(head_node.equivocating_attestation_score().unwrap_or(0));
+            .saturating_add(equivocating_weight);
 
         head_weight < reorg_threshold
     }
@@ -1519,6 +1553,7 @@ impl ProtoArray {
                         proto_node,
                         current_slot,
                         proposer_boost_root,
+                        spec,
                     )?;
                     Ok((child, weight, payload_status_tiebreaker))
                 })
@@ -1755,12 +1790,14 @@ impl ProtoArray {
                     proto_node,
                     current_slot,
                     proposer_boost_root,
+                    spec,
                 )?;
                 let empty_tb = self.get_payload_status_tiebreaker::<E>(
                     &empty_fc,
                     proto_node,
                     current_slot,
                     proposer_boost_root,
+                    spec,
                 )?;
                 if full_tb >= empty_tb {
                     Ok(PayloadStatus::Full)
@@ -1954,6 +1991,7 @@ impl ProtoArray {
         proto_node: &ProtoNode,
         current_slot: Slot,
         proposer_boost_root: Hash256,
+        spec: &ChainSpec,
     ) -> Result<u8, Error> {
         if fc_node.payload_status == PayloadStatus::Pending
             || proto_node.slot().saturating_add(1_u64) != current_slot
@@ -1966,6 +2004,7 @@ impl ProtoArray {
             proto_node,
             current_slot,
             proposer_boost_root,
+            spec,
         )? {
             Ok(2)
         } else {
@@ -1982,6 +2021,7 @@ impl ProtoArray {
         fc_node: &IndexedForkChoiceNode,
         proto_node: &ProtoNode,
         current_slot: Slot,
+        spec: &ChainSpec,
     ) -> Result<bool, Error> {
         if fc_node.payload_status == PayloadStatus::Pending {
             return Err(Error::InvalidPayloadStatus {
@@ -2001,11 +2041,11 @@ impl ProtoArray {
         // Check that false votes have not achieved an absolute majority. This allows the payload to be
         // considered available when either a majority have voted true or not enough votes have
         // been cast either way.
-        if proto_node.payload_data_availability::<E>(false)? {
+        if proto_node.payload_data_availability::<E>(false, spec)? {
             return Ok(false);
         }
 
-        if proto_node.payload_timeliness::<E>(false)? {
+        if proto_node.payload_timeliness::<E>(false, spec)? {
             return Ok(false);
         }
 
@@ -2018,6 +2058,7 @@ impl ProtoArray {
         proto_node: &ProtoNode,
         current_slot: Slot,
         proposer_boost_root: Hash256,
+        spec: &ChainSpec,
     ) -> Result<bool, Error> {
         if proto_node.slot().saturating_add(1u64) != current_slot {
             return Err(Error::ShouldExtendPayloadInvalidSlot {
@@ -2062,10 +2103,28 @@ impl ProtoArray {
             .ok_or(Error::InvalidNodeIndex(parent_index))?
             .root();
 
-        Ok((proto_node.payload_timeliness::<E>(true)?
-            && proto_node.payload_data_availability::<E>(true)?)
-            || proposer_boost_parent_root != fc_node.root
-            || proposer_boost_node.is_parent_node_full())
+        if proposer_boost_parent_root != fc_node.root || proposer_boost_node.is_parent_node_full() {
+            return Ok(true);
+        }
+
+        let mut enough_votes = proto_node.payload_timeliness::<E>(true, spec)?
+            && proto_node.payload_data_availability::<E>(true, spec)?;
+        if enough_votes && spec.fork_name_at_slot::<E>(current_slot).izar_enabled() {
+            let required_margin =
+                proto_node.ptc_size::<E>(spec) as u64 * spec.proposer_score_boost / 100;
+            let num_voters = node.ptc_participation.num_set_bits();
+            enough_votes = [
+                node.payload_timeliness_votes.num_set_bits(),
+                node.payload_data_availability_votes.num_set_bits(),
+            ]
+            .iter()
+            .all(|&in_favor| {
+                let opposed = num_voters.saturating_sub(in_favor);
+                in_favor as u64 > opposed as u64 + required_margin
+            });
+        }
+
+        Ok(enough_votes)
     }
 
     /// Update the tree with new finalization information. The tree is only actually pruned if both

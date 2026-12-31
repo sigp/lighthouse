@@ -709,7 +709,7 @@ fn publish_payload_attestation_messages<T: BeaconChainTypes>(
             Ok(verified) => {
                 utils::publish_pubsub_message(
                     network_tx,
-                    PubsubMessage::PayloadAttestation(Box::new(message)),
+                    PubsubMessage::PayloadAttestation(Box::new(message).into()),
                 )?;
 
                 if let Err(e) = chain.apply_payload_attestation_to_fork_choice(

@@ -13,7 +13,7 @@ use types::{
     Hash256, LightClientFinalityUpdate, LightClientOptimisticUpdate, PartialDataColumn,
     PartialDataColumnFulu, PartialDataColumnGloas, PartialDataColumnGroupId,
     PartialDataColumnHeader, PartialDataColumnSidecarFulu, PartialDataColumnSidecarGloas,
-    PayloadAttestationMessage, ProposerSlashing, ProposerSlashingBase, ProposerSlashingIzar,
+    PayloadAttestationMessageByFork, ProposerSlashing, ProposerSlashingBase, ProposerSlashingIzar,
     SignedAggregateAndProof, SignedAggregateAndProofBase, SignedAggregateAndProofElectra,
     SignedAggregateAndProofGloas, SignedBeaconBlock, SignedBlsToExecutionChange,
     SignedContributionAndProof, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
@@ -46,7 +46,7 @@ pub enum PubsubMessage<E: EthSpec> {
     /// Gossipsub message providing notification of a signed execution payload envelope.
     ExecutionPayload(Box<SignedExecutionPayloadEnvelope<E>>),
     /// Gossipsub message providing notification of a payload attestation message.
-    PayloadAttestation(Box<PayloadAttestationMessage>),
+    PayloadAttestation(PayloadAttestationMessageByFork),
     /// Gossipsub message providing notification of a signed execution payload bid.
     ExecutionPayloadBid(Box<SignedExecutionPayloadBid<E>>),
     /// Gossipsub message providing notification of signed proposer preferences.
@@ -464,11 +464,17 @@ impl<E: EthSpec> PubsubMessage<E> {
                         )))
                     }
                     GossipKind::PayloadAttestation => {
-                        let payload_attestation = PayloadAttestationMessage::from_ssz_bytes(data)
-                            .map_err(|e| format!("{:?}", e))?;
-                        Ok(PubsubMessage::PayloadAttestation(Box::new(
-                            payload_attestation,
-                        )))
+                        let fork_name = *fork_context
+                            .get_fork_from_context_bytes(gossip_topic.fork_digest)
+                            .ok_or_else(|| {
+                                format!(
+                                    "Unknown gossipsub fork digest: {:?}",
+                                    gossip_topic.fork_digest
+                                )
+                            })?;
+                        PayloadAttestationMessageByFork::from_ssz_bytes_by_fork(data, fork_name)
+                            .map(PubsubMessage::PayloadAttestation)
+                            .map_err(|e| format!("{e:?}"))
                     }
                     GossipKind::ProposerPreferences => {
                         let proposer_preferences = SignedProposerPreferences::from_ssz_bytes(data)
@@ -686,10 +692,10 @@ impl<E: EthSpec> std::fmt::Display for PubsubMessage<E> {
                 write!(
                     f,
                     "Payload Attestation Message: slot: {:?}, beacon block root: {:?}, payload present: {:?}, blob data available: {:?}",
-                    data.data.slot,
-                    data.data.beacon_block_root,
-                    data.data.payload_present,
-                    data.data.blob_data_available
+                    data.data().slot,
+                    data.data().beacon_block_root,
+                    data.data().payload_present,
+                    data.data().blob_data_available
                 )
             }
             PubsubMessage::ExecutionPayloadBid(data) => {

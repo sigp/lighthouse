@@ -466,7 +466,19 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
             .current_epoch_shuffling_id
             .shuffling_decision_block;
 
-        let (signature_is_valid, opt_snapshot) = if builder_index == BUILDER_INDEX_SELF_BUILD {
+        let (signature_is_valid, opt_snapshot) = if matches!(
+            signed_envelope.as_ref(),
+            SignedExecutionPayloadEnvelope::Izar(_)
+        ) {
+            let snapshot = load_snapshot_from_state_root::<T>(
+                beacon_block_root,
+                proto_block.state_root,
+                ctx.store,
+            )?;
+            let is_valid =
+                signed_envelope.verify_signature_with_state(&snapshot.pre_state, ctx.spec)?;
+            (is_valid, Some(Box::new(snapshot)))
+        } else if builder_index == BUILDER_INDEX_SELF_BUILD {
             // Fast path: self-built envelopes can be verified without loading the state.
             let mut opt_snapshot = None;
             let proposer = beacon_proposer_cache::with_proposer_cache(

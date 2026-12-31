@@ -21,7 +21,7 @@ use types::{
     AbstractExecPayload, AttestationData, AttestationShufflingId, AttesterSlashingRef,
     BeaconBlockRef, BeaconState, BeaconStateError, ChainSpec, Checkpoint, Epoch, EthSpec,
     ExecPayload, ExecutionBlockHash, Hash256, IndexedAttestationRef, IndexedPayloadAttestation,
-    RelativeEpoch, SignedBeaconBlock, Slot,
+    PayloadAttestationMessageIzar, RelativeEpoch, SignedBeaconBlock, Slot,
 };
 
 #[derive(Debug)]
@@ -156,12 +156,20 @@ pub enum InvalidAttestation {
     /// The attestations aggregation bits were empty when they shouldn't be.
     EmptyAggregationBitfield,
     /// The `attestation.data.beacon_block_root` block is unknown.
-    UnknownHeadBlock { beacon_block_root: Hash256 },
+    UnknownHeadBlock {
+        beacon_block_root: Hash256,
+    },
     /// The `attestation.data.slot` is not from the same epoch as `data.target.epoch` and therefore
     /// the attestation is invalid.
-    BadTargetEpoch { target: Epoch, slot: Slot },
+    BadTargetEpoch {
+        target: Epoch,
+        slot: Slot,
+    },
     /// The target root of the attestation points to a block that we have not verified.
     UnknownTargetRoot(Hash256),
+    PreIzarTargetEpoch {
+        target: Epoch,
+    },
     /// The attestation is for an epoch in the future (with respect to the gossip clock disparity).
     FutureEpoch {
         attestation_epoch: Epoch,
@@ -180,16 +188,28 @@ pub enum InvalidAttestation {
     },
     /// The attestation is attesting to a state that is later than itself. (Viz., attesting to the
     /// future).
-    AttestsToFutureBlock { block: Slot, attestation: Slot },
+    AttestsToFutureBlock {
+        block: Slot,
+        attestation: Slot,
+    },
     /// Post-Gloas: attestation index must be 0 or 1.
-    InvalidAttestationIndex { index: u64 },
+    InvalidAttestationIndex {
+        index: u64,
+    },
     /// A same-slot attestation has a non-zero index, which is invalid post-Gloas.
-    InvalidSameSlotAttestationIndex { slot: Slot },
+    InvalidSameSlotAttestationIndex {
+        slot: Slot,
+    },
     /// Post-Gloas: attestation with index == 1 (payload_present) requires the block's
     /// payload to have been received (`root in store.payload_states`).
-    PayloadNotReceived { beacon_block_root: Hash256 },
+    PayloadNotReceived {
+        beacon_block_root: Hash256,
+    },
     /// The attestation is for the current or a future slot.
-    AttestationFromFutureSlot { attestation: Slot, current: Slot },
+    AttestationFromFutureSlot {
+        attestation: Slot,
+        current: Slot,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -577,7 +597,31 @@ where
         let current_slot = self.update_time(system_time_current_slot)?;
 
         let store = &mut self.fc_store;
+        store
+            .refresh_justified_balances()
+            .map_err(Error::ForkChoiceStoreError)?;
 
+        let proposer_boost_root = store.proposer_boost_root();
+        let boost_parent_equivocating_weight =
+            if spec.fork_name_at_slot::<E>(current_slot).izar_enabled()
+                && let Some(boosted) = self.proto_array.get_block(&proposer_boost_root)
+                && let Some(parent) = boosted
+                    .parent_root
+                    .and_then(|root| self.proto_array.get_block(&root))
+                && parent.slot.saturating_add(1u64) == boosted.slot
+            {
+                Some((
+                    parent.root,
+                    store
+                        .boost_parent_equivocating_weight(&parent)
+                        .map_err(Error::ForkChoiceStoreError)?,
+                ))
+            } else {
+                None
+            };
+        self.proto_array
+            .core_proto_array_mut()
+            .boost_parent_equivocating_weight = boost_parent_equivocating_weight;
         let head_node = self.proto_array.find_head::<E>(
             *store.justified_checkpoint(),
             *store.finalized_checkpoint(),
@@ -1184,6 +1228,14 @@ where
         }
 
         let target = indexed_attestation.data().target;
+        if let Some(fork_epoch) = spec.izar_fork_epoch
+            && fork_epoch <= self.fc_store.get_current_slot().epoch(E::slots_per_epoch())
+            && target.epoch < fork_epoch
+        {
+            return Err(InvalidAttestation::PreIzarTargetEpoch {
+                target: target.epoch,
+            });
+        }
 
         if matches!(is_from_block, AttestationFromBlock::False) {
             self.validate_target_epoch_against_current_time(target.epoch)?;
@@ -1486,6 +1538,59 @@ where
         Ok(())
     }
 
+    /// Register a signature-verified Izar PTC vote using the voted block's committee.
+    pub fn on_izar_payload_attestation(
+        &mut self,
+        system_time_current_slot: Slot,
+        vote: &PayloadAttestationMessageIzar,
+        ptc: &[usize],
+    ) -> Result<(), Error<T::Error>> {
+        self.update_time(system_time_current_slot)?;
+
+        let data = &vote.data;
+        let block = self.proto_array.get_block(&data.beacon_block_root).ok_or(
+            InvalidPayloadAttestation::UnknownHeadBlock {
+                beacon_block_root: data.beacon_block_root,
+            },
+        )?;
+        if block.slot != data.slot {
+            return Ok(());
+        }
+
+        let validator_index = vote.validator_index as usize;
+        if !ptc.contains(&validator_index) {
+            return Err(
+                InvalidPayloadAttestation::PayloadAttestationAttestersNotInPtc {
+                    attesting_indices_len: 1,
+                    attesting_indices_in_ptc: 0,
+                }
+                .into(),
+            );
+        }
+        let current_slot = self.fc_store.get_current_slot();
+        if data.slot != current_slot {
+            return Err(
+                InvalidPayloadAttestation::PayloadAttestationNotCurrentSlot {
+                    attestation_slot: data.slot,
+                    current_slot,
+                }
+                .into(),
+            );
+        }
+
+        for (position, &index) in ptc.iter().enumerate() {
+            if validator_index == index {
+                self.proto_array.process_payload_attestation(
+                    data.beacon_block_root,
+                    position,
+                    data.payload_present,
+                    data.blob_data_available,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Apply an attester slashing to fork choice.
     ///
     /// We assume that the attester slashing provided to this function has already been verified.
@@ -1641,16 +1746,18 @@ where
     /// regardless of whether this node has received the payload itself.
     ///
     /// Returns `false` for unknown or pre-Gloas blocks.
-    pub fn ptc_votes_payload_timely(&self, block_root: &Hash256) -> bool {
-        self.proto_array.ptc_votes_payload_timely::<E>(block_root)
+    pub fn ptc_votes_payload_timely(&self, block_root: &Hash256, spec: &ChainSpec) -> bool {
+        self.proto_array
+            .ptc_votes_payload_timely::<E>(block_root, spec)
     }
 
     /// Returns `true` if the PTC majority voted that the blob data for `block_root` was
     /// available, regardless of this node's own availability view.
     ///
     /// Returns `false` for unknown or pre-Gloas blocks.
-    pub fn ptc_votes_data_available(&self, block_root: &Hash256) -> bool {
-        self.proto_array.ptc_votes_data_available::<E>(block_root)
+    pub fn ptc_votes_data_available(&self, block_root: &Hash256, spec: &ChainSpec) -> bool {
+        self.proto_array
+            .ptc_votes_data_available::<E>(block_root, spec)
     }
 
     /// Returns `true` if the block's parent is imported (and, for a post-Gloas FULL child, its
@@ -1697,18 +1804,23 @@ where
         block_root: &Hash256,
         parent_payload_status: PayloadStatus,
         current_slot: Slot,
+        spec: &ChainSpec,
     ) -> Result<bool, Error<T::Error>> {
         self.proto_array
-            .should_build_on_full::<E>(block_root, parent_payload_status, current_slot)
+            .should_build_on_full::<E>(block_root, parent_payload_status, current_slot, spec)
             .map_err(Error::ProtoArrayStringError)
     }
 
     /// Returns whether the proposer should extend the execution payload chain of the given block.
-    pub fn should_extend_payload(&self, block_root: &Hash256) -> Result<bool, Error<T::Error>> {
+    pub fn should_extend_payload(
+        &self,
+        block_root: &Hash256,
+        spec: &ChainSpec,
+    ) -> Result<bool, Error<T::Error>> {
         let current_slot = self.fc_store.get_current_slot();
         let proposer_boost_root = self.fc_store.proposer_boost_root();
         self.proto_array
-            .should_extend_payload::<E>(block_root, current_slot, proposer_boost_root)
+            .should_extend_payload::<E>(block_root, current_slot, proposer_boost_root, spec)
             .map_err(Error::ProtoArrayStringError)
     }
 

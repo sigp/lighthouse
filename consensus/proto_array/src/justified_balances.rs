@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use safe_arith::{ArithError, SafeArith};
-use types::{BeaconState, EthSpec};
+use types::{BeaconState, BeaconStateError, EthSpec};
 
 #[derive(Debug, PartialEq, Clone, Default)]
 pub struct JustifiedBalances {
@@ -20,8 +20,15 @@ pub struct JustifiedBalances {
 }
 
 impl JustifiedBalances {
-    pub fn from_justified_state<E: EthSpec>(state: &BeaconState<E>) -> Result<Self, ArithError> {
+    pub fn from_justified_state<E: EthSpec>(
+        state: &BeaconState<E>,
+    ) -> Result<Self, BeaconStateError> {
         let current_epoch = state.current_epoch();
+        let core = if state.fork_name_unchecked().izar_enabled() {
+            Some(&state.get_attesting_set(current_epoch)?.core)
+        } else {
+            None
+        };
         let mut total_effective_balance = 0u64;
         let mut num_active_validators = 0u64;
         let mut slashed_balances = BTreeMap::new();
@@ -31,19 +38,23 @@ impl JustifiedBalances {
             .iter()
             .enumerate()
             .map(|(i, validator)| {
-                if !validator.slashed() && validator.is_active_at(current_epoch) {
+                let is_voter = core.map_or_else(
+                    || validator.is_active_at(current_epoch),
+                    |core| core.binary_search(&(i as u64)).is_ok(),
+                );
+                if !validator.slashed() && is_voter {
                     total_effective_balance.safe_add_assign(validator.effective_balance())?;
                     num_active_validators.safe_add_assign(1)?;
 
                     Ok(validator.effective_balance())
                 } else {
-                    if validator.slashed() && validator.is_active_at(current_epoch) {
+                    if validator.slashed() && is_voter {
                         slashed_balances.insert(i as u64, validator.effective_balance());
                     }
                     Ok(0)
                 }
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, ArithError>>()?;
 
         Ok(Self {
             effective_balances,

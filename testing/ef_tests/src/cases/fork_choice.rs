@@ -43,7 +43,8 @@ use types::{
     BlobSidecar, BlobsList, BlockImportSource, Checkpoint, DataColumnSidecar,
     DataColumnSidecarList, DataColumnSubnetId, ExecutionBlockHash, ForkVersionDecode, Hash256,
     IndexedAttestation, IndexedPayloadAttestation, KzgProof, PayloadAttestationMessage,
-    ProposerPreparationData, SignedBeaconBlock, SignedExecutionPayloadEnvelope, Slot, Uint256,
+    PayloadAttestationMessageByFork, PayloadAttestationMessageIzar, ProposerPreparationData,
+    SignedBeaconBlock, SignedExecutionPayloadEnvelope, Slot, Uint256,
 };
 
 // When set to true, cache any states fetched from the db.
@@ -228,7 +229,7 @@ pub struct ForkChoiceTest<E: EthSpec> {
             AttesterSlashing<E>,
             PowBlock,
             SignedExecutionPayloadEnvelope<E>,
-            PayloadAttestationMessage,
+            PayloadAttestationMessageByFork,
         >,
     >,
 }
@@ -285,7 +286,14 @@ impl<E: EthSpec> LoadCase for ForkChoiceTest<E> {
                     })
                 }
                 Step::Attestation { attestation, valid } => {
-                    if fork_name.gloas_enabled() {
+                    if fork_name.izar_enabled() {
+                        ssz_decode_file(&path.join(format!("{attestation}.ssz_snappy"))).map(
+                            |attestation| Step::Attestation {
+                                attestation: Attestation::Izar(attestation),
+                                valid,
+                            },
+                        )
+                    } else if fork_name.gloas_enabled() {
                         ssz_decode_file(&path.join(format!("{}.ssz_snappy", attestation))).map(
                             |attestation| Step::Attestation {
                                 attestation: Attestation::Gloas(attestation),
@@ -312,7 +320,14 @@ impl<E: EthSpec> LoadCase for ForkChoiceTest<E> {
                     attester_slashing,
                     valid,
                 } => {
-                    if fork_name.gloas_enabled() {
+                    if fork_name.izar_enabled() {
+                        ssz_decode_file(&path.join(format!("{attester_slashing}.ssz_snappy"))).map(
+                            |attester_slashing| Step::AttesterSlashing {
+                                attester_slashing: AttesterSlashing::Izar(attester_slashing),
+                                valid,
+                            },
+                        )
+                    } else if fork_name.gloas_enabled() {
                         ssz_decode_file(&path.join(format!("{}.ssz_snappy", attester_slashing)))
                             .map(|attester_slashing| Step::AttesterSlashing {
                                 attester_slashing: AttesterSlashing::Gloas(attester_slashing),
@@ -396,8 +411,13 @@ impl<E: EthSpec> LoadCase for ForkChoiceTest<E> {
                     payload_attestation_message,
                     valid,
                 } => {
-                    let msg: PayloadAttestationMessage = ssz_decode_file(
+                    let msg = ssz_decode_file_with(
                         &path.join(format!("{payload_attestation_message}.ssz_snappy")),
+                        |bytes| {
+                            PayloadAttestationMessageByFork::from_ssz_bytes_by_fork(
+                                bytes, fork_name,
+                            )
+                        },
                     )?;
                     Ok(Step::PayloadAttestationMessage {
                         payload_attestation_message: msg,
@@ -650,10 +670,14 @@ impl<E: EthSpec> Case for ForkChoiceTest<E> {
                 Step::PayloadAttestationMessage {
                     payload_attestation_message,
                     valid,
-                } => {
-                    tester
-                        .process_payload_attestation_message(payload_attestation_message, *valid)?;
-                }
+                } => match payload_attestation_message {
+                    PayloadAttestationMessageByFork::Gloas(message) => {
+                        tester.process_payload_attestation_message(message, *valid)?;
+                    }
+                    PayloadAttestationMessageByFork::Izar(message) => {
+                        tester.process_izar_payload_attestation_message(message, *valid)?;
+                    }
+                },
             }
         }
 
@@ -1643,6 +1667,59 @@ impl<E: EthSpec> Tester<E> {
         let actual = self.get_fcr_field("current_slot_head", |fcr| fcr.current_slot_head)?;
         check_equal("current_slot_head", actual, expected)
     }
+    pub fn process_izar_payload_attestation_message(
+        &self,
+        vote: &PayloadAttestationMessageIzar,
+        valid: bool,
+    ) -> Result<(), Error> {
+        let chain = &self.harness.chain;
+        let root = vote.data.beacon_block_root;
+        let result = (|| {
+            let block = chain
+                .store
+                .get_blinded_block(&root)
+                .map_err(|e| Error::InternalError(format!("load voted block: {e:?}")))?
+                .ok_or_else(|| Error::InternalError(format!("unknown voted block: {root:?}")))?;
+            if block.slot() != vote.data.slot {
+                return Ok(());
+            }
+            let state = chain
+                .store
+                .get_state(
+                    &block.state_root(),
+                    Some(block.slot()),
+                    CACHE_STATE_IN_TESTS,
+                )
+                .map_err(|e| Error::InternalError(format!("load voted state: {e:?}")))?
+                .ok_or_else(|| Error::InternalError(format!("missing voted state for {root:?}")))?;
+            let ptc = state
+                .get_ptc(vote.data.slot, &self.spec)
+                .map_err(|e| Error::InternalError(format!("load voted committee: {e:?}")))?;
+            if !vote
+                .verify_signature(&state, &self.spec)
+                .map_err(|e| Error::InternalError(format!("verify payload vote: {e:?}")))?
+            {
+                return Err(Error::InternalError(
+                    "invalid Izar payload vote signature".into(),
+                ));
+            }
+            chain
+                .canonical_head
+                .fork_choice_write_lock()
+                .on_izar_payload_attestation(chain.slot().unwrap(), vote, &ptc.0)
+                .map_err(|e| Error::InternalError(format!("import payload vote: {e:?}")))
+        })();
+        if valid {
+            result
+        } else if result.is_ok() {
+            Err(Error::DidntFail(format!(
+                "invalid Izar payload vote for {root:?} was accepted"
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn process_payload_attestation_message(
         &self,
         msg: &PayloadAttestationMessage,

@@ -17,7 +17,7 @@ use ssz_types::{FixedVector, VariableList};
 use std::sync::Arc;
 use superstruct::superstruct;
 use tree_hash_derive::TreeHash;
-use xmss::XmssSignature;
+use xmss::{XmssPublicKey, XmssSignature};
 
 #[superstruct(
     variants(Gloas, Heze, Izar),
@@ -214,6 +214,24 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelope<E> {
             .is_ok_and(|signature| signature.verify(pubkey, message))
     }
 
+    pub fn verify_signature_izar(
+        &self,
+        pubkey: &XmssPublicKey,
+        fork: &Fork,
+        genesis_validators_root: Hash256,
+        spec: &ChainSpec,
+    ) -> bool {
+        let domain = spec.get_domain(
+            self.epoch(),
+            Domain::BeaconBuilder,
+            fork,
+            genesis_validators_root,
+        );
+        let message = crate::xmss_ext::xmss_message(self.message().signing_root(domain));
+        self.signature_izar()
+            .is_ok_and(|signature| xmss::verify(pubkey, &message, signature))
+    }
+
     /// Verify `self.signature` using keys drawn from the beacon state.
     pub fn verify_signature_with_state(
         &self,
@@ -221,6 +239,26 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelope<E> {
         spec: &ChainSpec,
     ) -> Result<bool, BeaconStateError> {
         let builder_index = self.builder_index();
+
+        if matches!(self, Self::Izar(_)) {
+            let pubkey = if builder_index == BUILDER_INDEX_SELF_BUILD {
+                let validator_index = state.latest_block_header().proposer_index;
+                state
+                    .get_validator_record(validator_index as usize)?
+                    .pubkey_xmss()?
+            } else {
+                state
+                    .get_builder_record(builder_index)?
+                    .pubkey_xmss()
+                    .map_err(|_| BeaconStateError::IncorrectStateVariant)?
+            };
+            return Ok(self.verify_signature_izar(
+                pubkey,
+                &spec.fork_at_epoch(self.epoch()),
+                state.genesis_validators_root(),
+                spec,
+            ));
+        }
 
         let pubkey_bytes = if builder_index == BUILDER_INDEX_SELF_BUILD {
             let validator_index = state.latest_block_header().proposer_index;

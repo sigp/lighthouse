@@ -513,8 +513,9 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         self: &Arc<Self>,
         message_id: MessageId,
         peer_id: PeerId,
-        payload_attestation_message: Box<PayloadAttestationMessage>,
+        payload_attestation_message: impl Into<PayloadAttestationMessageByFork>,
     ) -> Result<(), Error<T::EthSpec>> {
+        let payload_attestation_message = payload_attestation_message.into();
         let processor = self.clone();
         let process_fn = move || {
             processor.process_gossip_payload_attestation(

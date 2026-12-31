@@ -2438,9 +2438,40 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         indexed_payload_attestation: &IndexedPayloadAttestation<T::EthSpec>,
         ptc: &PTC<T::EthSpec>,
     ) -> Result<(), Error> {
+        self.apply_ptc_vote(
+            &indexed_payload_attestation.data,
+            |fork_choice, current_slot| {
+                fork_choice.on_payload_attestation(
+                    current_slot,
+                    indexed_payload_attestation,
+                    AttestationFromBlock::False,
+                    &ptc.0,
+                )?;
+                Ok(())
+            },
+        )
+    }
+
+    pub fn apply_izar_payload_attestation_to_fork_choice(
+        self: &Arc<Self>,
+        vote: &crate::payload_attestation_verification::VerifiedPayloadAttestationMessageIzar<
+            T::EthSpec,
+        >,
+    ) -> Result<(), Error> {
+        self.apply_ptc_vote(&vote.message().data, |fork_choice, current_slot| {
+            fork_choice.on_izar_payload_attestation(current_slot, vote.message(), &vote.ptc().0)?;
+            Ok(())
+        })
+    }
+
+    fn apply_ptc_vote(
+        self: &Arc<Self>,
+        data: &types::PayloadAttestationData,
+        apply: impl FnOnce(&mut BeaconForkChoice<T>, Slot) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let current_slot = self.slot()?;
-        let block_root = indexed_payload_attestation.data.beacon_block_root;
-        let attestation_slot = indexed_payload_attestation.data.slot;
+        let block_root = data.beacon_block_root;
+        let attestation_slot = data.slot;
         let proposal_slot = attestation_slot + 1;
 
         // Only votes for the current slot's block can change the next proposal's build parent.
@@ -2454,20 +2485,17 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         &block_root,
                         fork_choice::PayloadStatus::Full,
                         proposal_slot,
+                        &self.spec,
                     )
                     .unwrap_or(false);
-            fork_choice.on_payload_attestation(
-                current_slot,
-                indexed_payload_attestation,
-                AttestationFromBlock::False,
-                &ptc.0,
-            )?;
+            apply(&mut fork_choice, current_slot)?;
             should_build_on_full_before
                 && !fork_choice
                     .should_build_on_full(
                         &block_root,
                         fork_choice::PayloadStatus::Full,
                         proposal_slot,
+                        &self.spec,
                     )
                     .unwrap_or(true)
         };
@@ -6950,6 +6978,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                                 &fcu_params.head_root,
                                 head_payload_status,
                                 prepare_slot,
+                                &chain.spec,
                             ) {
                                 Ok(should_build_on_full) => {
                                     build_payload_status = if should_build_on_full {
@@ -8177,8 +8206,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let (ptc_votes_timely, ptc_votes_data_available, block_weight, total_effective_balance) = {
             let fork_choice = self.canonical_head.fork_choice_read_lock();
             (
-                fork_choice.ptc_votes_payload_timely(&block_root),
-                fork_choice.ptc_votes_data_available(&block_root),
+                fork_choice.ptc_votes_payload_timely(&block_root, &self.spec),
+                fork_choice.ptc_votes_data_available(&block_root, &self.spec),
                 fork_choice.get_block_weight(&block_root),
                 fork_choice
                     .fc_store()
