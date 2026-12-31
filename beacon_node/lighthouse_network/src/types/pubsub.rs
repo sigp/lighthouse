@@ -17,8 +17,8 @@ use types::{
     SignedAggregateAndProof, SignedAggregateAndProofBase, SignedAggregateAndProofElectra,
     SignedAggregateAndProofGloas, SignedBeaconBlock, SignedBlsToExecutionChange,
     SignedContributionAndProof, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
-    SignedProposerPreferences, SignedVoluntaryExit, SingleAttestation, SubnetId,
-    SyncCommitteeMessage, SyncSubnetId, execution::SignedExecutionProofEnvelope,
+    SignedProposerPreferences, SignedVoluntaryExit, SingleAttestation, SingleAttestationIzar,
+    SubnetId, SyncCommitteeMessage, SyncSubnetId, execution::SignedExecutionProofEnvelope,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -31,6 +31,7 @@ pub enum PubsubMessage<E: EthSpec> {
     AggregateAndProofAttestation(Box<SignedAggregateAndProof<E>>),
     /// Gossipsub message providing notification of a `SingleAttestation` with its subnet id.
     Attestation(Box<(SubnetId, SingleAttestation)>),
+    AttestationIzar(Box<(SubnetId, SingleAttestationIzar)>),
     /// Gossipsub message providing notification of a voluntary exit.
     VoluntaryExit(Box<SignedVoluntaryExit>),
     /// Gossipsub message providing notification of a new proposer slashing.
@@ -195,6 +196,7 @@ impl<E: EthSpec> PubsubMessage<E> {
                 GossipKind::DataColumnSidecar(column_sidecar_data.0)
             }
             PubsubMessage::AggregateAndProofAttestation(_) => GossipKind::BeaconAggregateAndProof,
+            PubsubMessage::AttestationIzar(data) => GossipKind::Attestation(data.0),
             PubsubMessage::Attestation(attestation_data) => {
                 GossipKind::Attestation(attestation_data.0)
             }
@@ -279,6 +281,22 @@ impl<E: EthSpec> PubsubMessage<E> {
                         )))
                     }
                     GossipKind::Attestation(subnet_id) => {
+                        let fork = fork_context
+                            .get_fork_from_context_bytes(gossip_topic.fork_digest)
+                            .ok_or_else(|| {
+                                format!(
+                                    "Unknown gossipsub fork digest: {:?}",
+                                    gossip_topic.fork_digest
+                                )
+                            })?;
+                        if fork.izar_enabled() {
+                            let attestation = SingleAttestationIzar::from_ssz_bytes(data)
+                                .map_err(|e| format!("{e:?}"))?;
+                            return Ok(PubsubMessage::AttestationIzar(Box::new((
+                                *subnet_id,
+                                attestation,
+                            ))));
+                        }
                         let attestation = SingleAttestation::from_ssz_bytes(data)
                             .map_err(|e| format!("{:?}", e))?;
                         Ok(PubsubMessage::Attestation(Box::new((
@@ -549,6 +567,7 @@ impl<E: EthSpec> PubsubMessage<E> {
             },
             PubsubMessage::AttesterSlashing(data) => data.as_ssz_bytes(),
             PubsubMessage::Attestation(data) => data.1.as_ssz_bytes(),
+            PubsubMessage::AttestationIzar(data) => data.1.as_ssz_bytes(),
             PubsubMessage::SignedContributionAndProof(data) => data.as_ssz_bytes(),
             PubsubMessage::SyncCommitteeMessage(data) => data.1.as_ssz_bytes(),
             PubsubMessage::BlsToExecutionChange(data) => data.as_ssz_bytes(),
@@ -658,6 +677,11 @@ impl<E: EthSpec> std::fmt::Display for PubsubMessage<E> {
                 att.message().aggregate().data().slot,
                 att.message().aggregate().committee_index(),
                 att.message().aggregator_index(),
+            ),
+            PubsubMessage::AttestationIzar(data) => write!(
+                f,
+                "Izar Attestation: slot: {:?}, subnet: {:?}",
+                data.1.data.slot, data.0,
             ),
             PubsubMessage::Attestation(data) => write!(
                 f,

@@ -63,3 +63,5 @@ ssz_static/WithdrawalRequests
 ssz_static/Withdrawals
 fork_choice/get_head
 fork_choice/payload_boost
+networking/gossip_beacon_attestation
+networking/gossip_beacon_block

@@ -1449,6 +1449,15 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                         seen_timestamp,
                     ),
                 ),
+            PubsubMessage::AttestationIzar(subnet_attestation) => self
+                .handle_beacon_processor_send_result(
+                    self.network_beacon_processor.send_izar_attestation(
+                        message_id,
+                        peer_id,
+                        subnet_attestation.1,
+                        subnet_attestation.0,
+                    ),
+                ),
             PubsubMessage::Attestation(subnet_attestation) => self
                 .handle_beacon_processor_send_result(
                     self.network_beacon_processor.send_unaggregated_attestation(

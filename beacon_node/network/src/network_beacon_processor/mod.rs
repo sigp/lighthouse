@@ -82,6 +82,29 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         self.beacon_processor_send.try_send(event)
     }
 
+    pub fn send_izar_attestation(
+        self: &Arc<Self>,
+        message_id: MessageId,
+        peer_id: PeerId,
+        attestation: SingleAttestationIzar,
+        subnet_id: SubnetId,
+    ) -> Result<(), Error<T::EthSpec>> {
+        let processor = self.clone();
+        let process = move || {
+            processor.process_izar_attestation(
+                message_id,
+                peer_id,
+                attestation,
+                subnet_id,
+                ReprocessAllowance::BlockAndPayload,
+            )
+        };
+        self.try_send(BeaconWorkEvent {
+            drop_during_sync: true,
+            work: Work::GossipIzarAttestation(Box::new(process)),
+        })
+    }
+
     /// Create a new `Work` event for some unaggregated attestation.
     pub fn send_unaggregated_attestation(
         self: &Arc<Self>,

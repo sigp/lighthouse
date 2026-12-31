@@ -33,6 +33,8 @@
 #![allow(clippy::result_large_err)]
 
 mod batch;
+mod izar;
+pub use izar::VerifiedSingleAttestationIzar;
 
 use crate::{
     BeaconChain, BeaconChainError, BeaconChainTypes, metrics,
@@ -108,14 +110,18 @@ pub enum Error {
     /// ## Peer scoring
     ///
     /// The peer has sent an invalid message.
-    InvalidSelectionProof { aggregator_index: u64 },
+    InvalidSelectionProof {
+        aggregator_index: u64,
+    },
     /// The `selection_proof` on the aggregate attestation selects it as a validator, however the
     /// aggregator index is not in the committee for that attestation.
     ///
     /// ## Peer scoring
     ///
     /// The peer has sent an invalid message.
-    AggregatorNotInCommittee { aggregator_index: u64 },
+    AggregatorNotInCommittee {
+        aggregator_index: u64,
+    },
     /// The `attester_index` for a `SingleAttestation` is not a member of the committee defined
     /// by its `beacon_block_root`, `committee_index` and `slot`.
     ///
@@ -173,14 +179,18 @@ pub enum Error {
     /// ## Peer scoring
     ///
     /// The peer is not necessarily faulty, so it is ignored without penalty.
-    AggregateFromFutureFork { slot: Slot },
+    AggregateFromFutureFork {
+        slot: Slot,
+    },
     /// The `attestation.data.beacon_block_root` block is unknown.
     ///
     /// ## Peer scoring
     ///
     /// The attestation points to a block we have not yet imported. It's unclear if the attestation
     /// is valid or not.
-    UnknownHeadBlock { beacon_block_root: Hash256 },
+    UnknownHeadBlock {
+        beacon_block_root: Hash256,
+    },
     /// An attestation indicating the presence of a payload (`index == 1`) references a block whose
     /// execution payload envelope has not been seen yet.
     ///
@@ -188,21 +198,27 @@ pub enum Error {
     ///
     /// The attestation may be valid once the payload envelope is retrieved; it's unclear if the
     /// attestation is valid or not, so it is ignored (not penalized) pending the envelope.
-    UnknownPayloadEnvelope { beacon_block_root: Hash256 },
+    UnknownPayloadEnvelope {
+        beacon_block_root: Hash256,
+    },
     /// An attestation indicating the presence of a payload (`index == 1`) references a block whose
     /// execution payload has not yet been verified by the execution layer.
     ///
     /// ## Peer scoring
     ///
     /// The payload may still be found valid, so the attestation is ignored (not penalized).
-    OptimisticPayload { beacon_block_root: Hash256 },
+    OptimisticPayload {
+        beacon_block_root: Hash256,
+    },
     /// An attestation indicating the presence of a payload (`index == 1`) references a block whose
     /// execution payload has been found invalid by the execution layer.
     ///
     /// ## Peer scoring
     ///
     /// The attestation is invalid and the peer is faulty.
-    InvalidPayload { beacon_block_root: Hash256 },
+    InvalidPayload {
+        beacon_block_root: Hash256,
+    },
     /// The `attestation.data.beacon_block_root` block is from before the finalized checkpoint.
     ///
     /// ## Peer scoring
@@ -210,13 +226,21 @@ pub enum Error {
     /// The attestation is not descended from the finalized checkpoint, which is a REJECT according
     /// to the spec. We downscore lightly because this could also happen if we are processing
     /// attestations extremely slowly.
-    HeadBlockFinalized { beacon_block_root: Hash256 },
+    HeadBlockFinalized {
+        beacon_block_root: Hash256,
+    },
     /// The `attestation.data.slot` is not from the same epoch as `data.target.epoch`.
     ///
     /// ## Peer scoring
     ///
     /// The peer has sent an invalid message.
     BadTargetEpoch,
+    PreIzarAttestation {
+        epoch: Epoch,
+    },
+    ExpiredAttestingSet {
+        epoch: Epoch,
+    },
     /// The target root of the attestation points to a block that we have not verified.
     ///
     /// This is invalid behaviour whilst we first check for `UnknownHeadBlock`.
@@ -237,7 +261,10 @@ pub enum Error {
     /// ## Peer scoring
     ///
     /// The peer has sent an invalid message.
-    NoCommitteeForSlotAndIndex { slot: Slot, index: CommitteeIndex },
+    NoCommitteeForSlotAndIndex {
+        slot: Slot,
+        index: CommitteeIndex,
+    },
     /// The attestation doesn't have only one aggregation bit set.
     ///
     /// ## Peer scoring
@@ -252,14 +279,20 @@ pub enum Error {
     /// It's unclear if this attestation is valid, however we have already observed a
     /// single-participant attestation from this validator for this epoch and should not observe
     /// another.
-    PriorAttestationKnown { validator_index: u64, epoch: Epoch },
+    PriorAttestationKnown {
+        validator_index: u64,
+        epoch: Epoch,
+    },
     /// The attestation is attesting to a state that is later than itself. (Viz., attesting to the
     /// future).
     ///
     /// ## Peer scoring
     ///
     /// The peer has sent an invalid message.
-    AttestsToFutureBlock { block: Slot, attestation: Slot },
+    AttestsToFutureBlock {
+        block: Slot,
+        attestation: Slot,
+    },
     /// The attestation was received on an invalid attestation subnet.
     ///
     /// ## Peer scoring
@@ -286,7 +319,10 @@ pub enum Error {
     /// ## Peer scoring
     ///
     /// The peer has sent an invalid message.
-    InvalidTargetEpoch { slot: Slot, epoch: Epoch },
+    InvalidTargetEpoch {
+        slot: Slot,
+        epoch: Epoch,
+    },
     /// The attestation references an invalid target block.
     ///
     /// ## Peer scoring

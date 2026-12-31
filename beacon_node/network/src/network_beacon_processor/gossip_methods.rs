@@ -57,8 +57,8 @@ use types::{
     LightClientOptimisticUpdate, PartialDataColumn, PayloadAttestationMessageByFork,
     ProposerSlashing, SignedAggregateAndProof, SignedBeaconBlock, SignedBlsToExecutionChange,
     SignedContributionAndProof, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
-    SignedProposerPreferences, SignedVoluntaryExit, SingleAttestation, Slot, SubnetId,
-    SyncCommitteeMessage, SyncSubnetId, block::BlockImportSource, data::CellBitmap,
+    SignedProposerPreferences, SignedVoluntaryExit, SingleAttestation, SingleAttestationIzar, Slot,
+    SubnetId, SyncCommitteeMessage, SyncSubnetId, block::BlockImportSource, data::CellBitmap,
     execution::SignedExecutionProofEnvelope,
 };
 
@@ -286,6 +286,98 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
     }
 
     /* Processing functions */
+
+    pub fn process_izar_attestation(
+        self: &Arc<Self>,
+        message_id: MessageId,
+        peer_id: PeerId,
+        attestation: SingleAttestationIzar,
+        subnet: SubnetId,
+        reprocess_allowance: ReprocessAllowance,
+    ) {
+        let result = self
+            .chain
+            .verify_izar_single_for_gossip(&attestation, subnet);
+        let acceptance = match result {
+            Ok(verified) => {
+                if let Err(error) = self.chain.apply_izar_single_to_fork_choice(&verified) {
+                    debug!(
+                        ?error,
+                        "Izar attestation no longer applicable to fork choice"
+                    );
+                }
+                MessageAcceptance::Accept
+            }
+            Err(error) => {
+                let unknown = match &error {
+                    AttnError::UnknownHeadBlock { beacon_block_root }
+                        if reprocess_allowance.allows_block() =>
+                    {
+                        self.send_sync_message(SyncMessage::UnknownBlockHashFromAttestation(
+                            peer_id,
+                            *beacon_block_root,
+                        ));
+                        Some((*beacon_block_root, false))
+                    }
+                    AttnError::UnknownPayloadEnvelope { beacon_block_root }
+                        if reprocess_allowance.allows_payload() =>
+                    {
+                        self.send_sync_message(SyncMessage::UnknownPayloadEnvelopeFromAttestation(
+                            peer_id,
+                            *beacon_block_root,
+                        ));
+                        Some((*beacon_block_root, true))
+                    }
+                    _ => None,
+                };
+                if let Some((beacon_block_root, payload)) = unknown {
+                    let processor = self.clone();
+                    let requeued_message_id = message_id.clone();
+                    let work = QueuedUnaggregate {
+                        beacon_block_root,
+                        process_fn: Box::new(move || {
+                            processor.process_izar_attestation(
+                                requeued_message_id,
+                                peer_id,
+                                attestation,
+                                subnet,
+                                reprocess_allowance.next_requeue(),
+                            );
+                        }),
+                    };
+                    let msg = if payload {
+                        ReprocessQueueMessage::UnknownPayloadUnaggregate(work)
+                    } else {
+                        ReprocessQueueMessage::UnknownBlockUnaggregate(work)
+                    };
+                    if self
+                        .beacon_processor_send
+                        .try_send(WorkEvent {
+                            drop_during_sync: false,
+                            work: Work::Reprocess(msg),
+                        })
+                        .is_ok()
+                    {
+                        return;
+                    }
+                }
+                match error {
+                    AttnError::PriorAttestationKnown { .. }
+                    | AttnError::UnknownHeadBlock { .. }
+                    | AttnError::UnknownPayloadEnvelope { .. }
+                    | AttnError::OptimisticPayload { .. }
+                    | AttnError::HeadBlockFinalized { .. }
+                    | AttnError::PastSlot { .. }
+                    | AttnError::FutureSlot { .. }
+                    | AttnError::PreIzarAttestation { .. }
+                    | AttnError::ExpiredAttestingSet { .. }
+                    | AttnError::BeaconChainError(_) => MessageAcceptance::Ignore,
+                    _ => MessageAcceptance::Reject,
+                }
+            }
+        };
+        self.propagate_validation_result(message_id, peer_id, acceptance);
+    }
 
     /// Process the unaggregated attestation received from the gossip network and:
     ///
@@ -3333,6 +3425,9 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     PeerAction::HighToleranceError,
                     "attn_to_finalized_block",
                 );
+            }
+            AttnError::PreIzarAttestation { .. } | AttnError::ExpiredAttestingSet { .. } => {
+                self.propagate_validation_result(message_id, peer_id, MessageAcceptance::Ignore);
             }
             AttnError::BeaconChainError(e) => {
                 match e.as_ref() {

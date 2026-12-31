@@ -1246,7 +1246,10 @@ where
         }
 
         let state_latest_block_root = initial_state.get_latest_block_root(initial_state_root);
-        if initial_block_root != state_latest_block_root {
+        // A tagged Pyspec synthetic anchor commits to the state without transitioning it.
+        if initial_block_root != state_latest_block_root
+            && initial_block.slot() != initial_state.slot()
+        {
             return Err(format!(
                 "Initial state's most recent block root does not match initial block, expected: {:?}, got: {:?}",
                 initial_block_root, state_latest_block_root

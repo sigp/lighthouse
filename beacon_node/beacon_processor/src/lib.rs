@@ -376,6 +376,7 @@ pub type GossipAttestationBatch = Vec<GossipAttestationPackage<SingleAttestation
 /// Indicates the type of work to be performed and therefore its priority and
 /// queuing specifics.
 pub enum Work<E: EthSpec> {
+    GossipIzarAttestation(BlockingFn),
     GossipAttestation {
         attestation: Box<GossipAttestationPackage<SingleAttestation>>,
         process_individual:
@@ -554,7 +555,9 @@ impl<E: EthSpec> Work<E> {
     /// Provides a `&str` that uniquely identifies each enum variant.
     fn to_type(&self) -> WorkType {
         match self {
-            Work::GossipAttestation { .. } => WorkType::GossipAttestation,
+            Work::GossipAttestation { .. } | Work::GossipIzarAttestation(_) => {
+                WorkType::GossipAttestation
+            }
             Work::GossipAttestationBatch { .. } => WorkType::GossipAttestationBatch,
             Work::GossipAggregate { .. } => WorkType::GossipAggregate,
             Work::GossipAggregateBatch { .. } => WorkType::GossipAggregateBatch,
@@ -1403,7 +1406,8 @@ impl<E: EthSpec> BeaconProcessor<E> {
                             Work::LightClientUpdatesByRangeRequest { .. } => {
                                 work_queues.lc_update_range_queue.push(work, work_id)
                             }
-                            Work::UnknownBlockAttestation { .. } => {
+                            Work::UnknownBlockAttestation { .. }
+                            | Work::GossipIzarAttestation(_) => {
                                 work_queues.unknown_block_attestation_queue.push(work)
                             }
                             Work::UnknownBlockDataColumn { .. } => work_queues
@@ -1745,6 +1749,7 @@ impl<E: EthSpec> BeaconProcessor<E> {
                 BlockingOrAsync::Async(process_fn) => task_spawner.spawn_async(process_fn),
             },
             Work::GossipVoluntaryExit(process_fn)
+            | Work::GossipIzarAttestation(process_fn)
             | Work::GossipProposerSlashing(process_fn)
             | Work::GossipAttesterSlashing(process_fn)
             | Work::GossipSyncSignature(process_fn)

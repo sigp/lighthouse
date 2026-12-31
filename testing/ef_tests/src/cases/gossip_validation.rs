@@ -33,7 +33,8 @@ use types::{
     SignedAggregateAndProof, SignedAggregateAndProofElectra, SignedAggregateAndProofGloas,
     SignedBeaconBlock, SignedBlsToExecutionChange, SignedContributionAndProof,
     SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
-    SignedVoluntaryExit, SingleAttestation, Slot, SubnetId, SyncCommitteeMessage, SyncSubnetId,
+    SignedVoluntaryExit, SingleAttestation, SingleAttestationIzar, Slot, SubnetId,
+    SyncCommitteeMessage, SyncSubnetId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -331,7 +332,7 @@ impl<E: EthSpec> GossipTester<E> {
         };
 
         let harness = if let Some(initial_block_index) = initial_block_index
-            && !spec_synthetic_anchor
+            && (!spec_synthetic_anchor || case.state.fork_name_unchecked().izar_enabled())
         {
             let initial_setup_block = &case.meta.blocks[initial_block_index];
             // The first setup block's post-state is `state.ssz_snappy`. Other setup blocks are
@@ -343,7 +344,19 @@ impl<E: EthSpec> GossipTester<E> {
             let finalized_checkpoint = case
                 .finalized_checkpoint(blocks)?
                 .filter(|checkpoint| checkpoint.root == initial_block.canonical_root());
-            harness_builder()
+            let mut builder = harness_builder();
+            if spec_synthetic_anchor {
+                let clock = TestingSlotClock::new(
+                    spec.genesis_slot,
+                    Duration::from_secs(genesis_time),
+                    spec.get_slot_duration(),
+                );
+                clock.set_current_time(
+                    Duration::from_secs(genesis_time) + Duration::from_millis(current_time_ms),
+                );
+                builder = builder.testing_slot_clock(clock);
+            }
+            builder
                 .initial_state_ephemeral_store(
                     case.state.clone(),
                     initial_block,
@@ -487,9 +500,13 @@ impl<E: EthSpec> GossipTester<E> {
             Topic::VoluntaryExit => {
                 self.process_voluntary_exit(path, message_meta, message_id.clone(), peer_id)?
             }
-            Topic::BeaconAttestation => {
-                self.process_beacon_attestation(path, message_meta, message_id.clone(), peer_id)?
-            }
+            Topic::BeaconAttestation => self.process_beacon_attestation(
+                path,
+                message_meta,
+                fork_name,
+                message_id.clone(),
+                peer_id,
+            )?,
             Topic::BeaconAggregateAndProof => self.process_beacon_aggregate_and_proof(
                 path,
                 message_meta,
@@ -945,15 +962,27 @@ impl<E: EthSpec> GossipTester<E> {
         &self,
         path: &Path,
         message_meta: &MessageMeta,
+        fork_name: ForkName,
         message_id: MessageId,
         peer_id: PeerId,
     ) -> Result<(), Error> {
-        let attestation: SingleAttestation =
-            ssz_decode_file(&path.join(format!("{}.ssz_snappy", message_meta.message)))?;
         let subnet_id = SubnetId::new(message_meta.subnet_id.ok_or_else(|| {
             Error::FailedToParseTest("missing beacon_attestation subnet_id".into())
         })?);
         let seen_timestamp = self.set_message_time(message_meta)?;
+        let path = path.join(format!("{}.ssz_snappy", message_meta.message));
+        if fork_name.izar_enabled() {
+            let attestation: SingleAttestationIzar = ssz_decode_file(&path)?;
+            self.network_beacon_processor.process_izar_attestation(
+                message_id,
+                peer_id,
+                attestation,
+                subnet_id,
+                ReprocessAllowance::None,
+            );
+            return Ok(());
+        }
+        let attestation: SingleAttestation = ssz_decode_file(&path)?;
 
         self.network_beacon_processor
             .clone()
@@ -1410,6 +1439,10 @@ impl Topic {
 
 impl<E: EthSpec> GossipValidation<E> {
     fn testing_spec(path: &Path, fork_name: ForkName) -> Result<ChainSpec, Error> {
+        if fork_name.izar_enabled() {
+            let config = super::common::load_config::<E>(path, fork_name)?;
+            return super::common::testing_spec_with_config::<E>(fork_name, config.as_ref());
+        }
         let mut spec = testing_spec::<E>(fork_name);
         let config_path = path.join("config.yaml");
         if !config_path.exists() {
@@ -1659,7 +1692,8 @@ fn synthetic_anchor<E: EthSpec>(
     mut state: BeaconState<E>,
     spec: &ChainSpec,
 ) -> Result<(BeaconState<E>, SignedBeaconBlock<E>), Error> {
-    let mut block = BeaconBlock::empty(spec);
+    let mut block =
+        BeaconBlock::empty(&state.fork_name_unchecked().make_genesis_spec(spec.clone()));
     *block.slot_mut() = state.slot();
     *block.proposer_index_mut() = state.latest_block_header().proposer_index;
 
