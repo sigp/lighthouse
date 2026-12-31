@@ -168,6 +168,94 @@ async fn orb2_cold_start_from_reference_genesis() {
     ));
 }
 
+/// Exercise both proposal-local flag accounting and the flags inherited from different parents
+/// using the integration test's first signed vote and a valid vote for a different head.
+fn check_izar_vote_packing(
+    state: &BeaconState<E>,
+    spec: &types::ChainSpec,
+    matching: &SingleAttestationIzar,
+    other: &SingleAttestationIzar,
+) {
+    use operation_pool::OperationPool;
+    use types::consts::altair::{TIMELY_SOURCE_FLAG_INDEX, TIMELY_TARGET_FLAG_INDEX};
+
+    let pool_with = |first: &SingleAttestationIzar, second: &SingleAttestationIzar| {
+        let pool = OperationPool::<E>::new();
+        pool.insert_izar_attestation(first.clone());
+        pool.insert_izar_attestation(second.clone());
+        pool
+    };
+    let packed_heads = |pool: &OperationPool<E>, state: &BeaconState<E>| {
+        pool.get_izar_attestations(state, spec)
+            .unwrap()
+            .into_iter()
+            .map(|att| att.data.beacon_block_root)
+            .collect::<Vec<_>>()
+    };
+    let set_credited_flags = |state: &mut BeaconState<E>, epoch: Epoch, flags: &[usize]| {
+        let mut participation = state
+            .get_epoch_participation_mut(epoch, state.previous_epoch(), state.current_epoch())
+            .unwrap();
+        let credited = participation
+            .get_mut(matching.attester_index as usize)
+            .unwrap();
+        *credited = Default::default();
+        for flag in flags {
+            credited.add_flag(*flag).unwrap();
+        }
+    };
+    let head = matching.data.beacon_block_root;
+    let other_head = other.data.beacon_block_root;
+    let other_first = pool_with(other, matching);
+    let matching_first = pool_with(matching, other);
+    // A late duplicate must not change the output order of existing data groups.
+    matching_first.insert_izar_attestation(matching.clone());
+    let mut fresh_parent = state.clone();
+    state_processing::state_advance::complete_state_advance(
+        &mut fresh_parent,
+        None,
+        matching.data.slot + 1,
+        None,
+        spec,
+    )
+    .unwrap();
+    // The first vote can earn source and target; only the matching vote can earn head.
+    assert_eq!(
+        packed_heads(&other_first, &fresh_parent),
+        [other_head, head]
+    );
+    assert_eq!(packed_heads(&matching_first, &fresh_parent), [head]);
+
+    let epoch = matching.data.target.epoch;
+    let mut partial_parent = fresh_parent.clone();
+    set_credited_flags(
+        &mut partial_parent,
+        epoch,
+        &[TIMELY_SOURCE_FLAG_INDEX, TIMELY_TARGET_FLAG_INDEX],
+    );
+    assert_eq!(packed_heads(&other_first, &partial_parent), [head]);
+    assert_eq!(
+        packed_heads(&other_first, &fresh_parent),
+        [other_head, head]
+    );
+
+    let boundary = (epoch + 1).start_slot(E::slots_per_epoch());
+    state_processing::state_advance::complete_state_advance(
+        &mut fresh_parent,
+        None,
+        boundary,
+        None,
+        spec,
+    )
+    .unwrap();
+    // Only target is still timely. At the boundary its credit belongs to the previous epoch.
+    set_credited_flags(&mut fresh_parent, epoch + 1, &[TIMELY_TARGET_FLAG_INDEX]);
+    assert_eq!(packed_heads(&matching_first, &fresh_parent), [head]);
+    set_credited_flags(&mut fresh_parent, epoch + 1, &[]);
+    set_credited_flags(&mut fresh_parent, epoch, &[TIMELY_TARGET_FLAG_INDEX]);
+    assert!(packed_heads(&matching_first, &fresh_parent).is_empty());
+}
+
 #[tokio::test]
 async fn izar_self_build_crosses_heze_on_two_nodes() {
     let fork_epoch = Epoch::new(1);
@@ -402,6 +490,10 @@ async fn izar_self_build_crosses_heze_on_two_nodes() {
         if slot == fork_slot + 1 {
             assert_eq!(block.body().attestations().count(), 1);
         }
+        if slot == fork_slot + 3 {
+            // The only pooled vote was credited in fork_slot + 1. The next slot was skipped.
+            assert_eq!(block.body().attestations().count(), 0);
+        }
         if let Some((unrevealed_root, unrevealed_hash, executed_ancestor)) = unrevealed_bid.take() {
             assert_eq!(block.parent_root(), unrevealed_root);
             assert_ne!(bid.parent_block_hash, unrevealed_hash);
@@ -578,6 +670,18 @@ async fn izar_self_build_crosses_heze_on_two_nodes() {
                 signature,
             };
             if slot == fork_slot {
+                let mut other_head = single.clone();
+                other_head.data.beacon_block_root = Hash256::repeat_byte(0xab);
+                other_head.signature = keys[index]
+                    .0
+                    .sign(
+                        &xmss_message(other_head.data.signing_root(domain)),
+                        leaves[index],
+                    )
+                    .unwrap();
+                leaves[index] += 1;
+                check_izar_vote_packing(&post_state, &spec, &single, &other_head);
+
                 // Model a persisted candidate whose index belonged to a different key on its
                 // original branch. The later valid vote must still earn the participant's place.
                 let mut stale = single.clone();

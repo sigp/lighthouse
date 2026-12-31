@@ -1,31 +1,38 @@
 use crate::OperationPool;
+use hashlink::LinkedHashMap;
 use ssz::ProgressiveBitList;
 use state_processing::{
-    ConsensusContext, VerifySignatures,
+    ConsensusContext, VerifySignatures, common::get_attestation_participation_flag_indices,
     per_block_processing::verify_attestation_for_block_inclusion,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use typenum::Unsigned;
 use types::{
     Attestation, AttestationData, AttestationIzar, BeaconState, BeaconStateError, ChainSpec, Epoch,
-    EthSpec, SingleAttestationIzar, Slot,
+    EthSpec, ParticipationFlags, SingleAttestationIzar, Slot,
 };
 
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct IzarAttestationPool {
-    by_slot: BTreeMap<Slot, Vec<SingleAttestationIzar>>,
+    by_slot: BTreeMap<Slot, LinkedHashMap<AttestationData, Vec<SingleAttestationIzar>>>,
 }
 
 impl IzarAttestationPool {
     pub(crate) fn insert(&mut self, attestation: SingleAttestationIzar) {
-        self.by_slot
-            .entry(attestation.data.slot)
-            .or_default()
-            .push(attestation);
+        let groups = self.by_slot.entry(attestation.data.slot).or_default();
+        if let Some(singles) = groups.get_mut(&attestation.data) {
+            singles.push(attestation);
+        } else {
+            groups.insert(attestation.data.clone(), vec![attestation]);
+        }
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &SingleAttestationIzar> {
-        self.by_slot.values().rev().flatten()
+        self.by_slot
+            .values()
+            .rev()
+            .flat_map(|groups| groups.values())
+            .flatten()
     }
 
     pub(crate) fn prune<E: EthSpec>(&mut self, epoch: Epoch) {
@@ -39,7 +46,7 @@ impl<E: EthSpec> OperationPool<E> {
         self.izar_attestations.write().insert(attestation);
     }
 
-    /// Pack verified Izar singles in newest-slot-first order, preserving arrival order within a slot.
+    /// Pack reward-earning Izar singles newest slot first, in first-seen data-group order.
     pub fn get_izar_attestations(
         &self,
         state: &BeaconState<E>,
@@ -83,78 +90,94 @@ impl<E: EthSpec> OperationPool<E> {
         if let Some(counts) = counts.as_deref_mut() {
             counts.eligibility_reached = true;
         }
-        let mut groups = Vec::<Vec<&SingleAttestationIzar>>::new();
-        let mut group_indices = HashMap::<&AttestationData, usize>::new();
-        let mut participants = HashSet::new();
+        let mut attestations = Vec::new();
+        let mut selected_flags = HashMap::new();
         let mut orbit_signatures = 0;
         let mut signatures = 0;
 
-        for single in pool.iter() {
-            if signatures == E::MaxAttestationSignaturesPerBlock::to_usize() {
+        // Use the same group order for flag accounting and for the final block.
+        for (data, singles) in pool.by_slot.values().rev().flatten() {
+            if signatures == E::MaxAttestationSignaturesPerBlock::to_usize()
+                || attestations.len() == E::MaxAttestationsIzar::to_usize()
+            {
                 if let Some(counts) = counts.as_deref_mut() {
                     counts.examined_subset = true;
                 }
                 break;
             }
-            let data = &single.data;
-            let Some(fork_epoch) = spec.izar_fork_epoch else {
-                continue;
-            };
-            if data.target.epoch < fork_epoch
-                || data.target.epoch < state.previous_epoch()
-                || data.target.epoch > state.current_epoch()
+            let epoch = data.target.epoch;
+            if spec.izar_fork_epoch.is_none_or(|fork| epoch < fork)
+                || epoch < state.previous_epoch()
+                || epoch > state.current_epoch()
+                || epoch != data.slot.epoch(E::slots_per_epoch())
                 || data.slot >= state.slot()
-                || participants.contains(&(data, single.attester_index))
             {
                 continue;
             }
-            if groups.len() == E::MaxAttestationsIzar::to_usize()
-                && !group_indices.contains_key(data)
-            {
-                if let Some(counts) = counts.as_deref_mut() {
-                    counts.examined_subset = true;
-                }
+            let flags = reward_flags(state, data, spec)?;
+            if flags == 0 {
                 continue;
             }
-
-            if data.index != 0 && state.is_attestation_same_slot(data)? {
-                continue;
-            }
-            let set = state.get_attesting_set(data.target.epoch)?;
-            let is_orbit = set.orbit.contains(&single.attester_index);
-            if is_orbit && orbit_signatures == E::MaxOrbitAttestationSignaturesPerBlock::to_usize()
-            {
-                if let Some(counts) = counts.as_deref_mut() {
-                    counts.examined_subset = true;
-                }
-                continue;
-            }
-            let Ok(candidate) = pack_group(state, std::iter::once(single)) else {
-                continue;
+            let participation = if epoch == state.current_epoch() {
+                state.current_epoch_participation()?
+            } else {
+                state.previous_epoch_participation()?
             };
-            let candidate = Attestation::Izar(candidate);
-            let mut context = ConsensusContext::new(state.slot());
-            // A reorg can assign this index to a different XMSS key than the gossip branch.
-            if verify_attestation_for_block_inclusion(
-                state,
-                candidate.to_ref(),
-                &mut context,
-                VerifySignatures::True,
-                spec,
-            )
-            .is_err()
-            {
-                continue;
+            let set = state.get_attesting_set(epoch)?;
+            let mut group = Vec::new();
+            for single in singles {
+                if signatures == E::MaxAttestationSignaturesPerBlock::to_usize() {
+                    if let Some(counts) = counts.as_deref_mut() {
+                        counts.examined_subset = true;
+                    }
+                    break;
+                }
+                let index = single.attester_index;
+                let Some(parent_flags) = participation.get(index as usize) else {
+                    continue;
+                };
+                let key = (epoch, index);
+                let known = selected_flags
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(parent_flags.into_u8());
+                if flags & !known == 0 {
+                    continue;
+                }
+                let is_orbit = set.orbit.contains(&index);
+                if is_orbit
+                    && orbit_signatures == E::MaxOrbitAttestationSignaturesPerBlock::to_usize()
+                {
+                    if let Some(counts) = counts.as_deref_mut() {
+                        counts.examined_subset = true;
+                    }
+                    continue;
+                }
+                let Ok(candidate) = pack_group(state, std::iter::once(single)) else {
+                    continue;
+                };
+                let candidate = Attestation::Izar(candidate);
+                let mut context = ConsensusContext::new(state.slot());
+                // A reorg can assign this index to a different XMSS key than the gossip branch.
+                if verify_attestation_for_block_inclusion(
+                    state,
+                    candidate.to_ref(),
+                    &mut context,
+                    VerifySignatures::True,
+                    spec,
+                )
+                .is_err()
+                {
+                    continue;
+                }
+                selected_flags.insert(key, known | flags);
+                group.push(single);
+                orbit_signatures += usize::from(is_orbit);
+                signatures += 1;
             }
-
-            let group = *group_indices.entry(data).or_insert_with(|| {
-                groups.push(Vec::new());
-                groups.len() - 1
-            });
-            participants.insert((data, single.attester_index));
-            groups[group].push(single);
-            orbit_signatures += usize::from(is_orbit);
-            signatures += 1;
+            if !group.is_empty() {
+                attestations.push(pack_group(state, group.into_iter())?);
+            }
         }
 
         if let Some(counts) = counts {
@@ -165,11 +188,36 @@ impl<E: EthSpec> OperationPool<E> {
             counts.selected_core = counts.eligible_core;
         }
 
-        groups
-            .into_iter()
-            .map(|group| pack_group(state, group.into_iter()))
-            .collect()
+        Ok(attestations)
     }
+}
+
+/// Flags this vote's data can earn at the proposal slot, before looking up its attesters.
+fn reward_flags<E: EthSpec>(
+    state: &BeaconState<E>,
+    data: &AttestationData,
+    spec: &ChainSpec,
+) -> Result<u8, BeaconStateError> {
+    let indices = match get_attestation_participation_flag_indices(
+        state,
+        data,
+        Some(state.latest_execution_payload_bid()?.slot),
+        (state.slot() - data.slot).as_u64(),
+        spec,
+    ) {
+        Ok(indices) => indices,
+        // A vote from another head can have a stale source or payload vote on this parent.
+        Err(
+            BeaconStateError::IncorrectAttestationSource
+            | BeaconStateError::BadOverloadedDataIndex(_),
+        ) => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut flags = ParticipationFlags::default();
+    for index in indices {
+        flags.add_flag(index)?;
+    }
+    Ok(flags.into_u8())
 }
 
 fn pack_group<'a, E: EthSpec>(

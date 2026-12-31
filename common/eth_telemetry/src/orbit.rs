@@ -102,7 +102,7 @@ pub fn context(
     );
     let packing = hook(
         !context.validator && context.izar_scheduled,
-        "BN Izar construction after selecting the parent. Packing spans the ordinary vote packer and pool lock acquisition. The pool lock fixes the input snapshot. Eligibility covers candidates examined against the selected state, subject to native caps. Attester slashings have a separate list and reserve no ordinary signature slots. An included local envelope exposes the candidate root.",
+        "BN Izar construction after selecting the parent. Packing spans the ordinary vote packer and pool lock acquisition. The pool lock fixes the input snapshot. Eligibility covers examined votes that add a participation flag beyond the parent state and earlier selections, subject to native caps. Attester slashings have a separate list and reserve no ordinary signature slots. An included local envelope exposes the candidate root.",
         "This process does not construct Orbit blocks.",
     );
     let verification = hook(
