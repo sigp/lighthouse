@@ -150,8 +150,8 @@ async fn run<E: EthSpec>(config: ListConfig) -> Result<Vec<SingleKeystoreRespons
 
             match validator_data.status {
                 ValidatorStatus::ActiveExiting => {
-                    let exit_epoch = validator_data.validator.exit_epoch;
-                    let withdrawal_epoch = validator_data.validator.withdrawable_epoch;
+                    let exit_epoch = validator_data.validator.exit_epoch();
+                    let withdrawal_epoch = validator_data.validator.withdrawable_epoch();
 
                     let genesis_data = beacon_node
                         .get_beacon_genesis()
@@ -193,7 +193,8 @@ async fn run<E: EthSpec>(config: ListConfig) -> Result<Vec<SingleKeystoreRespons
                 ValidatorStatus::ExitedSlashed | ValidatorStatus::ExitedUnslashed => {
                     eprintln!(
                         "Validator {} has exited at epoch: {}",
-                        validator, validator_data.validator.exit_epoch
+                        validator,
+                        validator_data.validator.exit_epoch()
                     );
                 }
                 _ => {

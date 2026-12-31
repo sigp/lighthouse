@@ -41,6 +41,7 @@ serde_repr = { workspace = true }
 snap = { workspace = true }
 ssz_types = { workspace = true }
 state_processing = { workspace = true }
+store = { workspace = true }
 swap_or_not_shuffle = { workspace = true }
 tokio = { workspace = true }
 tree_hash = { workspace = true }

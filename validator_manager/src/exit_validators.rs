@@ -241,7 +241,7 @@ async fn run<E: EthSpec>(config: ExitConfig) -> Result<(), String> {
                 })?
                 .data;
 
-            let activation_epoch = validator_data.validator.activation_epoch;
+            let activation_epoch = validator_data.validator.activation_epoch();
             let current_epoch = get_current_epoch::<E>(genesis_data.genesis_time, &spec)
                 .ok_or("Failed to get current epoch. Please check your system time")?;
 

@@ -1,8 +1,14 @@
 use crate::EthSpec;
-use ssz_types::FixedVector;
+use std::marker::PhantomData;
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct PTC<E: EthSpec>(pub FixedVector<usize, E::PTCSize>);
+pub struct PTC<E: EthSpec>(pub Vec<usize>, PhantomData<E>);
+
+impl<E: EthSpec> PTC<E> {
+    pub(crate) fn new(indices: Vec<usize>) -> Self {
+        Self(indices, PhantomData)
+    }
+}
 
 impl<'a, E: EthSpec> IntoIterator for &'a PTC<E> {
     type Item = &'a usize;

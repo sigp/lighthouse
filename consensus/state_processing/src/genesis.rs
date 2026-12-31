@@ -264,7 +264,9 @@ pub fn process_activations<E: EthSpec>(
         state.validators_and_balances_and_progressive_balances_mut();
     let mut validators_iter = validators.iter_cow();
     while let Some((index, validator)) = validators_iter.next_cow() {
-        let validator = validator.into_mut()?;
+        let ValidatorRecordRefMut::Base(validator) = validator.into_mut()? else {
+            return Err(BeaconStateError::IncorrectStateVariant);
+        };
         let balance = balances
             .get(index)
             .copied()

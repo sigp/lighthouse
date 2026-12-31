@@ -2,10 +2,15 @@ use super::*;
 use crate::case_result::compare_beacon_state_results_without_caches;
 use crate::decode::{ssz_decode_state, yaml_decode_file};
 use serde::Deserialize;
+use ssz::{Decode, Encode};
 use state_processing::GloasVerificationContext;
 use state_processing::upgrade::{
     upgrade_to_altair, upgrade_to_bellatrix, upgrade_to_capella, upgrade_to_deneb,
     upgrade_to_electra, upgrade_to_fulu, upgrade_to_gloas, upgrade_to_heze, upgrade_to_izar,
+};
+use store::{
+    StoreConfig,
+    hdiff::{HDiff, HDiffBuffer},
 };
 use types::BeaconState;
 
@@ -83,6 +88,40 @@ impl<E: EthSpec> Case for ForkTest<E> {
             ForkName::Izar => upgrade_to_izar(&mut result_state, spec).map(|_| result_state),
         };
 
-        compare_beacon_state_results_without_caches(&mut result, &mut expected)
+        compare_beacon_state_results_without_caches(&mut result, &mut expected)?;
+        if let (ForkName::Izar, Ok(result)) = (fork_name, result) {
+            self.check_state_storage(result, spec)?;
+        }
+        Ok(())
+    }
+}
+
+impl<E: EthSpec> ForkTest<E> {
+    fn check_state_storage(
+        &self,
+        post: BeaconState<E>,
+        spec: &types::ChainSpec,
+    ) -> Result<(), Error> {
+        let storage_error = |err: store::hdiff::Error| Error::InternalError(format!("{err:?}"));
+        let config = StoreConfig::default();
+        let mut pre_buffer = HDiffBuffer::from_state(self.pre.clone());
+        let pre_spec = ForkName::Heze.make_genesis_spec(E::default_spec());
+        let pre = pre_buffer.as_state::<E>(&pre_spec).map_err(storage_error)?;
+        if pre.as_ssz_bytes() != self.pre.as_ssz_bytes() {
+            return Err(Error::NotEqual("legacy HDiff state roundtrip".into()));
+        }
+
+        let post_buffer = HDiffBuffer::from_state(post.clone());
+        let delta = HDiff::compute(&pre_buffer, &post_buffer, &config).map_err(storage_error)?;
+        let persisted_delta = HDiff::from_ssz_bytes(&delta.as_ssz_bytes())
+            .map_err(|err| Error::InternalError(format!("{err:?}")))?;
+        persisted_delta
+            .apply(&mut pre_buffer, &config)
+            .map_err(storage_error)?;
+        let restored = pre_buffer.as_state::<E>(spec).map_err(storage_error)?;
+        if restored.as_ssz_bytes() != post.as_ssz_bytes() {
+            return Err(Error::NotEqual("Izar HDiff state roundtrip".into()));
+        }
+        Ok(())
     }
 }

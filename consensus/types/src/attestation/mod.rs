@@ -2,6 +2,7 @@ mod aggregate_and_proof;
 mod attestation;
 mod attestation_data;
 mod attestation_duty;
+mod attesting_set;
 mod beacon_committee;
 mod checkpoint;
 mod indexed_attestation;
@@ -28,6 +29,7 @@ pub use attestation::{
 };
 pub use attestation_data::AttestationData;
 pub use attestation_duty::AttestationDuty;
+pub use attesting_set::{AttestingSet, AttestingSetIndices, AttestingSets};
 pub use beacon_committee::{BeaconCommittee, OwnedBeaconCommittee};
 pub use checkpoint::Checkpoint;
 pub use indexed_attestation::{

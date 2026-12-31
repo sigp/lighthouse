@@ -2975,7 +2975,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .into());
         }
         if let Some(validator) = head_state.validators().get(validator_index as usize)
-            && validator.exit_epoch != self.spec.far_future_epoch
+            && validator.exit_epoch() != self.spec.far_future_epoch
         {
             return Err(
                 ExitValidationError::invalid(ExitInvalid::AlreadyExited(validator_index)).into(),
@@ -6036,7 +6036,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let pubkey = state
             .validators()
             .get(proposer_index as usize)
-            .map(|v| v.pubkey)
+            .and_then(|validator| validator.pubkey_bls().ok().copied())
             .ok_or(BlockProductionError::BeaconChain(Box::new(
                 BeaconChainError::ValidatorIndexUnknown(proposer_index as usize),
             )))?;
@@ -6915,7 +6915,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                                 .beacon_state
                                 .validators()
                                 .get(attributes.proposer_index as usize)
-                                .map(|validator| validator.pubkey);
+                                .and_then(|validator| validator.pubkey_bls().ok().copied());
                             if pubkey.is_none() {
                                 debug!(
                                     proposer_index = attributes.proposer_index,

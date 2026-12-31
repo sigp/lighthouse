@@ -8,7 +8,8 @@ use metrics::set_gauge;
 use tracing::instrument;
 use types::{
     BeaconState, BeaconStateError, ChainSpec, Epoch, EpochTotalBalances, EthSpec,
-    ParticipationFlags, ProgressiveBalancesCache, Validator, is_progressive_balances_enabled,
+    ParticipationFlags, ProgressiveBalancesCache, ValidatorRecordRef,
+    is_progressive_balances_enabled,
 };
 
 /// Initializes the `ProgressiveBalancesCache` if it is unbuilt.
@@ -39,7 +40,7 @@ pub fn initialize_progressive_balances_cache<E: EthSpec>(
         .zip(state.previous_epoch_participation()?)
     {
         // Exclude slashed validators. We are calculating *unslashed* participating totals.
-        if validator.slashed {
+        if validator.slashed() {
             continue;
         }
 
@@ -78,11 +79,11 @@ pub fn initialize_progressive_balances_cache<E: EthSpec>(
 fn update_flag_total_balances(
     total_balances: &mut EpochTotalBalances,
     participation_flags: ParticipationFlags,
-    validator: &Validator,
+    validator: ValidatorRecordRef<'_>,
 ) -> Result<(), BeaconStateError> {
     for (flag, balance) in total_balances.total_flag_balances.iter_mut().enumerate() {
         if participation_flags.has_flag(flag)? {
-            balance.safe_add_assign(validator.effective_balance)?;
+            balance.safe_add_assign(validator.effective_balance())?;
         }
     }
     Ok(())

@@ -42,6 +42,7 @@ pub enum Domain {
     ProposerPreferences,
     BuilderDeposit,
     ExecutionProof,
+    Orbit,
     ApplicationMask(ApplicationDomain),
 }
 
@@ -598,6 +599,7 @@ impl ChainSpec {
             Domain::ProposerPreferences => self.domain_proposer_preferences,
             Domain::BuilderDeposit => self.domain_builder_deposit,
             Domain::ExecutionProof => self.domain_execution_proof,
+            Domain::Orbit => 0x12,
             Domain::SyncCommittee => self.domain_sync_committee,
             Domain::ContributionAndProof => self.domain_contribution_and_proof,
             Domain::SyncCommitteeSelectionProof => self.domain_sync_committee_selection_proof,
@@ -3539,6 +3541,7 @@ mod tests {
         test_domain(Domain::BeaconBuilder, spec.domain_beacon_builder, &spec);
         test_domain(Domain::PTCAttester, spec.domain_ptc_attester, &spec);
         test_domain(Domain::ExecutionProof, spec.domain_execution_proof, &spec);
+        test_domain(Domain::Orbit, 0x12, &spec);
         test_domain(
             Domain::ProposerPreferences,
             spec.domain_proposer_preferences,

@@ -100,6 +100,7 @@ pub struct HDiffBuffer {
     balances: Vec<u64>,
     inactivity_scores: Vec<u64>,
     validators: Vec<Validator>,
+    izar: bool,
     historical_roots: Vec<Hash256>,
     historical_summaries: Vec<HistoricalSummary>,
 }
@@ -119,7 +120,7 @@ pub struct HDiffBuffer {
 ///   automatically. xdelta3 algorithm showed diff compute and apply times of ~200 ms on a mainnet
 ///   state from Apr 2023 (570k indexes), and a 92kB diff size.
 #[superstruct(
-    variants(V0),
+    variants(V0, V1),
     variant_attributes(derive(Debug, PartialEq, Encode, Decode))
 )]
 #[derive(Debug, PartialEq, Encode, Decode)]
@@ -137,6 +138,7 @@ pub struct HDiff {
     /// validators array manually significantly speeds up the computation of the diff (+10x faster)
     /// and result in the same minimal diff. As the `Validator` record is unlikely to change,
     /// maintaining this extra complexity should be okay.
+    #[superstruct(only(V0))]
     validators_diff: ValidatorsDiff,
     /// `historical_roots` is an unbounded forever growing (after Capella it's
     /// historical_summaries) list of unique roots. This data is pure entropy so there's no point
@@ -182,7 +184,17 @@ impl HDiffBuffer {
             // is post altair, all its items will show up in the diff as is.
             vec![]
         };
-        let validators = beacon_state.take_validators().to_vec();
+        let izar = beacon_state.fork_name_unchecked().izar_enabled();
+        // Izar validators carry different records, including a key migration for the entire
+        // registry. Their SSZ stays in the state byte diff beginning at the fork.
+        let validators = if izar {
+            vec![]
+        } else {
+            let types::ValidatorsOwned::Legacy(validators) = beacon_state.take_validators() else {
+                unreachable!("pre-Izar state has a legacy validator registry")
+            };
+            validators.to_vec()
+        };
         let historical_roots = std::mem::take(beacon_state.historical_roots_mut()).to_vec();
         let historical_summaries =
             if let Ok(historical_summaries) = beacon_state.historical_summaries_mut() {
@@ -202,6 +214,7 @@ impl HDiffBuffer {
             balances,
             inactivity_scores,
             validators,
+            izar,
             historical_roots,
             historical_summaries,
         }
@@ -223,9 +236,11 @@ impl HDiffBuffer {
                 .map_err(|_| Error::InvalidBalancesLength)?;
         }
 
-        state
-            .set_validators_from_iter(self.validators.iter().cloned())
-            .map_err(|_| Error::InvalidBalancesLength)?;
+        if !state.fork_name_unchecked().izar_enabled() {
+            state
+                .set_validators_from_iter(self.validators.iter().cloned())
+                .map_err(|_| Error::InvalidBalancesLength)?;
+        }
 
         *state.historical_roots_mut() = List::try_from_iter(self.historical_roots.iter().copied())
             .map_err(|_| Error::InvalidBalancesLength)?;
@@ -262,14 +277,24 @@ impl HDiff {
             &target.inactivity_scores,
             config,
         )?;
-        let validators_diff =
-            ValidatorsDiff::compute(&source.validators, &target.validators, config)?;
         let historical_roots =
             AppendOnlyDiff::compute(&source.historical_roots, &target.historical_roots)?;
         let historical_summaries =
             AppendOnlyDiff::compute(&source.historical_summaries, &target.historical_summaries)?;
 
-        Ok(HDiff::V0(HDiffV0 {
+        if target.izar {
+            return Ok(Self::V1(HDiffV1 {
+                state_diff,
+                balances_diff,
+                inactivity_scores_diff,
+                historical_roots,
+                historical_summaries,
+            }));
+        }
+
+        let validators_diff =
+            ValidatorsDiff::compute(&source.validators, &target.validators, config)?;
+        Ok(Self::V0(HDiffV0 {
             state_diff,
             balances_diff,
             inactivity_scores_diff,
@@ -285,8 +310,11 @@ impl HDiff {
         self.balances_diff().apply(&mut source.balances, config)?;
         self.inactivity_scores_diff()
             .apply(&mut source.inactivity_scores, config)?;
-        self.validators_diff()
-            .apply(&mut source.validators, config)?;
+        match self {
+            Self::V0(diff) => diff.validators_diff.apply(&mut source.validators, config)?,
+            Self::V1(_) => source.validators.clear(),
+        }
+        source.izar = matches!(self, Self::V1(_));
         self.historical_roots().apply(&mut source.historical_roots);
         self.historical_summaries()
             .apply(&mut source.historical_summaries);
@@ -304,7 +332,10 @@ impl HDiff {
             self.state_diff().size(),
             self.balances_diff().size(),
             self.inactivity_scores_diff().size(),
-            self.validators_diff().size(),
+            match self {
+                Self::V0(diff) => diff.validators_diff.size(),
+                Self::V1(_) => 0,
+            },
             self.historical_roots().size(),
             self.historical_summaries().size(),
         ]
@@ -974,6 +1005,7 @@ mod tests {
             balances: pre_balances,
             inactivity_scores: pre_inactivity_scores,
             validators: pre_validators,
+            izar: false,
             historical_roots: pre_historical_roots,
             historical_summaries: pre_historical_summaries,
         };
@@ -982,6 +1014,7 @@ mod tests {
             balances: post_balances,
             inactivity_scores: post_inactivity_scores,
             validators: post_validators,
+            izar: false,
             historical_roots: post_historical_roots,
             historical_summaries: post_historical_summaries,
         };

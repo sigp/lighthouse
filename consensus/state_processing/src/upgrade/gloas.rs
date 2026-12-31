@@ -208,7 +208,7 @@ fn initialize_ptc_window<E: EthSpec>(
     let effective_balances: Vec<u64> = state
         .validators()
         .iter()
-        .map(|validator| validator.effective_balance)
+        .map(|validator| validator.effective_balance())
         .collect();
 
     // Compute PTC for current epoch + lookahead epochs

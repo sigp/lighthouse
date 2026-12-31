@@ -3,23 +3,57 @@ use bls::PublicKeyBytes;
 use context_deserialize::context_deserialize;
 use serde::{Deserialize, Serialize};
 use ssz_derive::{Decode, Encode};
+use superstruct::superstruct;
 use tree_hash_derive::TreeHash;
+use xmss::XmssPublicKey;
 
 pub type BuilderIndex = u64;
 
+#[superstruct(
+    variants(Base, Izar),
+    variant_attributes(
+        derive(
+            Debug,
+            Clone,
+            PartialEq,
+            Eq,
+            Serialize,
+            Deserialize,
+            Encode,
+            Decode,
+            TreeHash
+        ),
+        context_deserialize(ForkName),
+        cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary)),
+    ),
+    ref_attributes(derive(Debug, PartialEq, Eq))
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Encode, TreeHash)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode, TreeHash)]
-#[context_deserialize(ForkName)]
-pub struct Builder {
+#[serde(untagged)]
+#[ssz(enum_behaviour = "transparent")]
+#[tree_hash(enum_behaviour = "transparent")]
+pub struct BuilderRecord {
+    #[superstruct(only(Base), partial_getter(rename = "pubkey_bls"))]
     pub pubkey: PublicKeyBytes,
+    #[superstruct(only(Izar), partial_getter(rename = "pubkey_xmss"))]
+    pub pubkey: XmssPublicKey,
+    #[superstruct(getter(copy))]
     #[serde(with = "serde_utils::quoted_u8")]
     pub version: u8,
+    #[superstruct(getter(copy))]
     pub execution_address: Address,
+    #[superstruct(getter(copy))]
     #[serde(with = "serde_utils::quoted_u64")]
     pub balance: u64,
+    #[superstruct(getter(copy))]
     pub deposit_epoch: Epoch,
+    #[superstruct(getter(copy))]
     pub withdrawable_epoch: Epoch,
 }
+
+pub type Builder = BuilderRecordBase;
+pub type BuilderIzar = BuilderRecordIzar;
 
 impl Builder {
     /// Construct a new registry entry from deposit data, extracting the execution address

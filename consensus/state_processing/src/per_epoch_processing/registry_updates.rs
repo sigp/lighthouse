@@ -1,7 +1,7 @@
 use crate::per_epoch_processing::single_pass::{SinglePassConfig, process_epoch_single_pass};
 use crate::{common::initiate_validator_exit, per_epoch_processing::Error};
 use safe_arith::SafeArith;
-use types::{BeaconState, ChainSpec, EthSpec, Validator};
+use types::{BeaconState, ChainSpec, EthSpec, ValidatorRecordRef};
 
 /// Performs a validator registry update, if required.
 ///
@@ -15,9 +15,9 @@ pub fn process_registry_updates<E: EthSpec>(
     // We assume it's safe to re-order the change in eligibility and `initiate_validator_exit`.
     // Rest assured exiting validators will still be exited in the same order as in the spec.
     let current_epoch = state.current_epoch();
-    let is_ejectable = |validator: &Validator| {
+    let is_ejectable = |validator: ValidatorRecordRef<'_>| {
         validator.is_active_at(current_epoch)
-            && validator.effective_balance <= spec.ejection_balance
+            && validator.effective_balance() <= spec.ejection_balance
     };
     let fork_name = state.fork_name_unchecked();
     let indices_to_update: Vec<_> = state
@@ -25,7 +25,7 @@ pub fn process_registry_updates<E: EthSpec>(
         .iter()
         .enumerate()
         .filter(|(_, validator)| {
-            validator.is_eligible_for_activation_queue(spec, fork_name) || is_ejectable(validator)
+            validator.is_eligible_for_activation_queue(spec, fork_name) || is_ejectable(*validator)
         })
         .map(|(idx, _)| idx)
         .collect();
@@ -35,7 +35,7 @@ pub fn process_registry_updates<E: EthSpec>(
         if validator.is_eligible_for_activation_queue(spec, fork_name) {
             validator.activation_eligibility_epoch = current_epoch.safe_add(1)?;
         }
-        if is_ejectable(validator) {
+        if is_ejectable((&*validator).into()) {
             initiate_validator_exit(state, index, spec)?;
         }
     }

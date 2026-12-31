@@ -1,5 +1,6 @@
 # Enabled Izar handlers, one runner/handler path per line.
 # The access audit reports each available handler omitted here as pending.
+fork/fork
 ssz_static/AggregationBits
 ssz_static/Attestation
 ssz_static/AttestationData
@@ -7,9 +8,13 @@ ssz_static/Attestations
 ssz_static/AttesterSlashing
 ssz_static/AttesterSlashings
 ssz_static/AttestingIndices
+ssz_static/AttestingSet
 ssz_static/BeaconBlock
 ssz_static/BeaconBlockBody
+ssz_static/BeaconState
 ssz_static/BlobKZGCommitments
+ssz_static/Builder
+ssz_static/BuilderDepositRequest
 ssz_static/BuilderDepositRequests
 ssz_static/BuilderExitRequests
 ssz_static/BuilderPQRegistrationRequests
@@ -22,6 +27,7 @@ ssz_static/IndexedAttestation
 ssz_static/KZGProofs
 ssz_static/LegacyBuilderDepositRequests
 ssz_static/PayloadAttestationMessage
+ssz_static/PendingValidatorDeposit
 ssz_static/ProposerSlashing
 ssz_static/ProposerSlashings
 ssz_static/SignedBeaconBlock
@@ -31,6 +37,8 @@ ssz_static/SignedExecutionPayloadEnvelope
 ssz_static/SignedProposerPreferences
 ssz_static/SingleAttestation
 ssz_static/Transactions
+ssz_static/Validator
+ssz_static/ValidatorDepositRequest
 ssz_static/ValidatorDepositRequests
 ssz_static/ValidatorPQRegistrationRequests
 ssz_static/WithdrawalRequests

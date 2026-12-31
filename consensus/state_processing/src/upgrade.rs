@@ -7,6 +7,7 @@ pub mod fulu;
 pub mod gloas;
 pub mod heze;
 pub mod izar;
+pub mod izar_registry;
 
 pub use altair::upgrade_to_altair;
 pub use bellatrix::upgrade_to_bellatrix;

@@ -108,6 +108,10 @@ impl<T: BeaconChainTypes> ValidatorPubkeyCache<T> {
         &mut self,
         state: &BeaconState<T::EthSpec>,
     ) -> Result<Vec<StoreOp<'static, T::EthSpec>>, BeaconChainError> {
+        if state.fork_name_unchecked().izar_enabled() {
+            return Ok(vec![]);
+        }
+
         // If any key from the state is not present, there could be new eligible keys, so perform the
         // scan.
         if self.pubkeys.len() < state.validators().len() {
@@ -120,8 +124,8 @@ impl<T: BeaconChainTypes> ValidatorPubkeyCache<T> {
             let mut new_pubkeys = vec![];
             let mut num_finalized = 0;
             for validator in state.validators().iter_from(self.pubkeys.len())? {
-                new_pubkeys.push(validator.pubkey);
-                if validator.activation_eligibility_epoch <= finalized_epoch {
+                new_pubkeys.push(*validator.pubkey_bls()?);
+                if validator.activation_eligibility_epoch() <= finalized_epoch {
                     num_finalized = new_pubkeys.len();
                 }
             }
@@ -216,7 +220,7 @@ impl<T: BeaconChainTypes> ValidatorPubkeyCache<T> {
         state: &'a BeaconState<T::EthSpec>,
         i: usize,
     ) -> Option<Cow<'a, PublicKey>> {
-        if i >= state.validators().len() {
+        if state.fork_name_unchecked().izar_enabled() || i >= state.validators().len() {
             return None;
         }
         self.get(i)
@@ -260,6 +264,9 @@ impl<T: BeaconChainTypes> ValidatorPubkeyCache<T> {
         state: &BeaconState<T::EthSpec>,
         pubkey: &PublicKeyBytes,
     ) -> Option<usize> {
+        if state.fork_name_unchecked().izar_enabled() {
+            return None;
+        }
         if let Some(index) = self.get_index(pubkey) {
             return (index < state.validators().len()).then_some(index);
         }
@@ -268,7 +275,7 @@ impl<T: BeaconChainTypes> ValidatorPubkeyCache<T> {
             .validators()
             .iter_from(self.len())
             .ok()?
-            .position(|validator| validator.pubkey == *pubkey)
+            .position(|validator| validator.pubkey_bls() == Ok(pubkey))
             .map(|i| self.len() + i)
     }
 
@@ -337,7 +344,7 @@ impl<'a, T: BeaconChainTypes> HeadPubkeys<'a, T> {
 
     /// Get the public key (in bytes form) for the validator with index `i` in the head state.
     pub fn get_pubkey_bytes(&self, i: usize) -> Option<PublicKeyBytes> {
-        if !self.contains_index(i) {
+        if self.head.beacon_state.fork_name_unchecked().izar_enabled() || !self.contains_index(i) {
             return None;
         }
         self.pubkey_cache.get_pubkey_bytes(i).copied().or_else(|| {
@@ -345,7 +352,7 @@ impl<'a, T: BeaconChainTypes> HeadPubkeys<'a, T> {
                 .beacon_state
                 .validators()
                 .get(i)
-                .map(|validator| validator.pubkey)
+                .and_then(|validator| validator.pubkey_bls().ok().copied())
         })
     }
 

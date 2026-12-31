@@ -43,7 +43,7 @@ use types::{
     BeaconStateError, ChainSpec, Epoch, EthSpec, Hash256, PTC, PayloadAttestation,
     PayloadAttestationData, PayloadAttestationMessage, ProposerSlashing, SignedBeaconBlock,
     SignedBlsToExecutionChange, SignedVoluntaryExit, Slot, SyncAggregate, SyncAggregateError,
-    SyncCommitteeContribution, Validator,
+    SyncCommitteeContribution, ValidatorRecordRef,
 };
 
 type SyncContributions<E> = RwLock<HashMap<SyncAggregateId, Vec<SyncCommitteeContribution<E>>>>;
@@ -601,7 +601,7 @@ impl<E: EthSpec> OperationPool<E> {
         prune_validator_hash_map(
             &mut self.proposer_slashings.write(),
             |_, validator| {
-                validator.slashed || validator.exit_epoch <= finalized_state.current_epoch()
+                validator.slashed() || validator.exit_epoch() <= finalized_state.current_epoch()
             },
             finalized_state,
         );
@@ -623,7 +623,7 @@ impl<E: EthSpec> OperationPool<E> {
                 |_, validator| {
                     // Declare that a validator is still slashable if they have not been slashed in
                     // the finalized state, and have not exited at the finalized epoch.
-                    !validator.slashed && validator.exit_epoch > finalized_state.current_epoch()
+                    !validator.slashed() && validator.exit_epoch() > finalized_state.current_epoch()
                 },
             )
             .is_ok_and(|indices| !indices.is_empty());
@@ -676,7 +676,7 @@ impl<E: EthSpec> OperationPool<E> {
     pub fn prune_voluntary_exits(&self, finalized_state: &BeaconState<E>, spec: &ChainSpec) {
         prune_validator_hash_map(
             &mut self.voluntary_exits.write(),
-            |_, validator| validator.exit_epoch != spec.far_future_epoch,
+            |_, validator| validator.exit_epoch() != spec.far_future_epoch,
             finalized_state,
         );
     }
@@ -898,7 +898,7 @@ fn prune_validator_hash_map<T, F, E: EthSpec>(
     prune_if: F,
     state: &BeaconState<E>,
 ) where
-    F: Fn(u64, &Validator) -> bool,
+    F: Fn(u64, ValidatorRecordRef<'_>) -> bool,
     T: VerifyOperation<E>,
 {
     map.retain(|&validator_index, op| {

@@ -274,6 +274,10 @@ mod ssz_static {
     };
 
     ssz_static_test!(attestation_data, AttestationData);
+    #[test]
+    fn attesting_set() {
+        SszStaticHandler::<AttestingSet<Spec>, Spec>::izar_only().run();
+    }
     ssz_static_test!(beacon_block, SszStaticWithSpecHandler, BeaconBlock<_>);
     ssz_static_test!(beacon_block_header, BeaconBlockHeader);
     ssz_static_test!(beacon_state, SszStaticTHCHandler, BeaconState<_>);
@@ -320,7 +324,11 @@ mod ssz_static {
     }
     ssz_static_test!(signed_voluntary_exit, SignedVoluntaryExit);
     ssz_static_test!(signing_data, SigningData);
-    ssz_static_test!(validator, Validator);
+    #[test]
+    fn validator() {
+        SszStaticHandler::<Validator, Spec>::pre_izar().run();
+        SszStaticHandler::<ValidatorIzar, Spec>::izar_only().run();
+    }
     ssz_static_test!(voluntary_exit, VoluntaryExit);
 
     #[test]
@@ -600,12 +608,24 @@ mod ssz_static {
     // Gloas and later
     #[test]
     fn builder() {
-        SszStaticHandler::<Builder, Spec>::gloas_and_later().run();
+        SszStaticHandler::<Builder, Spec>::gloas_through_heze().run();
+        SszStaticHandler::<BuilderIzar, Spec>::izar_only().run();
     }
 
     #[test]
     fn builder_deposit_request() {
-        SszStaticHandler::<BuilderDepositRequest, Spec>::gloas_and_later().run();
+        SszStaticHandler::<BuilderDepositRequest, Spec>::gloas_through_heze().run();
+        SszStaticHandler::<BuilderDepositRequestIzar, Spec>::izar_only().run();
+    }
+
+    #[test]
+    fn validator_deposit_request() {
+        SszStaticHandler::<ValidatorDepositRequest, Spec>::izar_only().run();
+    }
+
+    #[test]
+    fn pending_validator_deposit() {
+        SszStaticHandler::<PendingValidatorDeposit, Spec>::izar_only().run();
     }
 
     #[test]

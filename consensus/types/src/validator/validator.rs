@@ -3,31 +3,227 @@ use context_deserialize::context_deserialize;
 use fixed_bytes::FixedBytesExtended;
 use serde::{Deserialize, Serialize};
 use ssz_derive::{Decode, Encode};
+use superstruct::superstruct;
 use tree_hash_derive::TreeHash;
+use xmss::XmssPublicKey;
 
 use crate::{
+    BeaconStateError, ValidatorPubkey,
     attestation::Checkpoint,
-    core::{Address, ChainSpec, Epoch, EthSpec, Hash256},
+    core::{Address, Bytes40, ChainSpec, Epoch, EthSpec, Hash256},
     fork::ForkName,
     state::BeaconState,
 };
 
-/// Information about a `BeaconChain` validator.
-///
-/// Spec v0.12.1
+/// A validator record stored in a beacon state, selected by its fork.
+#[superstruct(
+    variants(Base, Izar),
+    variant_attributes(
+        derive(
+            Debug,
+            Clone,
+            PartialEq,
+            Eq,
+            Serialize,
+            Deserialize,
+            Encode,
+            Decode,
+            TreeHash
+        ),
+        context_deserialize(ForkName),
+        cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary)),
+    ),
+    specific_variant_attributes(Izar(tree_hash(
+        struct_behaviour = "progressive_container",
+        active_fields(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+    ))),
+    ref_attributes(derive(Debug, PartialEq, Eq)),
+    cast_error(
+        ty = "BeaconStateError",
+        expr = "BeaconStateError::IncorrectStateVariant"
+    ),
+    partial_getter_error(
+        ty = "BeaconStateError",
+        expr = "BeaconStateError::IncorrectStateVariant"
+    )
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, TreeHash)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode, TreeHash)]
-#[context_deserialize(ForkName)]
-pub struct Validator {
+#[serde(untagged)]
+#[ssz(enum_behaviour = "transparent")]
+#[tree_hash(enum_behaviour = "transparent")]
+pub struct ValidatorRecord {
+    #[superstruct(only(Izar), partial_getter(copy))]
+    #[serde(with = "serde_utils::quoted_u8")]
+    pub version: u8,
+    #[superstruct(only(Base), partial_getter(rename = "pubkey_bls"))]
     pub pubkey: PublicKeyBytes,
+    #[superstruct(only(Izar), partial_getter(rename = "pubkey_xmss"))]
+    pub pubkey: XmssPublicKey,
+    #[superstruct(only(Base))]
     pub withdrawal_credentials: Hash256,
+    #[superstruct(only(Izar), partial_getter(copy))]
+    pub vrf_root: Bytes40,
+    #[superstruct(only(Izar), partial_getter(copy))]
+    #[serde(with = "serde_utils::address_hex")]
+    pub execution_address: Address,
+    #[superstruct(only(Izar), partial_getter(copy))]
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_effective_balance: u64,
+    #[superstruct(getter(copy))]
     #[serde(with = "serde_utils::quoted_u64")]
     pub effective_balance: u64,
+    #[superstruct(getter(copy))]
     pub slashed: bool,
+    #[superstruct(getter(copy))]
     pub activation_eligibility_epoch: Epoch,
+    #[superstruct(getter(copy))]
     pub activation_epoch: Epoch,
+    #[superstruct(getter(copy))]
     pub exit_epoch: Epoch,
+    #[superstruct(getter(copy))]
     pub withdrawable_epoch: Epoch,
+}
+
+pub type Validator = ValidatorRecordBase;
+pub type ValidatorIzar = ValidatorRecordIzar;
+
+impl ValidatorRecordRef<'_> {
+    pub fn cloned(self) -> ValidatorRecord {
+        match self {
+            Self::Base(v) => ValidatorRecord::Base(v.clone()),
+            Self::Izar(v) => ValidatorRecord::Izar(v.clone()),
+        }
+    }
+
+    pub fn pubkey(self) -> ValidatorPubkey {
+        match self {
+            Self::Base(v) => ValidatorPubkey::Bls(v.pubkey),
+            Self::Izar(v) => ValidatorPubkey::Xmss(v.pubkey),
+        }
+    }
+
+    pub fn is_active_at(self, epoch: Epoch) -> bool {
+        self.activation_epoch() <= epoch && epoch < self.exit_epoch()
+    }
+
+    pub fn is_slashable_at(self, epoch: Epoch) -> bool {
+        !self.slashed() && self.activation_epoch() <= epoch && epoch < self.withdrawable_epoch()
+    }
+
+    pub fn is_exited_at(self, epoch: Epoch) -> bool {
+        self.exit_epoch() <= epoch
+    }
+
+    pub fn is_withdrawable_at(self, epoch: Epoch) -> bool {
+        epoch >= self.withdrawable_epoch()
+    }
+
+    pub fn is_eligible_for_activation_queue(self, spec: &ChainSpec, fork: ForkName) -> bool {
+        match self {
+            Self::Base(v) => v.is_eligible_for_activation_queue(spec, fork),
+            Self::Izar(v) => {
+                v.activation_eligibility_epoch == spec.far_future_epoch
+                    && v.effective_balance >= spec.min_activation_balance
+            }
+        }
+    }
+
+    pub fn is_eligible_for_activation<E: EthSpec>(
+        self,
+        state: &BeaconState<E>,
+        spec: &ChainSpec,
+    ) -> bool {
+        self.is_eligible_for_activation_with_finalized_checkpoint(
+            &state.finalized_checkpoint(),
+            spec,
+        )
+    }
+
+    pub fn is_eligible_for_activation_with_finalized_checkpoint(
+        self,
+        finalized_checkpoint: &Checkpoint,
+        spec: &ChainSpec,
+    ) -> bool {
+        self.activation_eligibility_epoch() <= finalized_checkpoint.epoch
+            && self.activation_epoch() == spec.far_future_epoch
+    }
+
+    pub fn could_be_eligible_for_activation_at(self, epoch: Epoch, spec: &ChainSpec) -> bool {
+        self.activation_epoch() == spec.far_future_epoch
+            && self.activation_eligibility_epoch() < epoch
+    }
+
+    pub fn has_compounding_withdrawal_credential(self, spec: &ChainSpec) -> bool {
+        match self {
+            Self::Base(v) => v.has_compounding_withdrawal_credential(spec),
+            Self::Izar(v) => v.version == spec.compounding_withdrawal_prefix_byte,
+        }
+    }
+
+    pub fn get_execution_withdrawal_address(self, spec: &ChainSpec) -> Option<Address> {
+        match self {
+            Self::Base(v) => v.get_execution_withdrawal_address(spec),
+            Self::Izar(v) => (v.execution_address != Address::ZERO).then_some(v.execution_address),
+        }
+    }
+
+    pub fn has_execution_withdrawal_credential(self, spec: &ChainSpec) -> bool {
+        self.get_execution_withdrawal_address(spec).is_some()
+    }
+
+    pub fn get_max_effective_balance(self, spec: &ChainSpec, fork: ForkName) -> u64 {
+        match self {
+            Self::Base(v) => v.get_max_effective_balance(spec, fork),
+            Self::Izar(v) => v.max_effective_balance,
+        }
+    }
+
+    pub fn is_fully_withdrawable_validator(
+        self,
+        balance: u64,
+        epoch: Epoch,
+        spec: &ChainSpec,
+        fork: ForkName,
+    ) -> bool {
+        match self {
+            Self::Base(v) => v.is_fully_withdrawable_validator(balance, epoch, spec, fork),
+            Self::Izar(v) => {
+                v.execution_address != Address::ZERO && v.withdrawable_epoch <= epoch && balance > 0
+            }
+        }
+    }
+
+    pub fn is_partially_withdrawable_validator(
+        self,
+        balance: u64,
+        spec: &ChainSpec,
+        fork: ForkName,
+    ) -> bool {
+        match self {
+            Self::Base(v) => v.is_partially_withdrawable_validator(balance, spec, fork),
+            Self::Izar(v) => {
+                v.execution_address != Address::ZERO
+                    && v.effective_balance == v.max_effective_balance
+                    && balance > v.max_effective_balance
+            }
+        }
+    }
+}
+
+impl ValidatorRecordRefMut<'_> {
+    pub fn set_exit_epochs(&mut self, exit_epoch: Epoch, withdrawable_epoch: Epoch) {
+        match self {
+            Self::Base(v) => {
+                v.exit_epoch = exit_epoch;
+                v.withdrawable_epoch = withdrawable_epoch;
+            }
+            Self::Izar(v) => {
+                v.exit_epoch = exit_epoch;
+                v.withdrawable_epoch = withdrawable_epoch;
+            }
+        }
+    }
 }
 
 impl Validator {

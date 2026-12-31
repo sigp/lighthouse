@@ -23,9 +23,8 @@ pub fn verify_bls_to_execution_change<E: EthSpec>(
     let address_change = &signed_address_change.message;
 
     let validator = state
-        .validators()
-        .get(address_change.validator_index as usize)
-        .ok_or_else(|| error(Invalid::ValidatorUnknown(address_change.validator_index)))?;
+        .get_validator(address_change.validator_index as usize)
+        .map_err(|_| error(Invalid::ValidatorUnknown(address_change.validator_index)))?;
 
     verify!(
         validator

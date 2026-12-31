@@ -11,7 +11,7 @@ use crate::{
     attestation::{AttestationDuty, BeaconCommittee, CommitteeIndex},
     core::{ChainSpec, Domain, Epoch, EthSpec, Slot},
     state::{BeaconState, BeaconStateError},
-    validator::Validator,
+    validator::ValidatorRecordRef,
 };
 
 // Define "legacy" implementations of `Option<Epoch>`, `Option<NonZeroUsize>` which use four bytes
@@ -132,9 +132,24 @@ impl CommitteeCache {
             return Err(BeaconStateError::TooManyValidators);
         }
 
-        let active_validator_indices = get_active_validator_indices(state.validators(), epoch);
+        let izar = state.fork_name_unchecked().izar_enabled();
+        let active_validator_indices = if izar {
+            state.get_active_validator_indices(epoch, spec)?
+        } else {
+            get_active_validator_indices(state.validators(), epoch)
+        };
 
         if active_validator_indices.is_empty() {
+            // The previous set starts empty at Izar activation. Previous-fork messages use their
+            // historical state when they need the corresponding legacy committee.
+            if izar && epoch < state.fork().epoch {
+                return Ok(Arc::new(CommitteeCache {
+                    initialized_epoch: Some(epoch),
+                    committees_per_slot: 1,
+                    slots_per_epoch: E::slots_per_epoch(),
+                    ..Self::default()
+                }));
+            }
             return Err(BeaconStateError::InsufficientValidators);
         }
 
@@ -413,10 +428,11 @@ pub fn compute_committee_range_in_epoch(
 /// Spec v0.12.1
 pub fn get_active_validator_indices<'a, V, I>(validators: V, epoch: Epoch) -> Vec<usize>
 where
-    V: IntoIterator<Item = &'a Validator, IntoIter = I>,
-    I: ExactSizeIterator + Iterator<Item = &'a Validator>,
+    V: IntoIterator<IntoIter = I>,
+    I: ExactSizeIterator,
+    I::Item: Into<ValidatorRecordRef<'a>>,
 {
-    let iter = validators.into_iter();
+    let iter = validators.into_iter().map(Into::into);
 
     let mut active = Vec::with_capacity(iter.len());
 

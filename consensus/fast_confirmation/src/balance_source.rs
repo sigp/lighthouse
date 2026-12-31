@@ -84,14 +84,14 @@ impl BalanceSourceData {
         let mut total_unslashed_active_balance = 0u64;
 
         for validator in validators.iter() {
-            slashed.push(validator.slashed);
+            slashed.push(validator.slashed());
             if validator.is_active_at(current_epoch) {
-                effective_balances.push(validator.effective_balance);
+                effective_balances.push(validator.effective_balance());
                 total_active_balance =
-                    total_active_balance.saturating_add(validator.effective_balance);
-                if !validator.slashed {
-                    total_unslashed_active_balance =
-                        total_unslashed_active_balance.saturating_add(validator.effective_balance);
+                    total_active_balance.saturating_add(validator.effective_balance());
+                if !validator.slashed() {
+                    total_unslashed_active_balance = total_unslashed_active_balance
+                        .saturating_add(validator.effective_balance());
                 }
             } else {
                 effective_balances.push(0);

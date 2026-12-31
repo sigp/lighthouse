@@ -40,8 +40,9 @@ pub fn get_beacon_state_validators<T: BeaconChainTypes>(
                         // filter by validator id(s) if provided
                         .filter(|(index, (validator, _))| {
                             ids_filter_set.as_ref().is_none_or(|ids_set| {
-                                ids_set.contains(&ValidatorId::PublicKey(validator.pubkey))
-                                    || ids_set.contains(&ValidatorId::Index(*index as u64))
+                                validator.pubkey_bls().is_ok_and(|pubkey| {
+                                    ids_set.contains(&ValidatorId::PublicKey(*pubkey))
+                                }) || ids_set.contains(&ValidatorId::Index(*index as u64))
                             })
                         })
                         // filter by status(es) if provided and map the result
@@ -63,7 +64,7 @@ pub fn get_beacon_state_validators<T: BeaconChainTypes>(
                                     index: index as u64,
                                     balance: *balance,
                                     status,
-                                    validator: validator.clone(),
+                                    validator: validator.cloned(),
                                 })
                             } else {
                                 None
@@ -109,8 +110,9 @@ pub fn get_beacon_state_validator_balances<T: BeaconChainTypes>(
                         // filter by validator id(s) if provided
                         .filter(|(index, (validator, _))| {
                             ids_filter_set.as_ref().is_none_or(|ids_set| {
-                                ids_set.contains(&ValidatorId::PublicKey(validator.pubkey))
-                                    || ids_set.contains(&ValidatorId::Index(*index as u64))
+                                validator.pubkey_bls().is_ok_and(|pubkey| {
+                                    ids_set.contains(&ValidatorId::PublicKey(*pubkey))
+                                }) || ids_set.contains(&ValidatorId::Index(*index as u64))
                             })
                         })
                         .map(|(index, (_, balance))| ValidatorBalanceData {
@@ -140,6 +142,11 @@ pub fn get_beacon_state_validator_identities<T: BeaconChainTypes>(
         .map_state_and_execution_optimistic_and_finalized(
             &chain,
             |state, execution_optimistic, finalized| {
+                if state.fork_name_unchecked().izar_enabled() {
+                    return Err(warp_utils::reject::custom_bad_request(
+                        "Izar validator identities require a fork-aware response".into(),
+                    ));
+                }
                 let ids_filter_set: Option<HashSet<&ValidatorId>> = match optional_ids {
                     // Same logic as validator_balances endpoint above
                     Some([]) => None,
@@ -156,14 +163,17 @@ pub fn get_beacon_state_validator_identities<T: BeaconChainTypes>(
                         // filter by validator id(s) if provided
                         .filter(|(index, validator)| {
                             ids_filter_set.as_ref().is_none_or(|ids_set| {
-                                ids_set.contains(&ValidatorId::PublicKey(validator.pubkey))
-                                    || ids_set.contains(&ValidatorId::Index(*index as u64))
+                                validator.pubkey_bls().is_ok_and(|pubkey| {
+                                    ids_set.contains(&ValidatorId::PublicKey(*pubkey))
+                                }) || ids_set.contains(&ValidatorId::Index(*index as u64))
                             })
                         })
-                        .map(|(index, validator)| ValidatorIdentityData {
-                            index: index as u64,
-                            pubkey: validator.pubkey,
-                            activation_epoch: validator.activation_epoch,
+                        .filter_map(|(index, validator)| {
+                            Some(ValidatorIdentityData {
+                                index: index as u64,
+                                pubkey: *validator.pubkey_bls().ok()?,
+                                activation_epoch: validator.activation_epoch(),
+                            })
                         })
                         .collect::<Vec<_>>(),
                     execution_optimistic,

@@ -18,8 +18,8 @@ pub fn upgrade_to_electra<E: EthSpec>(
     let earliest_exit_epoch = pre_state
         .validators()
         .iter()
-        .filter(|v| v.exit_epoch != spec.far_future_epoch)
-        .map(|v| v.exit_epoch)
+        .filter(|v| v.exit_epoch() != spec.far_future_epoch)
+        .map(|v| v.exit_epoch())
         .max()
         .unwrap_or(activation_exit_epoch)
         .max(activation_exit_epoch)
@@ -45,8 +45,8 @@ pub fn upgrade_to_electra<E: EthSpec>(
     let pre_activation = validators
         .iter()
         .enumerate()
-        .filter(|(_, validator)| validator.activation_epoch == spec.far_future_epoch)
-        .sorted_by_key(|(index, validator)| (validator.activation_eligibility_epoch, *index))
+        .filter(|(_, validator)| validator.activation_epoch() == spec.far_future_epoch)
+        .sorted_by_key(|(index, validator)| (validator.activation_eligibility_epoch(), *index))
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
 
@@ -59,10 +59,7 @@ pub fn upgrade_to_electra<E: EthSpec>(
         let balance_copy = *balance;
         *balance = 0_u64;
 
-        let validator = post
-            .validators_mut()
-            .into_get_mut(index)
-            .ok_or(Error::UnknownValidator(index))?;
+        let validator = post.get_validator_mut(index)?;
         validator.effective_balance = 0;
         validator.activation_eligibility_epoch = spec.far_future_epoch;
         let pubkey = validator.pubkey;

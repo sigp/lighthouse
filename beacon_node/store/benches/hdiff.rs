@@ -33,7 +33,7 @@ pub fn all_benches(c: &mut Criterion) {
         for _ in 0..validator_mutations {
             let index = rng.random_range(1..n);
             // TODO: Only change a few things, and not the pubkey
-            *target_state.validators_mut().into_get_mut(index).unwrap() = rand_validator(&mut rng);
+            *target_state.get_validator_mut(index).unwrap() = rand_validator(&mut rng);
         }
         for _ in 0..validator_additions {
             append_validator(&mut target_state, &mut rng);

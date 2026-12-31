@@ -805,7 +805,7 @@ pub fn get_beacon_state_validators_id<T: BeaconChainTypes>(
                                                         epoch,
                                                         far_future_epoch,
                                                     ),
-                                                validator: validator.clone(),
+                                                validator: validator.cloned(),
                                             })
                                         })
                                         .ok_or_else(|| {

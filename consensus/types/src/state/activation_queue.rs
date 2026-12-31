@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use crate::{
     core::{ChainSpec, Epoch},
-    validator::Validator,
+    validator::ValidatorRecordRef,
 };
 
 /// Activation queue computed during epoch processing for use in the *next* epoch.
@@ -22,13 +22,13 @@ impl ActivationQueue {
     pub fn add_if_could_be_eligible_for_activation(
         &mut self,
         index: usize,
-        validator: &Validator,
+        validator: ValidatorRecordRef<'_>,
         next_epoch: Epoch,
         spec: &ChainSpec,
     ) {
         if validator.could_be_eligible_for_activation_at(next_epoch, spec) {
             self.queue
-                .insert((validator.activation_eligibility_epoch, index));
+                .insert((validator.activation_eligibility_epoch(), index));
         }
     }
 
