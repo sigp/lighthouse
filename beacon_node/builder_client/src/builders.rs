@@ -2,11 +2,10 @@ use crate::bid_streams::{StreamBid, StreamFallback};
 use crate::builder_http_client::DEFAULT_GET_EXECUTION_PAYLOAD_BID_TIMEOUT_MILLIS;
 use crate::metrics;
 use crate::{BidStreams, BuilderHttpClient, Error as BuilderClientError};
-use bls::PublicKeyBytes;
 use eth2::types::{
     BuilderEntry, BuilderPreferenceEntry, BuilderPreferences, BuilderPreferencesRequest,
     BuilderPubkeys, EthSpec, ExecutionBlockHash, ForkName, Hash256, SignedBeaconBlock,
-    SignedExecutionPayloadBid, Slot,
+    SignedExecutionPayloadBid, Slot, ValidatorPubkey,
 };
 use futures::future::join_all;
 use sensitive_url::SensitiveUrl;
@@ -49,7 +48,7 @@ pub struct BidRequestContext {
     /// parameter, and the hash a returned bid must name as its `parent_block_hash`.
     pub executed_ancestor_hash: ExecutionBlockHash,
     pub parent_root: Hash256,
-    pub proposer_pubkey: PublicKeyBytes,
+    pub proposer_pubkey: ValidatorPubkey,
     /// The active consensus version at `slot`, sent as the required `Eth-Consensus-Version`
     /// header on each bid request.
     pub fork_name: ForkName,
@@ -500,7 +499,7 @@ mod tests {
             slot: Slot::new(1),
             executed_ancestor_hash: ExecutionBlockHash::zero(),
             parent_root: Hash256::ZERO,
-            proposer_pubkey: PublicKeyBytes::empty(),
+            proposer_pubkey: ValidatorPubkey::Bls(bls::PublicKeyBytes::empty()),
             fork_name: ForkName::Gloas,
         }
     }

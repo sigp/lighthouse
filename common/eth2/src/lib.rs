@@ -1999,6 +1999,29 @@ impl BeaconNodeHttpClient {
         Ok(())
     }
 
+    pub async fn post_beacon_pool_attestations_v2_izar(
+        &self,
+        attestations: &[SingleAttestationIzar],
+    ) -> Result<(), Error> {
+        let mut path = self.eth_path(V2)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("pool")
+            .push("attestations");
+
+        self.post_with_timeout_and_consensus_header(
+            path,
+            &attestations,
+            self.timeouts.attestation,
+            ForkName::Izar,
+        )
+        .await?;
+
+        Ok(())
+    }
+
     /// `GET v1/beacon/pool/attestations?slot,committee_index`
     pub async fn get_beacon_pool_attestations_v1<E: EthSpec>(
         &self,
@@ -2225,6 +2248,24 @@ impl BeaconNodeHttpClient {
         Ok(())
     }
 
+    pub async fn post_beacon_pool_payload_attestations_izar(
+        &self,
+        messages: &[PayloadAttestationMessageIzar],
+    ) -> Result<(), Error> {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("pool")
+            .push("payload_attestations");
+
+        self.post_generic_with_consensus_version(path, &messages, None, ForkName::Izar)
+            .await?;
+
+        Ok(())
+    }
+
     /// `POST beacon/pool/payload_attestations` (SSZ)
     pub async fn post_beacon_pool_payload_attestations_ssz(
         &self,
@@ -2377,6 +2418,19 @@ impl BeaconNodeHttpClient {
         self.post_generic_with_consensus_version(path, &signed_preferences, None, fork_name)
             .await?;
 
+        Ok(())
+    }
+
+    pub async fn post_validator_izar_preferences(
+        &self,
+        preferences: &[types::SignedProposerPreferencesIzar],
+    ) -> Result<(), Error> {
+        let mut path = self.eth_path(V1)?;
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .extend(["validator", "proposer_preferences"]);
+        self.post_generic_with_consensus_version(path, &preferences, None, ForkName::Izar)
+            .await?;
         Ok(())
     }
 
@@ -3167,7 +3221,7 @@ impl BeaconNodeHttpClient {
     pub async fn post_validator_blocks_v4_path(
         &self,
         slot: Slot,
-        randao_reveal: &SignatureBytes,
+        randao_reveal: &impl std::fmt::Display,
         graffiti: Option<&Graffiti>,
         skip_randao_verification: SkipRandaoVerification,
         include_payload: bool,
@@ -3264,6 +3318,39 @@ impl BeaconNodeHttpClient {
             )
             .await?;
 
+        self.post_produce_block_v4_response(path, builder_config, fork_name)
+            .await
+    }
+
+    pub async fn post_validator_blocks_izar<E: EthSpec>(
+        &self,
+        slot: Slot,
+        proof: &types::xmss_ext::VrfProof,
+        builder_config: &BuilderConfig,
+        graffiti: Option<&Graffiti>,
+        graffiti_policy: Option<GraffitiPolicy>,
+    ) -> Result<(ProduceBlockV4Response<E>, ProduceBlockV4Metadata), Error> {
+        let proof = format!("0x{}", hex::encode(proof.as_ssz_bytes()));
+        let path = self
+            .post_validator_blocks_v4_path(
+                slot,
+                &proof,
+                graffiti,
+                SkipRandaoVerification::No,
+                true,
+                graffiti_policy,
+            )
+            .await?;
+        self.post_produce_block_v4_response(path, builder_config, ForkName::Izar)
+            .await
+    }
+
+    async fn post_produce_block_v4_response<E: EthSpec>(
+        &self,
+        path: Url,
+        builder_config: &BuilderConfig,
+        fork_name: ForkName,
+    ) -> Result<(ProduceBlockV4Response<E>, ProduceBlockV4Metadata), Error> {
         let opt_result = self
             .post_response_with_response_headers(
                 path,

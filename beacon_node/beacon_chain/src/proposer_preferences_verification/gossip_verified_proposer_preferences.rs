@@ -13,7 +13,15 @@ use parking_lot::{Mutex, RwLock};
 use slot_clock::SlotClock;
 use state_processing::builder_deposits_cache::OnboardBuildersCache;
 use tracing::debug;
-use types::{ChainSpec, EthSpec, Hash256, ProposerPreferences, SignedProposerPreferences, Slot};
+use types::{
+    ChainSpec, Domain, EthSpec, Hash256, ProposerPreferences, SignedProposerPreferences,
+    SignedProposerPreferencesIzar, SignedRoot, Slot, xmss_ext::xmss_message,
+};
+
+enum SignedPreferences<'a> {
+    Legacy(&'a SignedProposerPreferences),
+    Izar(&'a SignedProposerPreferencesIzar),
+}
 
 /// Verify that proposer preferences are consistent with the current chain state
 pub(crate) fn verify_preferences_consistency<E: EthSpec>(
@@ -93,9 +101,26 @@ impl GossipVerifiedProposerPreferences {
         signed_preferences: Arc<SignedProposerPreferences>,
         ctx: &GossipVerificationContext<'_, T>,
     ) -> Result<Self, ProposerPreferencesError> {
-        let proposal_slot = signed_preferences.message.proposal_slot;
-        let dependent_root = signed_preferences.message.dependent_root;
-        let validator_index = signed_preferences.message.validator_index;
+        Self::verify(SignedPreferences::Legacy(&signed_preferences), ctx)?;
+        let gossip_verified = GossipVerifiedProposerPreferences { signed_preferences };
+        ctx.gossip_verified_proposer_preferences_cache
+            .insert_preferences(gossip_verified.clone());
+        ctx.gossip_verified_proposer_preferences_cache
+            .insert_seen_validator(&gossip_verified);
+        Ok(gossip_verified)
+    }
+
+    fn verify<T: BeaconChainTypes>(
+        signed: SignedPreferences<'_>,
+        ctx: &GossipVerificationContext<'_, T>,
+    ) -> Result<(), ProposerPreferencesError> {
+        let preferences = match signed {
+            SignedPreferences::Legacy(signed) => &signed.message,
+            SignedPreferences::Izar(signed) => &signed.message,
+        };
+        let proposal_slot = preferences.proposal_slot;
+        let dependent_root = preferences.dependent_root;
+        let validator_index = preferences.validator_index;
         let current_slot = ctx
             .slot_clock
             .now()
@@ -116,7 +141,7 @@ impl GossipVerifiedProposerPreferences {
         }
 
         verify_preferences_consistency::<T::EthSpec>(
-            &signed_preferences.message,
+            preferences,
             current_slot,
             latest_permissible_slot,
             ctx.spec,
@@ -126,7 +151,18 @@ impl GossipVerifiedProposerPreferences {
 
         let proposal_epoch = proposal_slot.epoch(T::EthSpec::slots_per_epoch());
 
+        let izar = ctx.spec.fork_name_at_epoch(proposal_epoch).izar_enabled();
+        if izar != matches!(signed, SignedPreferences::Izar(_)) {
+            return Err(ProposerPreferencesError::BadSignature);
+        }
+        if izar && ctx.spec.izar_fork_epoch == Some(proposal_epoch) && proposal_epoch != 0 {
+            return Err(ProposerPreferencesError::InvalidProposalEpoch { proposal_epoch });
+        }
         let lookahead_epoch = proposal_epoch.saturating_sub(ctx.spec.min_seed_lookahead);
+        let lookahead_slot = lookahead_epoch.start_slot(T::EthSpec::slots_per_epoch());
+        if izar && lookahead_slot > latest_permissible_slot {
+            return Err(ProposerPreferencesError::InvalidProposalEpoch { proposal_epoch });
+        }
         let head_block_root = ctx.canonical_head.cached_head().head_block_root();
         let fork_choice_read = ctx.canonical_head.fork_choice_read_lock();
 
@@ -134,6 +170,7 @@ impl GossipVerifiedProposerPreferences {
             .get_block(&dependent_root)
             .ok_or(ProposerPreferencesError::DependentRootUnknown { dependent_root })?;
 
+        let dependent_state_root = dependent_block.state_root;
         // Ensure the dependent root block is before the start of the lookahead epoch.
         // Skip this check for gloas at genesis/epoch 1.
         if dependent_block.slot >= lookahead_epoch.start_slot(T::EthSpec::slots_per_epoch())
@@ -172,24 +209,10 @@ impl GossipVerifiedProposerPreferences {
                     "Proposer shuffling cache miss for proposer preferences verification"
                 );
 
-                // Fetch the dependent block's state root from fork choice. The block need not be
-                // canonical: preferences for a non-canonical branch are still verifiable, and the
-                // dependent state lives in the hot DB.
-                let dependent_state_root = ctx
-                    .canonical_head
-                    .fork_choice_read_lock()
-                    .get_block(&dependent_root)
-                    .ok_or(ProposerPreferencesError::DependentRootUnknown { dependent_root })?
-                    .state_root;
-
-                // Load a state at `target_slot` so it has the correct proposer lookahead.
-                let target_slot = proposal_epoch
-                    .saturating_sub(ctx.spec.min_seed_lookahead)
-                    .start_slot(T::EthSpec::slots_per_epoch());
-
+                // Load the dependent branch at the start of its proposer lookahead.
                 let (state_root, state) = ctx
                     .store
-                    .get_advanced_hot_state(dependent_root, target_slot, dependent_state_root)
+                    .get_advanced_hot_state(dependent_root, lookahead_slot, dependent_state_root)
                     .map_err(BeaconChainError::DBError)?
                     .ok_or(ProposerPreferencesError::DependentRootUnknown { dependent_root })?;
 
@@ -206,32 +229,48 @@ impl GossipVerifiedProposerPreferences {
             });
         }
 
-        // Verify the signature using the proposer's pubkey
-        let signature_is_valid = {
-            let pubkeys = HeadPubkeys::new(ctx.canonical_head, ctx.validator_pubkey_cache);
-            let pubkey = pubkeys
-                .get(validator_index as usize)
-                .ok_or(ProposerPreferencesError::BadSignature)?;
-            signed_preferences.verify_signature::<T::EthSpec>(
-                &pubkey,
-                &proposer.fork,
-                ctx.genesis_validators_root,
-                ctx.spec,
-            )
+        let signature_is_valid = match signed {
+            SignedPreferences::Legacy(signed) => {
+                let pubkeys = HeadPubkeys::new(ctx.canonical_head, ctx.validator_pubkey_cache);
+                let pubkey = pubkeys
+                    .get(validator_index as usize)
+                    .ok_or(ProposerPreferencesError::BadSignature)?;
+                signed.verify_signature::<T::EthSpec>(
+                    &pubkey,
+                    &proposer.fork,
+                    ctx.genesis_validators_root,
+                    ctx.spec,
+                )
+            }
+            SignedPreferences::Izar(signed) => {
+                let (_, state) = ctx
+                    .store
+                    .get_advanced_hot_state(dependent_root, lookahead_slot, dependent_state_root)
+                    .map_err(BeaconChainError::DBError)?
+                    .ok_or(ProposerPreferencesError::DependentRootUnknown { dependent_root })?;
+                let key = state
+                    .get_validator_record(validator_index as usize)?
+                    .pubkey();
+                let pubkey = key
+                    .as_xmss()
+                    .ok_or(ProposerPreferencesError::DependentRootUnknown { dependent_root })?;
+                let fork = ctx.spec.fork_at_epoch(proposal_epoch);
+                let domain = ctx.spec.get_domain(
+                    proposal_epoch,
+                    Domain::ProposerPreferences,
+                    &fork,
+                    ctx.genesis_validators_root,
+                );
+                xmss::verify(
+                    pubkey,
+                    &xmss_message(preferences.signing_root(domain)),
+                    &signed.signature,
+                )
+            }
         };
-        if !signature_is_valid {
-            return Err(ProposerPreferencesError::BadSignature);
-        }
-
-        let gossip_verified = GossipVerifiedProposerPreferences { signed_preferences };
-
-        ctx.gossip_verified_proposer_preferences_cache
-            .insert_preferences(gossip_verified.clone());
-
-        ctx.gossip_verified_proposer_preferences_cache
-            .insert_seen_validator(&gossip_verified);
-
-        Ok(gossip_verified)
+        signature_is_valid
+            .then_some(())
+            .ok_or(ProposerPreferencesError::BadSignature)
     }
 }
 
@@ -251,6 +290,17 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             builder_onboarding_cache: self.builder_onboarding_cache.as_deref(),
             genesis_validators_root: self.genesis_validators_root,
         }
+    }
+
+    pub fn verify_izar_preferences_for_gossip(
+        &self,
+        signed: Arc<SignedProposerPreferencesIzar>,
+    ) -> Result<(), ProposerPreferencesError> {
+        let ctx = self.proposer_preferences_gossip_verification_context();
+        GossipVerifiedProposerPreferences::verify(SignedPreferences::Izar(&signed), &ctx)?;
+        ctx.gossip_verified_proposer_preferences_cache
+            .insert_izar_preferences(signed);
+        Ok(())
     }
 
     pub fn verify_proposer_preferences_for_gossip(

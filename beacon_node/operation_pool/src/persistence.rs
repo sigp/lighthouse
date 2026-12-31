@@ -12,7 +12,6 @@ use std::collections::HashSet;
 use std::mem;
 use store::{DBColumn, Error as StoreError, StoreItem};
 use superstruct::superstruct;
-use tracing::error;
 use types::attestation::AttestationOnDisk;
 use types::*;
 
@@ -23,7 +22,7 @@ type PersistedSyncContributions<E> = Vec<(SyncAggregateId, Vec<SyncCommitteeCont
 /// Operations are stored in arbitrary order, so it's not a good idea to compare instances
 /// of this type (or its encoded form) for equality. Convert back to an `OperationPool` first.
 #[superstruct(
-    variants(V15, V20),
+    variants(V15, V20, V29),
     variant_attributes(derive(Educe, PartialEq, Debug, Encode, Decode), educe(Clone),),
     partial_getter_error(ty = "OpPoolError", expr = "OpPoolError::IncorrectOpPoolVariant")
 )]
@@ -33,17 +32,21 @@ pub struct PersistedOperationPool<E: EthSpec> {
     #[superstruct(only(V15))]
     pub attestations_v15: Vec<(AttestationBase<E>, Vec<u64>)>,
     /// Attestations and their attesting indices.
-    #[superstruct(only(V20))]
+    #[superstruct(only(V20, V29))]
     pub attestations: Vec<(AttestationOnDisk<E>, Vec<u64>)>,
     /// Mapping from sync contribution ID to sync contributions and aggregate.
     pub sync_contributions: PersistedSyncContributions<E>,
     #[superstruct(only(V15))]
     pub attester_slashings_v15: Vec<SigVerifiedOp<AttesterSlashingBase<E>, E>>,
     /// Attester slashings.
-    #[superstruct(only(V20))]
+    #[superstruct(only(V20, V29))]
     pub attester_slashings: Vec<SigVerifiedOp<AttesterSlashing<E>, E>>,
     /// Proposer slashings with fork information.
     pub proposer_slashings: Vec<SigVerifiedOp<ProposerSlashingBase, E>>,
+    #[superstruct(only(V29))]
+    pub izar_proposer_slashings: Vec<SigVerifiedOp<ProposerSlashing, E>>,
+    #[superstruct(only(V29))]
+    pub izar_attestations: Vec<SingleAttestationIzar>,
     /// Voluntary exits with fork information.
     pub voluntary_exits: Vec<SigVerifiedOp<SignedVoluntaryExit, E>>,
     /// BLS to Execution Changes
@@ -82,20 +85,25 @@ impl<E: EthSpec> PersistedOperationPool<E> {
             .cloned()
             .collect();
 
-        let mut num_dropped = 0;
-        let proposer_slashings = operation_pool
-            .proposer_slashings
+        let (proposer_slashings, izar_proposer_slashings) = {
+            let slashings = operation_pool.proposer_slashings.read();
+            let mut bls = Vec::new();
+            let mut izar = Vec::new();
+            for slashing in slashings.values() {
+                if slashing.as_inner().as_izar().is_ok() {
+                    izar.push(slashing.clone());
+                } else if let Ok(slashing) = slashing.clone().try_into() {
+                    bls.push(slashing);
+                }
+            }
+            (bls, izar)
+        };
+        let izar_attestations = operation_pool
+            .izar_attestations
             .read()
-            .values()
-            // TODO(izar): persist Izar slashings, which needs a new schema version.
-            .filter_map(|slashing| {
-                let slashing = slashing.clone().try_into();
-                slashing.inspect_err(|_| num_dropped += 1).ok()
-            })
-            .collect();
-        if num_dropped > 0 {
-            error!(num_dropped, "Izar proposer slashings are not persisted");
-        }
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
 
         let voluntary_exits = operation_pool
             .voluntary_exits
@@ -118,15 +126,29 @@ impl<E: EthSpec> PersistedOperationPool<E> {
             .copied()
             .collect();
 
-        PersistedOperationPool::V20(PersistedOperationPoolV20 {
-            attestations,
-            sync_contributions,
-            attester_slashings,
-            proposer_slashings,
-            voluntary_exits,
-            bls_to_execution_changes,
-            capella_bls_change_broadcast_indices,
-        })
+        if izar_proposer_slashings.is_empty() && izar_attestations.is_empty() {
+            PersistedOperationPool::V20(PersistedOperationPoolV20 {
+                attestations,
+                sync_contributions,
+                attester_slashings,
+                proposer_slashings,
+                voluntary_exits,
+                bls_to_execution_changes,
+                capella_bls_change_broadcast_indices,
+            })
+        } else {
+            PersistedOperationPool::V29(PersistedOperationPoolV29 {
+                attestations,
+                sync_contributions,
+                attester_slashings,
+                proposer_slashings,
+                izar_proposer_slashings,
+                izar_attestations,
+                voluntary_exits,
+                bls_to_execution_changes,
+                capella_bls_change_broadcast_indices,
+            })
+        }
     }
 
     /// Reconstruct an `OperationPool`.
@@ -142,6 +164,9 @@ impl<E: EthSpec> PersistedOperationPool<E> {
             PersistedOperationPool::V20(pool_v20) => {
                 RwLock::new(pool_v20.attester_slashings.iter().cloned().collect())
             }
+            PersistedOperationPool::V29(pool_v29) => {
+                RwLock::new(pool_v29.attester_slashings.iter().cloned().collect())
+            }
         };
 
         let proposer_slashings = RwLock::new(
@@ -149,6 +174,12 @@ impl<E: EthSpec> PersistedOperationPool<E> {
                 .iter()
                 .cloned()
                 .map(SigVerifiedOp::<ProposerSlashing, E>::from)
+                .chain(
+                    self.izar_proposer_slashings()
+                        .into_iter()
+                        .flatten()
+                        .cloned(),
+                )
                 .map(|slashing| (slashing.as_inner().proposer_index(), slashing))
                 .collect(),
         );
@@ -192,6 +223,23 @@ impl<E: EthSpec> PersistedOperationPool<E> {
                 }
                 RwLock::new(map)
             }
+            PersistedOperationPool::V29(pool_v29) => {
+                let mut map = AttestationMap::default();
+                for (att, attesting_indices) in
+                    pool_v29
+                        .attestations
+                        .iter()
+                        .map(|(att, attesting_indices)| {
+                            (
+                                AttestationRef::from(att.to_ref()).clone_as_attestation(),
+                                attesting_indices.clone(),
+                            )
+                        })
+                {
+                    map.insert(att, attesting_indices);
+                }
+                RwLock::new(map)
+            }
         };
 
         let mut bls_to_execution_changes = BlsToExecutionChanges::default();
@@ -212,8 +260,16 @@ impl<E: EthSpec> PersistedOperationPool<E> {
             bls_to_execution_changes.insert(bls_to_execution_change, received_pre_capella);
         }
 
+        let mut izar_attestations = crate::izar_attestations::IzarAttestationPool::default();
+        if let Ok(entries) = self.izar_attestations_mut() {
+            for attestation in entries.drain(..) {
+                izar_attestations.insert(attestation);
+            }
+        }
+
         let op_pool = OperationPool {
             attestations,
+            izar_attestations: RwLock::new(izar_attestations),
             sync_contributions,
             attester_slashings,
             proposer_slashings,
@@ -266,9 +322,9 @@ impl<E: EthSpec> StoreItem for PersistedOperationPool<E> {
     }
 
     fn from_store_bytes(bytes: &[u8]) -> Result<Self, StoreError> {
-        // Default deserialization to the latest variant.
-        PersistedOperationPoolV20::from_ssz_bytes(bytes)
-            .map(Self::V20)
+        PersistedOperationPoolV29::from_ssz_bytes(bytes)
+            .map(Self::V29)
+            .or_else(|_| PersistedOperationPoolV20::from_ssz_bytes(bytes).map(Self::V20))
             .map_err(Into::into)
     }
 }

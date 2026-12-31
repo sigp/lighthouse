@@ -17,6 +17,16 @@ The validator client reads its external-builder settings from a YAML file named
 Use `GET`, `POST`, and `DELETE` at `/eth/v1/validator/{pubkey}/builder_config`. `GET` returns the
 configuration in use. `POST` replaces the stored configuration. `DELETE` restores global inheritance.
 
+## Izar
+
+Izar proposals apply `min_bid` and `builder_boost_factor` to gossip bids. To override the global
+policy, add the validator's 40-byte XMSS public key under `validator_configs` in
+`builder_definitions.yml`.
+
+The direct builder API authenticates requests with the proposer's BLS key. Lighthouse skips
+configured builder URLs for Izar proposals and logs a warning when they would be used. Those URLs
+continue to apply to Gloas and Heze proposals.
+
 ## CLI parameters
 
 To configure global builder settings without editing `builder_definitions.yml`, pass them on the

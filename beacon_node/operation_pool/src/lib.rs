@@ -2,6 +2,7 @@ mod attestation;
 pub mod attestation_storage;
 mod attester_slashing;
 mod bls_to_execution_changes;
+mod izar_attestations;
 mod max_cover;
 mod metrics;
 mod persistence;
@@ -58,6 +59,7 @@ pub type SlashingsAndExits<E> = (
 pub struct OperationPool<E: EthSpec + Default> {
     /// Map from attestation ID (see below) to vectors of attestations.
     pub attestations: RwLock<AttestationMap<E>>,
+    izar_attestations: RwLock<izar_attestations::IzarAttestationPool>,
     /// Map from sync aggregate ID to the best `SyncCommitteeContribution`s seen for that ID.
     sync_contributions: SyncContributions<E>,
     /// Set of attester slashings, and the fork version they were verified against.
@@ -473,6 +475,7 @@ impl<E: EthSpec> OperationPool<E> {
     /// Remove attestations which are too old to be included in a block.
     pub fn prune_attestations(&self, current_epoch: Epoch) {
         self.attestations.write().prune(current_epoch);
+        self.izar_attestations.write().prune::<E>(current_epoch);
     }
 
     /// Insert a proposer slashing into the pool.

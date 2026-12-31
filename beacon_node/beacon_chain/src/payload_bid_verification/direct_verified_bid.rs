@@ -1,14 +1,13 @@
 use crate::payload_bid_verification::{
     PayloadBidError,
-    gossip_verified_bid::{is_gas_limit_target_compatible, verify_direct_bid_consistency},
+    gossip_verified_bid::{
+        is_gas_limit_target_compatible, verify_bid_signature, verify_direct_bid_consistency,
+    },
 };
 use eth2::types::BuilderPubkeys;
-use state_processing::signature_sets::{
-    execution_payload_bid_signature_set, get_builder_pubkey_from_state,
-};
 use types::{
-    BeaconState, ChainSpec, EthSpec, ExecutionBlockHash, Hash256, SignedExecutionPayloadBid,
-    SignedProposerPreferences, Slot,
+    BeaconState, ChainSpec, EthSpec, ExecutionBlockHash, Hash256, ProposerPreferences,
+    SignedExecutionPayloadBid, Slot,
 };
 
 /// Fully validate a bid fetched directly from a builder, for inclusion in a block being produced.
@@ -41,7 +40,7 @@ pub fn verify_direct_bid<E: EthSpec>(
     parent_block_root: Hash256,
     executed_ancestor_gas_limit: u64,
     expected_builder_pubkeys: &BuilderPubkeys,
-    proposer_preferences: &SignedProposerPreferences,
+    proposer_preferences: &ProposerPreferences,
     state: &BeaconState<E>,
     spec: &ChainSpec,
 ) -> Result<(), PayloadBidError> {
@@ -76,7 +75,7 @@ pub fn verify_direct_bid<E: EthSpec>(
     if !is_gas_limit_target_compatible(
         executed_ancestor_gas_limit,
         bid.gas_limit,
-        proposer_preferences.message.target_gas_limit,
+        proposer_preferences.target_gas_limit,
     )? {
         return Err(PayloadBidError::InvalidGasLimit);
     }
@@ -88,33 +87,22 @@ pub fn verify_direct_bid<E: EthSpec>(
     // the builder at `bid.builder_index` must have one of those pubkeys (the `builder_pubkeys`
     // response filter from beacon-APIs #630; an empty list accepts any builder).
     if !expected_builder_pubkeys.is_empty() {
-        let actual = state
-            .get_builder(bid.builder_index)
-            .map_err(|_| PayloadBidError::InvalidBuilder {
+        let builder = state.get_builder_record(bid.builder_index).map_err(|_| {
+            PayloadBidError::InvalidBuilder {
                 builder_index: bid.builder_index,
-            })?
-            .pubkey;
-        if !expected_builder_pubkeys.contains(&actual) {
+            }
+        })?;
+        if !expected_builder_pubkeys
+            .iter()
+            .any(|key| builder.matches_request_pubkey(key))
+        {
             return Err(PayloadBidError::UnexpectedBuilder {
                 builder_index: bid.builder_index,
             });
         }
     }
 
-    // Verify the builder's signature.
-    execution_payload_bid_signature_set(
-        state,
-        |i| get_builder_pubkey_from_state(state, i),
-        signed_bid.to_ref(),
-        spec,
-    )
-    .map_err(|_| PayloadBidError::BadSignature)?
-    .ok_or(PayloadBidError::BadSignature)?
-    .verify()
-    .then_some(())
-    .ok_or(PayloadBidError::BadSignature)?;
-
-    Ok(())
+    verify_bid_signature(state, signed_bid, spec)
 }
 
 #[cfg(test)]
@@ -122,8 +110,8 @@ mod tests {
     use super::*;
     use bls::Signature;
     use types::{
-        Address, ExecutionPayloadBid, ProposerPreferences, SignedExecutionPayloadBid,
-        SignedExecutionPayloadBidBase, Spec,
+        Address, ExecutionPayloadBid, SignedExecutionPayloadBid, SignedExecutionPayloadBidBase,
+        Spec,
     };
 
     type E = Spec;
@@ -137,14 +125,11 @@ mod tests {
         (state, spec)
     }
 
-    fn preferences() -> SignedProposerPreferences {
-        SignedProposerPreferences {
-            message: ProposerPreferences {
-                fee_recipient: Address::ZERO,
-                target_gas_limit: 30_000_000,
-                ..ProposerPreferences::default()
-            },
-            signature: Signature::empty(),
+    fn preferences() -> ProposerPreferences {
+        ProposerPreferences {
+            fee_recipient: Address::ZERO,
+            target_gas_limit: 30_000_000,
+            ..ProposerPreferences::default()
         }
     }
 

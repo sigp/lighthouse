@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, create_dir_all};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use tracing::error;
+use types::ValidatorPubkey;
 
 /// The file name for the serialized `BuilderConfigFile` struct.
 pub const BUILDERS_FILENAME: &str = "builder_definitions.yml";
@@ -225,7 +225,7 @@ fn deserialize_validator_configs_and_standardize_pubkeys<'de, D: Deserializer<'d
     let configs = BTreeMap::<String, ValidatorBuilderConfig>::deserialize(deserializer)?;
     let mut standardized = BTreeMap::new();
     for (key, config) in configs {
-        let public_key = PublicKeyBytes::from_str(&key).map_err(de::Error::custom)?;
+        let public_key = key.parse::<ValidatorPubkey>().map_err(de::Error::custom)?;
         if standardized
             .insert(public_key.to_string(), config)
             .is_some()
@@ -331,7 +331,7 @@ impl BuilderConfigFile {
     /// Resolve the configuration that applies to `validator_pubkey`.
     pub fn resolved_for(
         &self,
-        validator_pubkey: &PublicKeyBytes,
+        validator_pubkey: ValidatorPubkey,
         validator_definitions_boost_factor: Option<u64>,
         cli_config: &Config,
     ) -> ResolvedBuilderConfig {

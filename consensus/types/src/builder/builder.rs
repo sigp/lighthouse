@@ -1,4 +1,4 @@
-use crate::{Address, BeaconStateError, ChainSpec, Epoch, ForkName, Hash256};
+use crate::{Address, BeaconStateError, ChainSpec, Epoch, ForkName, Hash256, ValidatorPubkey};
 use bls::PublicKeyBytes;
 use context_deserialize::context_deserialize;
 use serde::{Deserialize, Serialize};
@@ -50,6 +50,25 @@ pub struct BuilderRecord {
     pub deposit_epoch: Epoch,
     #[superstruct(getter(copy))]
     pub withdrawable_epoch: Epoch,
+}
+
+impl BuilderRecordRef<'_> {
+    pub fn pubkey(self) -> ValidatorPubkey {
+        match self {
+            Self::Base(builder) => ValidatorPubkey::Bls(builder.pubkey),
+            Self::Izar(builder) => ValidatorPubkey::Xmss(builder.pubkey),
+        }
+    }
+
+    pub fn matches_request_pubkey(self, request_pubkey: &PublicKeyBytes) -> bool {
+        match self {
+            Self::Base(builder) => builder.pubkey == *request_pubkey,
+            Self::Izar(builder) => {
+                let (prefix, key) = request_pubkey.as_serialized().split_at(8);
+                prefix == [0; 8] && key == builder.pubkey.as_bytes()
+            }
+        }
+    }
 }
 
 pub type Builder = BuilderRecordBase;

@@ -221,6 +221,53 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         })
     }
 
+    pub fn izar_graffiti(&self, pubkey: XmssPublicKey) -> Option<types::Graffiti> {
+        self.validators
+            .read()
+            .validator_definitions()
+            .iter()
+            .find(|def| def.enabled && def.voting_public_key.as_xmss() == Some(&pubkey))
+            .and_then(|def| def.graffiti.clone())
+            .map(Into::into)
+    }
+
+    pub fn izar_builder_boost_factor(&self, pubkey: XmssPublicKey) -> Option<u64> {
+        let validators = self.validators.read();
+        let definition = validators
+            .validator_definitions()
+            .iter()
+            .find(|def| def.enabled && def.voting_public_key.as_xmss() == Some(&pubkey))?;
+        if definition.prefer_builder_proposals == Some(true) {
+            return Some(u64::MAX);
+        }
+        definition.builder_boost_factor
+    }
+
+    pub fn izar_proposer_preferences(
+        &self,
+        pubkey: XmssPublicKey,
+        validator_index: u64,
+        proposal_slot: Slot,
+        dependent_root: Hash256,
+    ) -> Option<ProposerPreferences> {
+        let validators = self.validators.read();
+        let definition = validators
+            .validator_definitions()
+            .iter()
+            .find(|def| def.enabled && def.voting_public_key.as_xmss() == Some(&pubkey))?;
+        let fee_recipient =
+            self.get_fee_recipient_defaulting(definition.suggested_fee_recipient)?;
+        let epoch = proposal_slot.epoch(E::slots_per_epoch());
+        let target_gas_limit = self.get_gas_limit_defaulting(definition.gas_limit, Some(epoch));
+        Some(ProposerPreferences {
+            dependent_root,
+            proposal_slot,
+            validator_index,
+            fee_recipient,
+            target_gas_limit,
+        })
+    }
+
     pub fn sign_izar_proposer_preferences(
         &self,
         pubkey: XmssPublicKey,

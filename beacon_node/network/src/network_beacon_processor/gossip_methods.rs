@@ -4552,8 +4552,17 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
     ) {
         let verification_result = self
             .chain
-            .verify_proposer_preferences_for_gossip(proposer_preferences);
+            .verify_proposer_preferences_for_gossip(proposer_preferences)
+            .map(|_| ());
+        self.complete_proposer_preferences_gossip(message_id, peer_id, verification_result);
+    }
 
+    pub(super) fn complete_proposer_preferences_gossip(
+        &self,
+        message_id: MessageId,
+        peer_id: PeerId,
+        verification_result: Result<(), ProposerPreferencesError>,
+    ) {
         match verification_result {
             Ok(_) => {
                 self.propagate_validation_result(message_id, peer_id, MessageAcceptance::Accept);

@@ -58,6 +58,13 @@ pub struct SignedExecutionPayloadBid<E: EthSpec> {
 }
 
 impl<E: EthSpec> SignedExecutionPayloadBid<E> {
+    pub fn self_build_izar(message: ExecutionPayloadBid<E>) -> Self {
+        Self::Izar(SignedExecutionPayloadBidIzar {
+            message,
+            signature: Arc::new(XmssSignature::empty()),
+        })
+    }
+
     pub fn epoch(&self) -> crate::Epoch {
         self.message().epoch()
     }

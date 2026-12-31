@@ -14,15 +14,40 @@ use educe::Educe;
 use eth2::types::{EventKind, ForkVersionedResponse};
 use proto_array::{Block as ProtoBlock, PayloadBlockHash};
 use slot_clock::SlotClock;
-use state_processing::signature_sets::{
-    execution_payload_bid_signature_set, get_builder_pubkey_from_state,
+use state_processing::{
+    per_block_processing::verify_izar_bid_signature,
+    signature_sets::{execution_payload_bid_signature_set, get_builder_pubkey_from_state},
 };
 use tracing::debug;
 use types::{
-    BeaconState, Builder, BuilderExitRequest, ChainSpec, EthSpec, ExecutionPayloadBid,
-    SignedExecutionPayloadBid, SignedProposerPreferences, Slot,
-    consts::gloas::PAYLOAD_BUILDER_VERSION,
+    BeaconState, BuilderExitRequest, BuilderRecordRef, ChainSpec, EthSpec, ExecutionPayloadBid,
+    ProposerPreferences, SignedExecutionPayloadBid, Slot, consts::gloas::PAYLOAD_BUILDER_VERSION,
 };
+
+pub(crate) fn verify_bid_signature<E: EthSpec>(
+    state: &BeaconState<E>,
+    bid: &SignedExecutionPayloadBid<E>,
+    spec: &ChainSpec,
+) -> Result<(), PayloadBidError> {
+    match (state.fork_name_unchecked().izar_enabled(), bid) {
+        (true, SignedExecutionPayloadBid::Izar(_)) => {
+            verify_izar_bid_signature(state, bid.to_ref(), spec)
+                .map_err(|_| PayloadBidError::BadSignature)
+        }
+        (false, SignedExecutionPayloadBid::Base(_)) => execution_payload_bid_signature_set(
+            state,
+            |index| get_builder_pubkey_from_state(state, index),
+            bid.to_ref(),
+            spec,
+        )
+        .map_err(|_| PayloadBidError::BadSignature)?
+        .ok_or(PayloadBidError::BadSignature)?
+        .verify()
+        .then_some(())
+        .ok_or(PayloadBidError::BadSignature),
+        _ => Err(PayloadBidError::BadSignature),
+    }
+}
 
 pub(crate) fn verify_bid_slot(bid_slot: Slot, current_slot: Slot) -> Result<(), PayloadBidError> {
     if bid_slot == current_slot || bid_slot == current_slot.saturating_add(1u64) {
@@ -142,13 +167,13 @@ fn verify_bid_blobs<E: EthSpec>(
 pub(crate) fn verify_direct_bid_consistency<E: EthSpec>(
     bid: &ExecutionPayloadBid<E>,
     current_slot: Slot,
-    proposer_preferences: &SignedProposerPreferences,
+    proposer_preferences: &ProposerPreferences,
     head_state: &BeaconState<E>,
     spec: &ChainSpec,
 ) -> Result<(), PayloadBidError> {
     verify_bid_slot(bid.slot, current_slot)?;
 
-    if bid.fee_recipient != proposer_preferences.message.fee_recipient {
+    if bid.fee_recipient != proposer_preferences.fee_recipient {
         return Err(PayloadBidError::InvalidFeeRecipient);
     }
 
@@ -184,9 +209,9 @@ pub(crate) fn verify_builder_eligibility<E: EthSpec>(
     spec: &ChainSpec,
 ) -> Result<(), PayloadBidError> {
     let builder_version = head_state
-        .get_builder(builder_index)
+        .get_builder_record(builder_index)
         .map_err(|_| PayloadBidError::InvalidBuilder { builder_index })?
-        .version;
+        .version();
 
     if builder_version != PAYLOAD_BUILDER_VERSION {
         return Err(PayloadBidError::InvalidBuilderVersion {
@@ -234,7 +259,7 @@ pub(crate) fn parent_payload_exits_builder<T: BeaconChainTypes>(
         return Ok(false);
     }
 
-    let builder = head_state.get_builder(bid.builder_index)?;
+    let builder = head_state.get_builder_record(bid.builder_index)?;
     // Only the execution requests are needed, and the summary survives payload body pruning.
     let parent_summary = store
         .get_payload_envelope_summary(&bid.parent_block_root)
@@ -252,11 +277,12 @@ pub(crate) fn parent_payload_exits_builder<T: BeaconChainTypes>(
 }
 
 pub(crate) fn builder_exit_requested(
-    builder: &Builder,
+    builder: BuilderRecordRef<'_>,
     builder_exits: &[BuilderExitRequest],
 ) -> bool {
     builder_exits.iter().any(|request| {
-        request.pubkey == builder.pubkey && request.source_address == builder.execution_address
+        builder.matches_request_pubkey(&request.pubkey)
+            && request.source_address == builder.execution_address()
     })
 }
 
@@ -469,12 +495,12 @@ impl<E: EthSpec> GossipVerifiedPayloadBid<E> {
 
         let Some(proposer_preferences) = ctx
             .gossip_verified_proposer_preferences_cache
-            .get_preferences(&bid_slot, dependent_root)
+            .get_preference_message(&bid_slot, dependent_root)
         else {
             return Err(PayloadBidError::NoProposerPreferences { slot: bid_slot });
         };
 
-        if signed_bid.message().fee_recipient != proposer_preferences.message.fee_recipient {
+        if signed_bid.message().fee_recipient != proposer_preferences.fee_recipient {
             return Err(PayloadBidError::InvalidFeeRecipient);
         }
 
@@ -487,7 +513,7 @@ impl<E: EthSpec> GossipVerifiedPayloadBid<E> {
         if !is_gas_limit_target_compatible(
             parent_gas_limit,
             signed_bid.message().gas_limit,
-            proposer_preferences.message.target_gas_limit,
+            proposer_preferences.target_gas_limit,
         )? {
             return Err(PayloadBidError::InvalidGasLimit);
         }
@@ -546,17 +572,7 @@ impl<E: EthSpec> GossipVerifiedPayloadBid<E> {
             });
         }
 
-        execution_payload_bid_signature_set(
-            head_state,
-            |i| get_builder_pubkey_from_state(head_state, i),
-            signed_bid.to_ref(),
-            ctx.spec,
-        )
-        .map_err(|_| PayloadBidError::BadSignature)?
-        .ok_or(PayloadBidError::BadSignature)?
-        .verify()
-        .then_some(())
-        .ok_or(PayloadBidError::BadSignature)?;
+        verify_bid_signature(head_state, &signed_bid, ctx.spec)?;
 
         let gossip_verified_bid = GossipVerifiedPayloadBid { signed_bid };
 

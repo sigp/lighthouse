@@ -430,6 +430,13 @@ pub struct BlockServiceNotification {
 }
 
 impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
+    pub fn proposer_fallback(&self) -> ProposerFallback<T> {
+        ProposerFallback {
+            beacon_nodes: self.beacon_nodes.clone(),
+            proposer_nodes: self.proposer_nodes.clone(),
+        }
+    }
+
     pub fn start_update_service(
         self,
         mut notification_rx: mpsc::Receiver<BlockServiceNotification>,
@@ -462,6 +469,13 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             crit!("Duties manager failed to read slot clock");
         })?;
 
+        if self
+            .chain_spec
+            .fork_name_at_slot::<S::E>(notification.slot)
+            .izar_enabled()
+        {
+            return Ok(());
+        }
         if notification.slot != slot {
             warn!(
                 current_slot = slot.as_u64(),

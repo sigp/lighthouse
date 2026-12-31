@@ -10620,6 +10620,7 @@ dependencies = [
  "slot_clock",
  "tokio",
  "tracing",
+ "tree_hash",
  "types",
  "validator_http_api",
  "validator_http_metrics",

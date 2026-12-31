@@ -33,8 +33,8 @@ use tokio::sync::oneshot;
 use tracing::{debug, error, info, warn};
 use types::{
     BeaconState, Epoch, EthSpec, ForkName, ProposerPreparationData, SignedAggregateAndProof,
-    SignedContributionAndProof, SignedProposerPreferences, SignedValidatorRegistrationData, Slot,
-    SyncContributionData, ValidatorSubscription,
+    SignedContributionAndProof, SignedProposerPreferences, SignedProposerPreferencesIzar,
+    SignedValidatorRegistrationData, Slot, SyncContributionData, ValidatorSubscription,
 };
 use warp::{Filter, Rejection, Reply, http::response::Builder};
 use warp_utils::reject::convert_rejection;
@@ -1432,13 +1432,27 @@ pub fn post_validator_proposer_preferences<T: BeaconChainTypes>(
         .and(chain_filter)
         .and(network_tx_filter)
         .then(
-            |preferences: Vec<SignedProposerPreferences>,
-             _fork_name: ForkName,
+            |preferences: serde_json::Value,
+             fork_name: ForkName,
              task_spawner: TaskSpawner<T::EthSpec>,
              chain: Arc<BeaconChain<T>>,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
                 task_spawner.blocking_response_task(Priority::P0, move || {
-                    publish_proposer_preferences(&chain, &network_tx, preferences)?;
+                    if fork_name.izar_enabled() {
+                        let preferences = serde_json::from_value(preferences).map_err(|error| {
+                            warp_utils::reject::custom_bad_request(format!(
+                                "invalid Izar preferences: {error:?}"
+                            ))
+                        })?;
+                        publish_izar_preferences(&chain, &network_tx, preferences)?;
+                    } else {
+                        let preferences = serde_json::from_value(preferences).map_err(|error| {
+                            warp_utils::reject::custom_bad_request(format!(
+                                "invalid proposer preferences: {error:?}"
+                            ))
+                        })?;
+                        publish_proposer_preferences(&chain, &network_tx, preferences)?;
+                    }
                     Ok(warp::reply())
                 })
             },
@@ -1464,21 +1478,57 @@ pub fn post_validator_proposer_preferences_ssz<T: BeaconChainTypes>(
         .and(network_tx_filter)
         .then(
             |body_bytes: Bytes,
-             _fork_name: ForkName,
+             fork_name: ForkName,
              task_spawner: TaskSpawner<T::EthSpec>,
              chain: Arc<BeaconChain<T>>,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
                 task_spawner.blocking_response_task(Priority::P0, move || {
-                    let preferences = Vec::<SignedProposerPreferences>::from_ssz_bytes(&body_bytes)
-                        .map_err(|e| {
-                            warp_utils::reject::custom_bad_request(format!("invalid SSZ: {e:?}"))
-                        })?;
-                    publish_proposer_preferences(&chain, &network_tx, preferences)?;
+                    let invalid_ssz = |error| {
+                        warp_utils::reject::custom_bad_request(format!("invalid SSZ: {error:?}"))
+                    };
+                    if fork_name.izar_enabled() {
+                        let preferences =
+                            Vec::<SignedProposerPreferencesIzar>::from_ssz_bytes(&body_bytes)
+                                .map_err(invalid_ssz)?;
+                        publish_izar_preferences(&chain, &network_tx, preferences)?;
+                    } else {
+                        let preferences =
+                            Vec::<SignedProposerPreferences>::from_ssz_bytes(&body_bytes)
+                                .map_err(invalid_ssz)?;
+                        publish_proposer_preferences(&chain, &network_tx, preferences)?;
+                    }
                     Ok(warp::reply())
                 })
             },
         )
         .boxed()
+}
+
+fn publish_izar_preferences<T: BeaconChainTypes>(
+    chain: &BeaconChain<T>,
+    network_tx: &UnboundedSender<NetworkMessage<T::EthSpec>>,
+    preferences: Vec<SignedProposerPreferencesIzar>,
+) -> Result<(), warp::Rejection> {
+    let mut failures = Vec::new();
+    for (index, preference) in preferences.into_iter().enumerate() {
+        let preference = Arc::new(preference);
+        match chain.verify_izar_preferences_for_gossip(preference.clone()) {
+            Ok(()) => crate::utils::publish_pubsub_message(
+                network_tx,
+                PubsubMessage::ProposerPreferencesIzar(preference),
+            )?,
+            Err(ProposerPreferencesError::AlreadySeen { .. }) => (),
+            Err(error) => failures.push(Failure::new(index, error.to_string())),
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(warp_utils::reject::indexed_bad_request(
+            "Some proposer preferences failed verification".into(),
+            failures,
+        ))
+    }
 }
 
 fn publish_proposer_preferences<T: BeaconChainTypes>(

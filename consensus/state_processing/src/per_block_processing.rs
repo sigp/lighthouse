@@ -1009,7 +1009,7 @@ pub fn settle_builder_payment<E: EthSpec>(
     Ok(())
 }
 
-fn verify_izar_bid_signature<E: EthSpec>(
+pub fn verify_izar_bid_signature<E: EthSpec>(
     state: &BeaconState<E>,
     signed_bid: SignedExecutionPayloadBidRef<'_, E>,
     spec: &ChainSpec,

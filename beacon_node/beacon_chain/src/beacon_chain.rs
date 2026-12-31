@@ -7352,7 +7352,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             slot: prepare_slot,
             executed_ancestor_hash: parent_hash,
             parent_root,
-            proposer_pubkey,
+            proposer_pubkey: proposer_pubkey.into(),
             fork_name: self.spec.fork_name_at_slot::<T::EthSpec>(prepare_slot),
         };
         bid_streams.open_streams(&ctx, current_slot, &self.slot_clock);
@@ -8233,7 +8233,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             return Ok(());
         }
 
-        let pubkey = state.get_builder(bid.builder_index)?.pubkey;
+        let pubkey = state.get_builder_record(bid.builder_index)?.pubkey();
         if self
             .circuit_breaker
             .ban_builder(pubkey, block_root, block_slot, current_slot)
@@ -8273,18 +8273,32 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         if self.circuit_breaker.disable_checks() || builder_index == BUILDER_INDEX_SELF_BUILD {
             return;
         }
-        // The builder registry is append-only, so the head state resolves any index committed by
-        // the envelope's (valid, imported) block. A miss is an internal inconsistency; skip.
-        let head = self.canonical_head.cached_head();
-        let Ok(builder) = head.snapshot.beacon_state.get_builder(builder_index) else {
-            debug!(
-                builder_index,
-                ?block_root,
-                "Builder unknown to the head state; skipping invalid-payload ban"
-            );
-            return;
+        // Builder indices can be reused. Attribute the envelope to the builder that owned
+        // the index on the committed block's branch.
+        let resolve_builder = || -> Result<_, Error> {
+            let block = self
+                .store
+                .get_blinded_block(&block_root)?
+                .ok_or(Error::MissingBeaconBlock(block_root))?;
+            let state_root = block.state_root();
+            let state = self
+                .store
+                .get_state(&state_root, Some(block_slot), true)?
+                .ok_or(Error::MissingBeaconState(state_root))?;
+            Ok(state.get_builder_record(builder_index)?.pubkey())
         };
-        let pubkey = builder.pubkey;
+        let pubkey = match resolve_builder() {
+            Ok(pubkey) => pubkey,
+            Err(error) => {
+                debug!(
+                    builder_index,
+                    ?block_root,
+                    ?error,
+                    "Unable to resolve builder for invalid-payload ban"
+                );
+                return;
+            }
+        };
         let Ok(current_slot) = self.slot() else {
             return;
         };

@@ -17,8 +17,9 @@ use types::{
     SignedAggregateAndProof, SignedAggregateAndProofBase, SignedAggregateAndProofElectra,
     SignedAggregateAndProofGloas, SignedBeaconBlock, SignedBlsToExecutionChange,
     SignedContributionAndProof, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
-    SignedProposerPreferences, SignedVoluntaryExit, SingleAttestation, SingleAttestationIzar,
-    SubnetId, SyncCommitteeMessage, SyncSubnetId, execution::SignedExecutionProofEnvelope,
+    SignedProposerPreferences, SignedProposerPreferencesIzar, SignedVoluntaryExit,
+    SingleAttestation, SingleAttestationIzar, SubnetId, SyncCommitteeMessage, SyncSubnetId,
+    execution::SignedExecutionProofEnvelope,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -52,6 +53,7 @@ pub enum PubsubMessage<E: EthSpec> {
     ExecutionPayloadBid(Box<SignedExecutionPayloadBid<E>>),
     /// Gossipsub message providing notification of signed proposer preferences.
     ProposerPreferences(Arc<SignedProposerPreferences>),
+    ProposerPreferencesIzar(Arc<SignedProposerPreferencesIzar>),
     /// Gossipsub message providing notification of an EIP-8025 execution proof.
     ExecutionProof(Arc<SignedExecutionProofEnvelope>),
     /// Gossipsub message providing notification of a light client finality update.
@@ -179,6 +181,12 @@ impl<E: EthSpec> PubsubMessage<E> {
                     .proposal_slot
                     .epoch(E::slots_per_epoch()),
             ),
+            PubsubMessage::ProposerPreferencesIzar(preferences) => fork_context.context_bytes(
+                preferences
+                    .message
+                    .proposal_slot
+                    .epoch(E::slots_per_epoch()),
+            ),
             PubsubMessage::ExecutionPayloadBid(bid) => fork_context.context_bytes(bid.epoch()),
             PubsubMessage::ExecutionPayload(envelope) => {
                 fork_context.context_bytes(envelope.epoch())
@@ -209,7 +217,9 @@ impl<E: EthSpec> PubsubMessage<E> {
             PubsubMessage::ExecutionPayload(_) => GossipKind::ExecutionPayload,
             PubsubMessage::PayloadAttestation(_) => GossipKind::PayloadAttestation,
             PubsubMessage::ExecutionPayloadBid(_) => GossipKind::ExecutionPayloadBid,
-            PubsubMessage::ProposerPreferences(_) => GossipKind::ProposerPreferences,
+            PubsubMessage::ProposerPreferences(_) | PubsubMessage::ProposerPreferencesIzar(_) => {
+                GossipKind::ProposerPreferences
+            }
             PubsubMessage::ExecutionProof(_) => GossipKind::ExecutionProof,
             PubsubMessage::LightClientFinalityUpdate(_) => GossipKind::LightClientFinalityUpdate,
             PubsubMessage::LightClientOptimisticUpdate(_) => {
@@ -495,6 +505,17 @@ impl<E: EthSpec> PubsubMessage<E> {
                             .map_err(|e| format!("{e:?}"))
                     }
                     GossipKind::ProposerPreferences => {
+                        let fork_name = fork_context
+                            .get_fork_from_context_bytes(gossip_topic.fork_digest)
+                            .ok_or_else(|| {
+                                format!("unknown preferences fork: {:?}", gossip_topic.fork_digest)
+                            })?;
+                        if fork_name.izar_enabled() {
+                            return SignedProposerPreferencesIzar::from_ssz_bytes(data)
+                                .map(Arc::new)
+                                .map(PubsubMessage::ProposerPreferencesIzar)
+                                .map_err(|error| format!("{error:?}"));
+                        }
                         let proposer_preferences = SignedProposerPreferences::from_ssz_bytes(data)
                             .map_err(|e| format!("{:?}", e))?;
                         Ok(PubsubMessage::ProposerPreferences(Arc::new(
@@ -575,6 +596,7 @@ impl<E: EthSpec> PubsubMessage<E> {
             PubsubMessage::PayloadAttestation(data) => data.as_ssz_bytes(),
             PubsubMessage::ExecutionPayloadBid(data) => data.as_ssz_bytes(),
             PubsubMessage::ProposerPreferences(data) => data.as_ssz_bytes(),
+            PubsubMessage::ProposerPreferencesIzar(data) => data.as_ssz_bytes(),
             PubsubMessage::ExecutionProof(data) => data.as_ssz_bytes(),
             PubsubMessage::LightClientFinalityUpdate(data) => data.as_ssz_bytes(),
             PubsubMessage::LightClientOptimisticUpdate(data) => data.as_ssz_bytes(),
@@ -734,6 +756,13 @@ impl<E: EthSpec> std::fmt::Display for PubsubMessage<E> {
                 write!(
                     f,
                     "Proposer preferences: slot: {:?}, validator_index: {:?}",
+                    data.message.proposal_slot, data.message.validator_index
+                )
+            }
+            PubsubMessage::ProposerPreferencesIzar(data) => {
+                write!(
+                    f,
+                    "Izar proposer preferences: slot: {:?}, validator_index: {:?}",
                     data.message.proposal_slot, data.message.validator_index
                 )
             }

@@ -555,6 +555,24 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         })
     }
 
+    pub fn send_gossip_izar_preferences(
+        self: &Arc<Self>,
+        message_id: MessageId,
+        peer_id: PeerId,
+        preferences: Arc<types::SignedProposerPreferencesIzar>,
+    ) -> Result<(), Error<T::EthSpec>> {
+        let processor = self.clone();
+        self.try_send(BeaconWorkEvent {
+            drop_during_sync: true,
+            work: Work::GossipProposerPreferences(Box::new(move || {
+                let result = processor
+                    .chain
+                    .verify_izar_preferences_for_gossip(preferences);
+                processor.complete_proposer_preferences_gossip(message_id, peer_id, result)
+            })),
+        })
+    }
+
     /// Create a new `Work` event for some proposer preferences
     pub fn send_gossip_proposer_preferences(
         self: &Arc<Self>,

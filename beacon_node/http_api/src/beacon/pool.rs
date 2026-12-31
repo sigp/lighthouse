@@ -29,8 +29,9 @@ use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, error, info, warn};
 use types::{
     Attestation, AttestationData, AttesterSlashing, ForkName, PayloadAttestationMessage,
-    ProposerSlashing, SignedBlsToExecutionChange, SignedVoluntaryExit, SingleAttestation,
-    SyncCommitteeMessage,
+    PayloadAttestationMessageByFork, PayloadAttestationMessageIzar, ProposerSlashing,
+    SignedBlsToExecutionChange, SignedVoluntaryExit, SingleAttestation, SingleAttestationIzar,
+    SubnetId, SyncCommitteeMessage,
 };
 use warp::filters::BoxedFilter;
 use warp::http::response::Builder;
@@ -546,28 +547,92 @@ pub fn post_beacon_pool_attestations_v2<T: BeaconChainTypes>(
         .clone()
         .and(warp::path("attestations"))
         .and(warp::path::end())
-        .and(warp_utils::json::json::<Vec<SingleAttestation>>())
+        .and(warp_utils::json::json::<serde_json::Value>())
         .and(optional_consensus_version_header_filter)
         .and(network_tx_filter.clone())
         .then(
             |task_spawner: TaskSpawner<T::EthSpec>,
              chain: Arc<BeaconChain<T>>,
-             attestations: Vec<SingleAttestation>,
-             _fork_name: Option<ForkName>,
+             attestations: serde_json::Value,
+             fork_name: Option<ForkName>,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| async move {
-                let result = crate::publish_attestations::publish_attestations(
-                    task_spawner,
-                    chain,
-                    attestations,
-                    network_tx,
-                    true,
-                )
-                .await
-                .map(|()| warp::reply::json(&()));
+                let fork = fork_name.unwrap_or_else(|| {
+                    chain
+                        .spec
+                        .fork_name_at_slot::<T::EthSpec>(chain.slot().unwrap_or_default())
+                });
+                if fork.izar_enabled() {
+                    let result =
+                        match serde_json::from_value::<Vec<SingleAttestationIzar>>(attestations) {
+                            Ok(attestations) => {
+                                task_spawner
+                                    .blocking_json_task(Priority::P0, move || {
+                                        publish_izar_attestations(&chain, &network_tx, attestations)
+                                    })
+                                    .await
+                            }
+                            Err(error) => {
+                                convert_rejection(Err::<warp::reply::Json, _>(
+                                    warp_utils::reject::custom_bad_request(error.to_string()),
+                                ))
+                                .await
+                            }
+                        };
+                    return result;
+                }
+                let result = match serde_json::from_value::<Vec<SingleAttestation>>(attestations) {
+                    Ok(attestations) => crate::publish_attestations::publish_attestations(
+                        task_spawner,
+                        chain,
+                        attestations,
+                        network_tx,
+                        true,
+                    )
+                    .await
+                    .map(|()| warp::reply::json(&())),
+                    Err(error) => Err(warp_utils::reject::custom_bad_request(error.to_string())),
+                };
                 convert_rejection(result).await
             },
         )
         .boxed()
+}
+
+fn publish_izar_attestations<T: BeaconChainTypes>(
+    chain: &BeaconChain<T>,
+    network_tx: &UnboundedSender<NetworkMessage<T::EthSpec>>,
+    attestations: Vec<SingleAttestationIzar>,
+) -> Result<(), warp::Rejection> {
+    let subnet = SubnetId::from(0);
+    let mut failures = Vec::new();
+    for (index, attestation) in attestations.into_iter().enumerate() {
+        match chain.verify_izar_single_for_gossip(&attestation, subnet) {
+            Ok(verified) => {
+                utils::publish_pubsub_message(
+                    network_tx,
+                    PubsubMessage::AttestationIzar(Box::new((subnet, attestation))),
+                )?;
+                if let Err(error) = chain.apply_izar_single_to_fork_choice(&verified) {
+                    debug!(
+                        ?error,
+                        "Izar attestation no longer applicable to fork choice"
+                    );
+                }
+            }
+            Err(beacon_chain::attestation_verification::Error::PriorAttestationKnown {
+                ..
+            }) => (),
+            Err(error) => failures.push(Failure::new(index, format!("{error:?}"))),
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(warp_utils::reject::indexed_bad_request(
+            "some Izar attestations failed to verify".into(),
+            failures,
+        ))
+    }
 }
 
 /// GET beacon/pool/payload_attestations?slot
@@ -637,11 +702,30 @@ pub fn post_beacon_pool_payload_attestations<T: BeaconChainTypes>(
         .then(
             |task_spawner: TaskSpawner<T::EthSpec>,
              chain: Arc<BeaconChain<T>>,
-             messages: Vec<PayloadAttestationMessage>,
-             _fork_name: Option<ForkName>,
+             messages: serde_json::Value,
+             fork_name: Option<ForkName>,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
                 task_spawner.blocking_json_task(Priority::P0, move || {
-                    publish_payload_attestation_messages(&chain, &network_tx, messages)
+                    let fork = fork_name.unwrap_or_else(|| {
+                        chain
+                            .spec
+                            .fork_name_at_slot::<T::EthSpec>(chain.slot().unwrap_or_default())
+                    });
+                    if fork.izar_enabled() {
+                        let messages = serde_json::from_value(messages).map_err(|e| {
+                            warp_utils::reject::custom_bad_request(format!(
+                                "invalid Izar payload votes: {e}"
+                            ))
+                        })?;
+                        publish_izar_payload_attestations(&chain, &network_tx, messages)
+                    } else {
+                        let messages = serde_json::from_value(messages).map_err(|e| {
+                            warp_utils::reject::custom_bad_request(format!(
+                                "invalid payload votes: {e}"
+                            ))
+                        })?;
+                        publish_payload_attestation_messages(&chain, &network_tx, messages)
+                    }
                 })
             },
         )
@@ -670,6 +754,18 @@ pub fn post_beacon_pool_payload_attestations_ssz<T: BeaconChainTypes>(
              chain: Arc<BeaconChain<T>>,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
                 task_spawner.blocking_json_task(Priority::P0, move || {
+                    let slot = chain.slot().map_err(warp_utils::reject::unhandled_error)?;
+                    if chain.spec.fork_name_at_slot::<T::EthSpec>(slot).izar_enabled() {
+                        let len = <PayloadAttestationMessageIzar as Encode>::ssz_fixed_len();
+                        if !body_bytes.len().is_multiple_of(len) {
+                            return Err(warp_utils::reject::custom_bad_request("invalid Izar payload vote list length".into()));
+                        }
+                        let messages = body_bytes.chunks(len)
+                            .map(PayloadAttestationMessageIzar::from_ssz_bytes)
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|e| warp_utils::reject::custom_bad_request(format!("invalid Izar payload vote SSZ: {e:?}")))?;
+                        return publish_izar_payload_attestations(&chain, &network_tx, messages);
+                    }
                     let item_len = <PayloadAttestationMessage as Encode>::ssz_fixed_len();
                     if !body_bytes.len().is_multiple_of(item_len) {
                         return Err(warp_utils::reject::custom_bad_request(format!(
@@ -694,6 +790,39 @@ pub fn post_beacon_pool_payload_attestations_ssz<T: BeaconChainTypes>(
             },
         )
         .boxed()
+}
+
+fn publish_izar_payload_attestations<T: BeaconChainTypes>(
+    chain: &Arc<BeaconChain<T>>,
+    network_tx: &UnboundedSender<NetworkMessage<T::EthSpec>>,
+    messages: Vec<PayloadAttestationMessageIzar>,
+) -> Result<(), warp::Rejection> {
+    let mut failures = Vec::new();
+    for (index, message) in messages.into_iter().enumerate() {
+        match chain.verify_izar_payload_attestation_for_gossip(message.clone()) {
+            Ok(verified) => {
+                utils::publish_pubsub_message(
+                    network_tx,
+                    PubsubMessage::PayloadAttestation(PayloadAttestationMessageByFork::Izar(
+                        Box::new(message),
+                    )),
+                )?;
+                if let Err(error) = chain.apply_izar_payload_attestation_to_fork_choice(&verified) {
+                    debug!(?error, "Izar payload vote no longer applies to fork choice");
+                }
+            }
+            Err(PayloadAttestationError::PriorPayloadAttestationMessageKnown { .. }) => (),
+            Err(error) => failures.push(Failure::new(index, format!("{error:?}"))),
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(warp_utils::reject::indexed_bad_request(
+            "some Izar payload votes failed to verify".into(),
+            failures,
+        ))
+    }
 }
 
 fn publish_payload_attestation_messages<T: BeaconChainTypes>(

@@ -38,7 +38,7 @@ pub(crate) fn bid_url(
     slot: Slot,
     executed_ancestor_hash: ExecutionBlockHash,
     parent_root: Hash256,
-    proposer_pubkey: &PublicKeyBytes,
+    proposer_pubkey: &impl std::fmt::Display,
 ) -> Option<Url> {
     let mut url = builder_url.expose_full().clone();
     url.path_segments_mut()
@@ -51,7 +51,7 @@ pub(crate) fn bid_url(
         // The spec names this path parameter `parent_hash`.
         .push(&format!("{executed_ancestor_hash:?}"))
         .push(&format!("{parent_root:?}"))
-        .push(&proposer_pubkey.as_hex_string());
+        .push(&proposer_pubkey.to_string());
     Some(url)
 }
 
@@ -164,7 +164,7 @@ impl BuilderHttpClient {
         slot: Slot,
         executed_ancestor_hash: ExecutionBlockHash,
         parent_root: Hash256,
-        proposer_pubkey: &PublicKeyBytes,
+        proposer_pubkey: &impl std::fmt::Display,
         signed_request_auth: &SignedRequestAuth,
         fork_name: ForkName,
         timeout: Duration,

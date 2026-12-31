@@ -5,11 +5,14 @@ use std::{
 
 use crate::proposer_preferences_verification::gossip_verified_proposer_preferences::GossipVerifiedProposerPreferences;
 use parking_lot::RwLock;
-use types::{Hash256, SignedProposerPreferences, Slot};
+use types::{
+    Hash256, ProposerPreferences, SignedProposerPreferences, SignedProposerPreferencesIzar, Slot,
+};
 
 pub struct GossipVerifiedProposerPreferenceCache {
     /// Mapping of `(proposal_slot, dependent_root)` to `GossipVerifiedProposerPreferences`
     preferences: RwLock<BTreeMap<(Slot, Hash256), GossipVerifiedProposerPreferences>>,
+    izar_preferences: RwLock<BTreeMap<(Slot, Hash256), Arc<SignedProposerPreferencesIzar>>>,
     /// Mapping of `proposal_slot` to `(dependent_root, validator_index)`
     seen: RwLock<BTreeMap<Slot, HashSet<(Hash256, u64)>>>,
 }
@@ -18,6 +21,7 @@ impl Default for GossipVerifiedProposerPreferenceCache {
     fn default() -> Self {
         Self {
             preferences: RwLock::new(BTreeMap::new()),
+            izar_preferences: RwLock::default(),
             seen: RwLock::new(BTreeMap::new()),
         }
     }
@@ -33,6 +37,29 @@ impl GossipVerifiedProposerPreferenceCache {
             .read()
             .get(&(*slot, dependent_root))
             .map(|p| p.signed_preferences.clone())
+    }
+
+    pub fn get_preference_message(
+        &self,
+        slot: &Slot,
+        dependent_root: Hash256,
+    ) -> Option<ProposerPreferences> {
+        self.izar_preferences
+            .read()
+            .get(&(*slot, dependent_root))
+            .map(|preferences| preferences.message.clone())
+            .or_else(|| {
+                self.get_preferences(slot, dependent_root)
+                    .map(|p| p.message.clone())
+            })
+    }
+
+    pub fn insert_izar_preferences(&self, signed: Arc<SignedProposerPreferencesIzar>) {
+        let message = &signed.message;
+        self.izar_preferences
+            .write()
+            .entry((message.proposal_slot, message.dependent_root))
+            .or_insert(signed);
     }
 
     pub fn get_filtered_preferences(
@@ -65,6 +92,13 @@ impl GossipVerifiedProposerPreferenceCache {
         dependent_root: Hash256,
         validator_index: u64,
     ) -> bool {
+        if self
+            .izar_preferences
+            .read()
+            .contains_key(&(*slot, dependent_root))
+        {
+            return true;
+        }
         self.seen
             .read()
             .get(slot)
@@ -84,6 +118,9 @@ impl GossipVerifiedProposerPreferenceCache {
 
     pub fn prune(&self, current_slot: Slot) {
         self.preferences
+            .write()
+            .retain(|&(slot, _), _| slot >= current_slot);
+        self.izar_preferences
             .write()
             .retain(|&(slot, _), _| slot >= current_slot);
         self.seen.write().retain(|&slot, _| slot >= current_slot);

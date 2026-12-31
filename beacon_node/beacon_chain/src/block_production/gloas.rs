@@ -28,15 +28,15 @@ use tree_hash::TreeHash;
 use types::consts::gloas::BUILDER_INDEX_SELF_BUILD;
 use types::{
     Address, Attestation, AttestationGloas, AttesterSlashing, AttesterSlashingGloas, BeaconBlock,
-    BeaconBlockBodyGloas, BeaconBlockBodyHeze, BeaconBlockGloas, BeaconBlockHeze, BeaconState,
-    BeaconStateError, BlobsList, BuilderExitRequest, BuilderIndex, Deposit, Eth1Data, EthSpec,
-    ExecutionBlockHash, ExecutionPayloadBid, ExecutionPayloadEnvelope, ExecutionRequests,
-    ExecutionRequestsRef, FullPayload, Graffiti, Hash256, IndexedAttestation, KzgProofs,
-    PayloadAttestation, ProposerSlashing, RelativeEpoch, SignedBeaconBlock,
-    SignedBlsToExecutionChange, SignedExecutionPayloadBid, SignedExecutionPayloadBidBase,
-    SignedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelopeSummary,
-    SignedProposerPreferences, SignedVoluntaryExit, Slot, SyncAggregate, Uint256, Withdrawal,
-    Withdrawals,
+    BeaconBlockBodyGloas, BeaconBlockBodyHeze, BeaconBlockBodyIzar, BeaconBlockGloas,
+    BeaconBlockHeze, BeaconBlockIzar, BeaconState, BeaconStateError, BlobsList, BuilderExitRequest,
+    BuilderIndex, Deposit, Eth1Data, EthSpec, ExecutionBlockHash, ExecutionPayloadBid,
+    ExecutionPayloadEnvelope, ExecutionRequests, ExecutionRequestsRef, FullPayload, Graffiti,
+    Hash256, IndexedAttestation, KzgProofs, PayloadAttestation, ProposerPreferences,
+    ProposerSlashing, RelativeEpoch, SignedBeaconBlock, SignedBlsToExecutionChange,
+    SignedExecutionPayloadBid, SignedExecutionPayloadBidBase, SignedExecutionPayloadEnvelope,
+    SignedExecutionPayloadEnvelopeSummary, SignedVoluntaryExit, Slot, SyncAggregate, Uint256,
+    Withdrawal, Withdrawals, xmss_ext::VrfProof,
 };
 
 use builder_client::BidRequestContext;
@@ -167,6 +167,258 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         .await
     }
 
+    pub async fn produce_izar_block(
+        self: &Arc<Self>,
+        slot: Slot,
+        randao_reveal: VrfProof,
+        graffiti_settings: GraffitiSettings,
+        builder_config: BuilderConfig,
+    ) -> Result<BlockProductionResult<T::EthSpec>, BlockProductionError> {
+        let chain = self.clone();
+        let BlockProductionState {
+            mut state,
+            state_root,
+            parent_root,
+            parent_payload_status,
+            parent_envelope,
+        } = self
+            .task_executor
+            .spawn_blocking_handle(
+                move || chain.load_state_for_block_production(slot),
+                "load_izar_production_state",
+            )
+            .ok_or(BlockProductionError::ShuttingDown)?
+            .await
+            .map_err(BlockProductionError::TokioJoin)??;
+        let should_build_on_full = self
+            .canonical_head
+            .fork_choice_read_lock()
+            .should_build_on_full(&parent_root, parent_payload_status, slot, &self.spec)
+            .map_err(|error| {
+                BlockProductionError::BeaconChain(Box::new(BeaconChainError::ForkChoiceError(
+                    error,
+                )))
+            })?;
+        let parent_envelope = if should_build_on_full {
+            parent_envelope
+        } else {
+            None
+        };
+        let requests = if should_build_on_full {
+            parent_envelope
+                .as_ref()
+                .ok_or(BlockProductionError::MissingParentExecutionPayload)?
+                .execution_requests()
+                .cloned()
+        } else {
+            ExecutionRequests::empty(types::ForkName::Izar)
+                .map_err(BlockProductionError::InconsistentFork)?
+        };
+
+        let chain = self.clone();
+        let parent_requests = requests.clone();
+        let (state, ops_state, proposer_index) = self
+            .task_executor
+            .spawn_blocking_handle(
+                move || {
+                    complete_state_advance(
+                        &mut state,
+                        state_root,
+                        slot,
+                        chain.builder_onboarding_cache.as_deref(),
+                        &chain.spec,
+                    )?;
+                    if !matches!(state, BeaconState::Izar(_)) {
+                        return Err(BlockProductionError::InvalidBlockVariant(
+                            "Izar production needs Izar state".into(),
+                        ));
+                    }
+                    state.build_committee_cache(RelativeEpoch::Current, &chain.spec)?;
+                    state.build_committee_cache(RelativeEpoch::Previous, &chain.spec)?;
+                    let proposer_index = state.get_beacon_proposer_index(slot, &chain.spec)? as u64;
+
+                    let mut ops_state = state.clone();
+                    if should_build_on_full {
+                        apply_parent_execution_payload(
+                            &mut ops_state,
+                            parent_requests.to_ref(),
+                            &chain.spec,
+                        )?;
+                    }
+                    ops_state.apply_pending_mutations()?;
+                    Ok((state, ops_state, proposer_index))
+                },
+                "prepare_izar_block_state",
+            )
+            .ok_or(BlockProductionError::ShuttingDown)?
+            .await
+            .map_err(BlockProductionError::TokioJoin)??;
+
+        let parent_bid = state.latest_execution_payload_bid()?;
+        let executed_ancestor_hash = if should_build_on_full {
+            parent_bid.block_hash
+        } else {
+            parent_bid.parent_block_hash
+        };
+        let proposal_epoch = slot.epoch(T::EthSpec::slots_per_epoch());
+        let dependent_root = state.proposer_shuffling_decision_root_at_epoch(
+            proposal_epoch,
+            parent_root,
+            &self.spec,
+        )?;
+        let public_preferences = self
+            .gossip_verified_proposer_preferences_cache
+            .get_preference_message(&slot, dependent_root);
+        let direct_preferences = if public_preferences.is_none()
+            && self.spec.izar_fork_epoch == Some(proposal_epoch)
+            && !builder_config.builders.is_empty()
+        {
+            let fee_recipient = match &self.execution_layer {
+                Some(el) => el.get_suggested_fee_recipient(proposer_index).await,
+                None => Address::ZERO,
+            };
+            Some(ProposerPreferences {
+                dependent_root,
+                proposal_slot: slot,
+                validator_index: proposer_index,
+                fee_recipient,
+                target_gas_limit: self.spec.default_gas_limit(proposal_epoch),
+            })
+        } else {
+            None
+        };
+        let preferences = public_preferences.as_ref().or(direct_preferences.as_ref());
+        let ctx = BidRequestContext {
+            slot,
+            executed_ancestor_hash,
+            parent_root,
+            proposer_pubkey: state
+                .get_validator_record(proposer_index as usize)?
+                .pubkey(),
+            fork_name: types::ForkName::Izar,
+        };
+        let chain = self.clone();
+        let local = chain.produce_execution_payload_bid(
+            &state,
+            parent_envelope,
+            slot,
+            BID_VALUE_SELF_BUILD,
+            BUILDER_INDEX_SELF_BUILD,
+            executed_ancestor_hash,
+            preferences,
+        );
+        let external = self.acquire_external_bid_candidates(
+            ctx,
+            &builder_config,
+            preferences,
+            &ops_state,
+            requests.builder_exits()?,
+        );
+        let (mut candidates, local_bid) = tokio::join!(external, local);
+        candidates.retain(|candidate| {
+            matches!(
+                candidate.signed_bid.as_ref(),
+                SignedExecutionPayloadBid::Izar(_)
+            ) && verify_bid_state_conditions(candidate.signed_bid.message(), &ops_state, &self.spec)
+                .is_ok()
+        });
+        match local_bid {
+            Ok((bid, local)) => candidates.push(BidCandidate::local(
+                bid,
+                local.payload_data,
+                local.payload_value,
+                local.should_override_builder,
+            )),
+            Err(error) if candidates.is_empty() => return Err(error),
+            Err(error) => debug!(?error, "Izar local build failed"),
+        }
+        let winning = bid_selection::rank_payload_bids(candidates)
+            .into_iter()
+            .next()
+            .ok_or(BlockProductionError::NoViablePayloadBid)?;
+        let payload_value = winning.payload_value();
+        let builder_url = winning.builder_url().cloned();
+        let payload_data = match winning.source {
+            BidSource::Local { payload_data, .. } => Some(*payload_data),
+            BidSource::Gossip | BidSource::Direct { .. } => None,
+        };
+        let graffiti = self
+            .graffiti_calculator
+            .get_graffiti(graffiti_settings)
+            .await;
+        let chain = self.clone();
+        self.task_executor
+            .spawn_blocking_handle(
+                move || {
+                    let parent_execution_requests = match requests {
+                        ExecutionRequests::Heze(requests) => requests
+                            .try_into()
+                            .map_err(BlockProductionError::SszTypesError)?,
+                        ExecutionRequests::Izar(requests) => requests,
+                        _ => {
+                            return Err(BlockProductionError::InvalidBlockVariant(
+                                "unexpected Izar parent request variant".into(),
+                            ));
+                        }
+                    };
+                    let (proposer_slashings, attester_slashings, _) =
+                        chain.op_pool.select_slashings_and_exits(
+                            &ops_state,
+                            &chain.spec,
+                            !chain.config.attester_slashings_disabled(
+                                ops_state.current_epoch(),
+                                &chain.spec,
+                            ),
+                        );
+                    let proposer_slashings = ProgressiveVariableList::try_from_iter(
+                        proposer_slashings
+                            .iter()
+                            .filter_map(|slashing| slashing.as_izar().ok().cloned()),
+                    )
+                    .map_err(BlockProductionError::SszTypesError)?;
+                    let attester_slashings = ProgressiveVariableList::try_from_iter(
+                        attester_slashings
+                            .iter()
+                            .filter_map(|slashing| slashing.as_izar().ok().cloned()),
+                    )
+                    .map_err(BlockProductionError::SszTypesError)?;
+                    let attestations = chain
+                        .op_pool
+                        .get_izar_attestations(&ops_state, &chain.spec)?
+                        .try_into()
+                        .map_err(BlockProductionError::SszTypesError)?;
+                    let block = BeaconBlock::Izar(BeaconBlockIzar {
+                        slot,
+                        proposer_index,
+                        parent_root,
+                        state_root: Hash256::ZERO,
+                        body: BeaconBlockBodyIzar {
+                            randao_reveal,
+                            graffiti,
+                            proposer_slashings,
+                            attester_slashings,
+                            attestations,
+                            signed_execution_payload_bid: winning.signed_bid.as_izar()?.clone(),
+                            parent_execution_requests,
+                            _phantom: PhantomData,
+                        },
+                    });
+                    chain.complete_gloas_block(
+                        block,
+                        state,
+                        ProduceBlockVerification::VerifyRandao,
+                        payload_data,
+                        payload_value,
+                        builder_url,
+                    )
+                },
+                "complete_izar_block",
+            )
+            .ok_or(BlockProductionError::ShuttingDown)?
+            .await
+            .map_err(BlockProductionError::TokioJoin)?
+    }
+
     #[instrument(level = "debug", skip_all)]
     #[allow(clippy::too_many_arguments)]
     pub async fn produce_block_on_state_gloas(
@@ -266,8 +518,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         // The per-proposal context addressing each `getExecutionPayloadBid`.
         let proposer_pubkey = state
-            .get_validator(partial_beacon_block.proposer_index as usize)?
-            .pubkey;
+            .get_validator_record(partial_beacon_block.proposer_index as usize)?
+            .pubkey();
         let ctx = BidRequestContext {
             slot: produce_at_slot,
             executed_ancestor_hash,
@@ -286,7 +538,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         )?;
         let proposer_preferences = self
             .gossip_verified_proposer_preferences_cache
-            .get_preferences(&produce_at_slot, dependent_root);
+            .get_preference_message(&produce_at_slot, dependent_root);
 
         // Fire the direct builder fan-out concurrently with the local EL payload build: both only
         // read `state`, so they race without contention. A local EL failure is not fatal — we fall
@@ -295,7 +547,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let acquire_fut = self.acquire_external_bid_candidates(
             ctx,
             &builder_config,
-            proposer_preferences.as_deref(),
+            proposer_preferences.as_ref(),
             &state,
             parent_execution_requests.builder_exits()?,
         );
@@ -310,7 +562,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     BID_VALUE_SELF_BUILD,
                     BUILDER_INDEX_SELF_BUILD,
                     executed_ancestor_hash,
-                    proposer_preferences.as_deref(),
+                    proposer_preferences.as_ref(),
                 )
             })
             .into();
@@ -683,7 +935,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         partial_beacon_block: PartialBeaconBlock<T::EthSpec>,
         winning_bid: BidCandidate<T::EthSpec>,
         parent_execution_requests: ExecutionRequests<T::EthSpec>,
-        mut state: BeaconState<T::EthSpec>,
+        state: BeaconState<T::EthSpec>,
         verification: ProduceBlockVerification,
     ) -> Result<BlockProductionResult<T::EthSpec>, BlockProductionError> {
         // Read the reported value and `builder_url` (`Some` only for a direct bid, becoming the
@@ -827,6 +1079,25 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             }
         };
 
+        self.complete_gloas_block(
+            beacon_block,
+            state,
+            verification,
+            payload_data,
+            execution_payload_value,
+            builder_url,
+        )
+    }
+
+    fn complete_gloas_block(
+        &self,
+        beacon_block: BeaconBlock<T::EthSpec>,
+        mut state: BeaconState<T::EthSpec>,
+        verification: ProduceBlockVerification,
+        payload_data: Option<ExecutionPayloadData<T::EthSpec>>,
+        execution_payload_value: Uint256,
+        builder_url: Option<SensitiveUrl>,
+    ) -> Result<BlockProductionResult<T::EthSpec>, BlockProductionError> {
         // The block is not signed here, that is the task of a validator client.
         let signed_beacon_block = SignedBeaconBlock::with_empty_signature(beacon_block);
 
@@ -962,7 +1233,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         bid_value: u64,
         builder_index: BuilderIndex,
         executed_ancestor_hash: ExecutionBlockHash,
-        proposer_preferences: Option<&SignedProposerPreferences>,
+        proposer_preferences: Option<&ProposerPreferences>,
     ) -> Result<
         (
             SignedExecutionPayloadBid<T::EthSpec>,
@@ -986,9 +1257,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let proposer_index = state.get_beacon_proposer_index(state.slot(), &self.spec)? as u64;
 
         let preferred_gas_limit =
-            proposer_preferences.map(|preferences| preferences.message.target_gas_limit);
+            proposer_preferences.map(|preferences| preferences.target_gas_limit);
         let preferred_fee_recipient =
-            proposer_preferences.map(|preferences| preferences.message.fee_recipient);
+            proposer_preferences.map(|preferences| preferences.fee_recipient);
 
         let prepare_payload_handle = get_execution_payload_gloas(
             self.clone(),
@@ -1040,12 +1311,17 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             blobs_and_proofs,
         };
 
-        Ok((
+        let signed_bid = if state.fork_name_unchecked().izar_enabled() {
+            SignedExecutionPayloadBid::self_build_izar(bid)
+        } else {
             SignedExecutionPayloadBidBase {
                 message: bid,
                 signature: Signature::infinity().map_err(BlockProductionError::BlsError)?,
             }
-            .into(),
+            .into()
+        };
+        Ok((
+            signed_bid,
             LocalBuildResult {
                 payload_data,
                 payload_value,
@@ -1071,7 +1347,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         self: &Arc<Self>,
         ctx: BidRequestContext,
         builder_config: &BuilderConfig,
-        proposer_preferences: Option<&SignedProposerPreferences>,
+        proposer_preferences: Option<&ProposerPreferences>,
         state: &BeaconState<T::EthSpec>,
         parent_builder_exits: &[BuilderExitRequest],
     ) -> Vec<BidCandidate<T::EthSpec>> {
@@ -1176,7 +1452,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // the caller afterwards and is never filtered.
         externals.retain(|candidate| {
             let builder_index = candidate.signed_bid.message().builder_index;
-            let Ok(builder) = state.get_builder(builder_index) else {
+            let Ok(builder) = state.get_builder_record(builder_index) else {
                 warn!(
                     builder_index,
                     "Skipping bid from unknown builder (not in state)"
@@ -1197,7 +1473,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             // A builder banned for a missed reveal on the chain this proposal extends.
             let banned = self
                 .circuit_breaker
-                .is_banned(&builder.pubkey, state, ctx.slot);
+                .is_banned(&builder.pubkey(), state, ctx.slot);
             if banned {
                 metrics::inc_counter(&metrics::BUILDER_CIRCUIT_BREAKER_FILTERED_BIDS);
                 warn!(
@@ -1224,7 +1500,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     /// do not run to the end of the slot.
     fn close_builder_bid_streams(&self, ctx: &BidRequestContext) {
         if let Some(bid_streams) = self.builder_bid_streams() {
-            bid_streams.close_streams(ctx.slot, ctx.proposer_pubkey);
+            if let Some(&pubkey) = ctx.proposer_pubkey.as_bls() {
+                bid_streams.close_streams(ctx.slot, pubkey);
+            }
         }
     }
 
@@ -1252,7 +1530,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         self: &Arc<Self>,
         ctx: &BidRequestContext,
         builder_config: &BuilderConfig,
-        proposer_preferences: &SignedProposerPreferences,
+        proposer_preferences: &ProposerPreferences,
         state: &BeaconState<T::EthSpec>,
     ) -> Vec<BidCandidate<T::EthSpec>> {
         let Some(builders) = self.builders.as_ref() else {

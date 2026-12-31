@@ -205,7 +205,7 @@ fn context(parent_root: Hash256) -> BidRequestContext {
         slot: Slot::new(SLOT),
         executed_ancestor_hash: ExecutionBlockHash::repeat_byte(0x11),
         parent_root,
-        proposer_pubkey: PublicKeyBytes::empty(),
+        proposer_pubkey: PublicKeyBytes::empty().into(),
         fork_name: ForkName::Gloas,
     }
 }
@@ -519,7 +519,7 @@ async fn connects_before_the_slot_with_timing_headers() {
             "/eth/v1/builder/execution_payload_bid_stream/{SLOT}/{:?}/{:?}/{}",
             case.ctx.executed_ancestor_hash,
             case.ctx.parent_root,
-            case.ctx.proposer_pubkey.as_hex_string()
+            case.ctx.proposer_pubkey.to_string()
         )
     );
     let header = |name: &str| request.headers()[name].to_str().unwrap().to_string();
@@ -1059,7 +1059,7 @@ fn stream_url_uses_websocket_scheme_and_bid_path() {
             "wss://builder.example.com:8443/eth/v1/builder/execution_payload_bid_stream/{SLOT}/{:?}/{:?}/{}",
             ctx.executed_ancestor_hash,
             ctx.parent_root,
-            ctx.proposer_pubkey.as_hex_string()
+            ctx.proposer_pubkey.to_string()
         )
     );
     let url = SensitiveUrl::parse("http://127.0.0.1:18550").unwrap();

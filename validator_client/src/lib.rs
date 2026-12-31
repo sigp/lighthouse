@@ -1,5 +1,6 @@
 pub mod cli;
 pub mod config;
+mod izar_service;
 
 use crate::cli::ValidatorClient;
 use crate::duties_service::SelectionProofConfig;
@@ -715,6 +716,7 @@ impl<E: EthSpec> ProductionValidatorClient<E> {
         };
 
         duties_service::start_update_service(self.duties_service.clone(), block_service_tx);
+        izar_service::start(self)?;
 
         self.block_service
             .clone()

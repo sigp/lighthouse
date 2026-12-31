@@ -1637,6 +1637,14 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                         ),
                 )
             }
+            PubsubMessage::ProposerPreferencesIzar(preferences) => self
+                .handle_beacon_processor_send_result(
+                    self.network_beacon_processor.send_gossip_izar_preferences(
+                        message_id,
+                        peer_id,
+                        preferences,
+                    ),
+                ),
             PubsubMessage::ProposerPreferences(proposer_preferences) => {
                 trace!(%peer_id, "Received signed proposer preferences");
                 self.handle_beacon_processor_send_result(

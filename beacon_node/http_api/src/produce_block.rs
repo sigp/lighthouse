@@ -18,7 +18,7 @@ use eth2::{
     types::{BlockAndEnvelope, ProduceBlockV4Metadata},
 };
 use sensitive_url::SensitiveUrl;
-use ssz::Encode;
+use ssz::{Decode, Encode};
 use std::sync::Arc;
 use tracing::{debug, instrument};
 use types::{execution::BlockProductionVersion, *};
@@ -47,6 +47,18 @@ pub fn get_randao_verification(
     };
 
     Ok(randao_verification)
+}
+
+fn parse_bls_randao(randao_reveal: &str) -> Result<bls::Signature, warp::Rejection> {
+    randao_reveal
+        .parse::<bls::SignatureBytes>()
+        .ok()
+        .and_then(|bytes| bytes.decompress().ok())
+        .ok_or_else(|| {
+            warp_utils::reject::custom_bad_request(
+                "randao reveal is not a valid BLS signature".into(),
+            )
+        })
 }
 
 #[instrument(
@@ -83,19 +95,39 @@ pub async fn produce_block_v4<T: BeaconChainTypes>(
         "Received produceBlockV4 request"
     );
 
-    let randao_reveal = query.randao_reveal.decompress().map_err(|e| {
-        warp_utils::reject::custom_bad_request(format!(
-            "randao reveal is not a valid BLS signature: {:?}",
-            e
-        ))
-    })?;
-
-    let randao_verification = get_randao_verification(&query, randao_reveal.is_infinity())?;
-
-    // Gloas takes its bid boost policy from `builder_config` (global for gossip, per-builder for
-    // direct), so the V3-style `builder_boost_factor` query param is not used on this path.
     let graffiti_settings = GraffitiSettings::new(query.graffiti, query.graffiti_policy);
-
+    let produced = if fork_name.izar_enabled() {
+        if query.skip_randao_verification == SkipRandaoVerification::Yes {
+            return Err(warp_utils::reject::custom_bad_request(
+                "Izar requires a verified RANDAO proof".into(),
+            ));
+        }
+        let proof_bytes = query
+            .randao_reveal
+            .strip_prefix("0x")
+            .and_then(|proof| hex::decode(proof).ok())
+            .ok_or_else(|| {
+                warp_utils::reject::custom_bad_request("invalid Izar RANDAO proof encoding".into())
+            })?;
+        let proof = types::xmss_ext::VrfProof::from_ssz_bytes(&proof_bytes).map_err(|e| {
+            warp_utils::reject::custom_bad_request(format!("invalid Izar RANDAO proof: {e:?}"))
+        })?;
+        chain
+            .produce_izar_block(slot, proof, graffiti_settings, builder_config)
+            .await
+    } else {
+        let randao_reveal = parse_bls_randao(&query.randao_reveal)?;
+        let randao_verification = get_randao_verification(&query, randao_reveal.is_infinity())?;
+        chain
+            .produce_block_with_verification_gloas(
+                randao_reveal,
+                slot,
+                graffiti_settings,
+                randao_verification,
+                builder_config,
+            )
+            .await
+    };
     let (
         block,
         _block_state,
@@ -103,18 +135,9 @@ pub async fn produce_block_v4<T: BeaconChainTypes>(
         execution_payload_value,
         payload_contents,
         builder_url,
-    ) = chain
-        .produce_block_with_verification_gloas(
-            randao_reveal,
-            slot,
-            graffiti_settings,
-            randao_verification,
-            builder_config,
-        )
-        .await
-        .map_err(|e| {
-            warp_utils::reject::custom_bad_request(format!("failed to fetch a block: {:?}", e))
-        })?;
+    ) = produced.map_err(|e| {
+        warp_utils::reject::custom_bad_request(format!("failed to fetch a block: {e:?}"))
+    })?;
 
     let payload_contents = include_payload.then_some(payload_contents).flatten();
 
@@ -140,12 +163,7 @@ pub async fn produce_block_v3<T: BeaconChainTypes>(
     slot: Slot,
     query: api_types::ValidatorBlocksQuery,
 ) -> Result<Response, warp::Rejection> {
-    let randao_reveal = query.randao_reveal.decompress().map_err(|e| {
-        warp_utils::reject::custom_bad_request(format!(
-            "randao reveal is not a valid BLS signature: {:?}",
-            e
-        ))
-    })?;
+    let randao_reveal = parse_bls_randao(&query.randao_reveal)?;
 
     let randao_verification = get_randao_verification(&query, randao_reveal.is_infinity())?;
     let builder_boost_factor = if query.builder_boost_factor == Some(DEFAULT_BOOST_FACTOR) {
@@ -311,12 +329,7 @@ pub async fn produce_blinded_block_v2<T: BeaconChainTypes>(
     slot: Slot,
     query: api_types::ValidatorBlocksQuery,
 ) -> Result<Response, warp::Rejection> {
-    let randao_reveal = query.randao_reveal.decompress().map_err(|e| {
-        warp_utils::reject::custom_bad_request(format!(
-            "randao reveal is not a valid BLS signature: {:?}",
-            e
-        ))
-    })?;
+    let randao_reveal = parse_bls_randao(&query.randao_reveal)?;
 
     let randao_verification = get_randao_verification(&query, randao_reveal.is_infinity())?;
     let graffiti_settings = GraffitiSettings::new(query.graffiti, query.graffiti_policy);
@@ -347,12 +360,7 @@ pub async fn produce_block_v2<T: BeaconChainTypes>(
     slot: Slot,
     query: api_types::ValidatorBlocksQuery,
 ) -> Result<Response, warp::Rejection> {
-    let randao_reveal = query.randao_reveal.decompress().map_err(|e| {
-        warp_utils::reject::custom_bad_request(format!(
-            "randao reveal is not a valid BLS signature: {:?}",
-            e
-        ))
-    })?;
+    let randao_reveal = parse_bls_randao(&query.randao_reveal)?;
 
     let randao_verification = get_randao_verification(&query, randao_reveal.is_infinity())?;
     let graffiti_settings = GraffitiSettings::new(query.graffiti, query.graffiti_policy);

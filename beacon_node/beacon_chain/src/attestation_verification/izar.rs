@@ -17,6 +17,7 @@ use types::{
 /// A single Izar attestation verified against the attested block's chain.
 pub struct VerifiedSingleAttestationIzar<E: EthSpec> {
     indexed: IndexedAttestation<E>,
+    single: SingleAttestationIzar,
 }
 
 impl<T: BeaconChainTypes> BeaconChain<T> {
@@ -168,7 +169,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             slasher.accept_attestation(indexed.clone());
         }
 
-        Ok(VerifiedSingleAttestationIzar { indexed })
+        Ok(VerifiedSingleAttestationIzar {
+            indexed,
+            single: attestation.clone(),
+        })
     }
 
     pub fn apply_izar_single_to_fork_choice(
@@ -183,6 +187,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 AttestationFromBlock::False,
                 &self.spec,
             )?;
+        self.op_pool
+            .insert_izar_attestation(verified.single.clone());
         Ok(())
     }
 }

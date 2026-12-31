@@ -310,13 +310,16 @@ impl<E: EthSpec> BidStreams<E> {
         let Some(fork_byte) = bid_stream_fork_byte(ctx.fork_name) else {
             return 0;
         };
+        let Some(&proposer_pubkey) = ctx.proposer_pubkey.as_bls() else {
+            return 0;
+        };
         self.prune(current_slot);
 
         let entries: Vec<BuilderPreferenceEntry> = self
             .preferences
             .lock()
             .get(&ctx.slot)
-            .and_then(|slot_entries| slot_entries.get(&ctx.proposer_pubkey))
+            .and_then(|slot_entries| slot_entries.get(&proposer_pubkey))
             .map(|proposal| proposal.values().cloned().collect())
             .unwrap_or_default();
         let (Some(auction_end), Some(now)) =
@@ -332,7 +335,7 @@ impl<E: EthSpec> BidStreams<E> {
         for entry in entries {
             let key = EntryKey {
                 slot: ctx.slot,
-                proposer_pubkey: ctx.proposer_pubkey,
+                proposer_pubkey,
                 url: entry.url.clone(),
             };
 
@@ -403,7 +406,13 @@ impl<E: EthSpec> BidStreams<E> {
         ctx: &BidRequestContext,
         entries: impl IntoIterator<Item = &'a BuilderEntry>,
     ) -> Vec<Result<StreamBid, StreamFallback>> {
-        let streams = self.take_streams(ctx.slot, ctx.proposer_pubkey);
+        let Some(&proposer_pubkey) = ctx.proposer_pubkey.as_bls() else {
+            return entries
+                .into_iter()
+                .map(|_| Err(StreamFallback::NoStream))
+                .collect();
+        };
+        let streams = self.take_streams(ctx.slot, proposer_pubkey);
         entries
             .into_iter()
             .map(|entry| {

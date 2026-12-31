@@ -14,6 +14,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::error;
+use types::ValidatorPubkey;
 
 /// Process-wide defaults for the global builder configuration, supplied by the CLI.
 ///
@@ -95,7 +96,7 @@ impl BuilderStore {
         let (definitions, min_bid, builder_boost_factor) = {
             let config = self.config.read();
             let resolved = config.resolved_for(
-                validator_pubkey,
+                (*validator_pubkey).into(),
                 validator_definitions_boost_factor,
                 &self.cli_config,
             );
@@ -184,6 +185,28 @@ impl BuilderStore {
         }
     }
 
+    /// Resolve the proposal's p2p bid policy and count the configured direct builders.
+    /// The caller can report direct builders that require an unsupported authentication scheme.
+    pub fn p2p_builder_config(
+        &self,
+        validator_pubkey: ValidatorPubkey,
+        validator_definitions_boost_factor: Option<u64>,
+    ) -> (BuilderConfig, usize) {
+        let resolved = self.config.read().resolved_for(
+            validator_pubkey,
+            validator_definitions_boost_factor,
+            &self.cli_config,
+        );
+        (
+            BuilderConfig {
+                min_bid: resolved.min_bid,
+                builder_boost_factor: resolved.builder_boost_factor,
+                builders: VariableList::default(),
+            },
+            resolved.builders.len(),
+        )
+    }
+
     pub fn insert(&self, builder: BuilderDefinition) -> Result<(), Error> {
         self.persist_update(|candidate| {
             candidate.push(builder);
@@ -199,7 +222,7 @@ impl BuilderStore {
         validator_definitions_boost_factor: Option<u64>,
     ) -> ResolvedBuilderConfig {
         self.config.read().resolved_for(
-            validator_pubkey,
+            (*validator_pubkey).into(),
             validator_definitions_boost_factor,
             &self.cli_config,
         )
@@ -294,6 +317,65 @@ mod tests {
             },
             signature: bls::Signature::empty(),
         }
+    }
+
+    #[test]
+    fn izar_p2p_builder_config_resolves_policy_without_request_auth() {
+        let directory = tempdir().unwrap();
+        let izar_key = format!("0x{}", "ab".repeat(40));
+        let validator = izar_key.parse::<ValidatorPubkey>().unwrap();
+        let legacy_key = format!("0x0000000000000000{}", "ab".repeat(40));
+        BuilderConfigFile {
+            validator_configs: [
+                (
+                    izar_key,
+                    ValidatorBuilderConfig {
+                        min_bid: Some(17),
+                        builder_boost_factor: Some(75),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    legacy_key.clone(),
+                    ValidatorBuilderConfig {
+                        min_bid: Some(23),
+                        builders: Some(vec![]),
+                        ..Default::default()
+                    },
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        }
+        .save(directory.path())
+        .unwrap();
+        let store = BuilderStore::open_or_create_with_config(
+            directory.path(),
+            Config {
+                min_bid: Some(10),
+                builder_boost_factor: Some(125),
+                builders: Some(vec![global_builder("https://builder.example", 0)]),
+            },
+        )
+        .unwrap();
+
+        let (config, direct_builders) = store.p2p_builder_config(validator, Some(u64::MAX));
+        assert_eq!(config.min_bid, 17);
+        assert_eq!(config.builder_boost_factor, 75);
+        assert!(config.builders.is_empty());
+        assert_eq!(direct_builders, 1);
+
+        let another_xmss_key = format!("0x{}", "bc".repeat(40)).parse().unwrap();
+        let (config, direct_builders) = store.p2p_builder_config(another_xmss_key, Some(0));
+        assert_eq!(config.min_bid, 10);
+        assert_eq!(config.builder_boost_factor, 0);
+        assert!(config.builders.is_empty());
+        assert_eq!(direct_builders, 1);
+
+        let legacy = store.get_validator_config(&legacy_key.parse().unwrap(), None);
+        assert_eq!(legacy.min_bid, 23);
+        assert_eq!(legacy.builder_boost_factor, 125);
+        assert!(legacy.builders.is_empty());
     }
 
     #[test]
