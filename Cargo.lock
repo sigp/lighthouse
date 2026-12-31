@@ -3746,7 +3746,7 @@ dependencies = [
 [[package]]
 name = "ethereum_ssz"
 version = "0.10.4"
-source = "git+https://github.com/sigp/ethereum_ssz?rev=974f78f421fbf70cba4e8f84e0fa28c23ad54f34#974f78f421fbf70cba4e8f84e0fa28c23ad54f34"
+source = "git+https://github.com/sigp/ethereum_ssz?rev=666b216d5cbe50eb99c6ad9788f115ef7ac14cd2#666b216d5cbe50eb99c6ad9788f115ef7ac14cd2"
 dependencies = [
  "alloy-primitives",
  "arbitrary",
@@ -3762,7 +3762,7 @@ dependencies = [
 [[package]]
 name = "ethereum_ssz_derive"
 version = "0.10.4"
-source = "git+https://github.com/sigp/ethereum_ssz?rev=974f78f421fbf70cba4e8f84e0fa28c23ad54f34#974f78f421fbf70cba4e8f84e0fa28c23ad54f34"
+source = "git+https://github.com/sigp/ethereum_ssz?rev=666b216d5cbe50eb99c6ad9788f115ef7ac14cd2#666b216d5cbe50eb99c6ad9788f115ef7ac14cd2"
 dependencies = [
  "darling 0.23.0",
  "proc-macro2",
@@ -10301,7 +10301,7 @@ dependencies = [
 [[package]]
 name = "tree_hash"
 version = "0.12.1"
-source = "git+https://github.com/sigp/tree_hash?rev=e5ea1875edddf12438506c3751cbb313f9c52d08#e5ea1875edddf12438506c3751cbb313f9c52d08"
+source = "git+https://github.com/eserilev/tree_hash?rev=1f1cdaec58cdbdfb1799a7374534181419c61b85#1f1cdaec58cdbdfb1799a7374534181419c61b85"
 dependencies = [
  "alloy-primitives",
  "ethereum_hashing",
@@ -10313,7 +10313,7 @@ dependencies = [
 [[package]]
 name = "tree_hash_derive"
 version = "0.12.1"
-source = "git+https://github.com/sigp/tree_hash?rev=e5ea1875edddf12438506c3751cbb313f9c52d08#e5ea1875edddf12438506c3751cbb313f9c52d08"
+source = "git+https://github.com/eserilev/tree_hash?rev=1f1cdaec58cdbdfb1799a7374534181419c61b85#1f1cdaec58cdbdfb1799a7374534181419c61b85"
 dependencies = [
  "darling 0.23.0",
  "proc-macro2",
