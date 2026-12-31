@@ -9,6 +9,7 @@ mod parse_ssz;
 mod skip_slots;
 mod state_root;
 mod transition_blocks;
+mod verify_izar_keys;
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use clap_utils::{FLAG_HEADER, parse_optional};
@@ -444,6 +445,13 @@ fn main() {
                 )
         )
         .subcommand(
+            Command::new("verify-izar-keys")
+                .about("Check assigned local XMSS keys and VRF caches against an Izar genesis state")
+                .arg(Arg::new("genesis").long("genesis").value_name("GENESIS_SSZ").required(true))
+                .arg(Arg::new("definitions").long("definitions").value_name("VALIDATOR_DEFINITIONS_YAML").required(true))
+                .arg(Arg::new("allow-devnet-pruning").long("allow-devnet-pruning").action(ArgAction::SetTrue)),
+        )
+        .subcommand(
             Command::new("state-root")
                 .about("Computes the state root of some state.")
                 .arg(
@@ -784,6 +792,9 @@ fn run<E: EthSpec>(env_builder: EnvironmentBuilder<E>, matches: &ArgMatches) -> 
             let network_config = get_network_config()?;
             block_root::run::<E>(env, network_config, matches)
                 .map_err(|e| format!("Failed to run block-root command: {}", e))
+        }
+        Some(("verify-izar-keys", matches)) => {
+            verify_izar_keys::run::<E>(get_network_config()?, matches)
         }
         Some(("state-root", matches)) => {
             let network_config = get_network_config()?;

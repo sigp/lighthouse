@@ -8,6 +8,7 @@
 
 pub mod key_cache;
 mod pq_keystore;
+pub use pq_keystore::verified_izar_vrf_root;
 
 use account_utils::{
     read_password, read_password_from_user, read_password_string,

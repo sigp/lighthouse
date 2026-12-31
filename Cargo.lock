@@ -5607,6 +5607,7 @@ dependencies = [
  "execution_layer",
  "fixed_bytes",
  "hex",
+ "initialized_validators",
  "lighthouse_network",
  "lighthouse_version",
  "log",

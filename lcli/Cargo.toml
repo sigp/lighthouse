@@ -13,6 +13,7 @@ portable = ["bls/supranational-portable"]
 fake_crypto = ['bls/fake_crypto']
 
 [dependencies]
+initialized_validators = { workspace = true }
 account_utils = { workspace = true }
 beacon_chain = { workspace = true }
 bls = { workspace = true }

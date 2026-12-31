@@ -151,3 +151,22 @@ pub(super) fn open(
     };
     Ok((key, vrf_key, lockfile))
 }
+
+/// Load a validator's assigned keystore and public caches through the VC's normal checks
+/// and return the authenticated VRF root for comparison with genesis.
+pub fn verified_izar_vrf_root(
+    pubkey: XmssPublicKey,
+    path: &Path,
+    definition: &SigningDefinition,
+    deposit_chain_id: u64,
+    allow_devnet_pruning: bool,
+) -> Result<types::Bytes40, Error> {
+    let (_, vrf, _lock) = open(
+        pubkey,
+        path,
+        definition,
+        deposit_chain_id,
+        allow_devnet_pruning,
+    )?;
+    Ok(types::Bytes40::from(vrf.root()))
+}
