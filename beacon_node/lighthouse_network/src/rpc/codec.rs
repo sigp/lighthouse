@@ -95,6 +95,9 @@ impl<E: EthSpec> SSZSnappyInboundCodec<E> {
                         SupportedProtocol::MetaDataV3 => {
                             res.metadata_v3(&self.fork_context.spec).as_ssz_bytes()
                         }
+                        SupportedProtocol::MetaDataV4 => {
+                            res.metadata_v4(&self.fork_context.spec).as_ssz_bytes()
+                        }
                         _ => unreachable!(
                             "We only send metadata responses on negotiating metadata requests"
                         ),
@@ -163,6 +166,9 @@ impl<E: EthSpec> Decoder for SSZSnappyInboundCodec<E> {
         }
         if self.protocol.versioned_protocol == SupportedProtocol::MetaDataV3 {
             return Ok(Some(RequestType::MetaData(MetadataRequest::new_v3())));
+        }
+        if self.protocol.versioned_protocol == SupportedProtocol::MetaDataV4 {
+            return Ok(Some(RequestType::MetaData(MetadataRequest::new_v4())));
         }
         let Some(length) = handle_length(&mut self.inner, &mut self.len, src)? else {
             return Ok(None);
@@ -621,6 +627,15 @@ fn handle_rpc_request<E: EthSpec>(
                 Ok(Some(RequestType::MetaData(MetadataRequest::new_v3())))
             }
         }
+        SupportedProtocol::MetaDataV4 => {
+            if !decoded_buffer.is_empty() {
+                Err(RPCError::InternalError(
+                    "Metadata requests shouldn't reach decoder",
+                ))
+            } else {
+                Ok(Some(RequestType::MetaData(MetadataRequest::new_v4())))
+            }
+        }
         SupportedProtocol::MetaDataV2 => {
             if !decoded_buffer.is_empty() {
                 Err(RPCError::InternalError(
@@ -868,6 +883,9 @@ fn handle_rpc_response<E: EthSpec>(
         // MetaData V2/V3 responses have no context bytes, so behave similarly to V1 responses
         SupportedProtocol::MetaDataV3 => Ok(Some(RpcSuccessResponse::MetaData(Arc::new(
             MetaData::V3(MetaDataV3::from_ssz_bytes(decoded_buffer)?),
+        )))),
+        SupportedProtocol::MetaDataV4 => Ok(Some(RpcSuccessResponse::MetaData(Arc::new(
+            MetaData::V4(MetaDataV4::from_ssz_bytes(decoded_buffer)?),
         )))),
         SupportedProtocol::MetaDataV2 => Ok(Some(RpcSuccessResponse::MetaData(Arc::new(
             MetaData::V2(MetaDataV2::from_ssz_bytes(decoded_buffer)?),
@@ -1162,6 +1180,31 @@ mod tests {
             custody_group_count: 1,
         })
         .into()
+    }
+
+    #[test]
+    fn izar_metadata_v4_roundtrip() {
+        let spec = spec_with_all_forks_enabled();
+        let metadata = Arc::new(MetaData::V4(MetaDataV4 {
+            seq_number: 12,
+            attnets: crate::discovery::enr::izar_attnet_bitfield::<Spec>(),
+            custody_group_count: 8,
+        }));
+        assert_eq!(
+            metadata.as_ssz_bytes(),
+            [
+                12, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0,
+            ]
+        );
+        assert_eq!(
+            encode_then_decode_response(
+                SupportedProtocol::MetaDataV4,
+                RpcResponse::Success(RpcSuccessResponse::MetaData(metadata.clone())),
+                ForkName::Izar,
+                &spec,
+            ),
+            Ok(Some(RpcSuccessResponse::MetaData(metadata))),
+        );
     }
 
     /// Encodes the given protocol response as bytes.

@@ -823,6 +823,10 @@ impl<T: BeaconChainTypes> NetworkService<T> {
 
     /// Handle a message sent to the network service.
     async fn on_validator_subscription_msg(&mut self, msg: ValidatorSubscriptionMessage) {
+        if self.fork_context.current_fork_name().izar_enabled() {
+            // The only attestation subnet is a core subscription, and sync committees are gone.
+            return;
+        }
         match msg {
             ValidatorSubscriptionMessage::AttestationSubscribe { subscriptions } => {
                 let subscriptions = subscriptions.into_iter().map(Subscription::Attestation);

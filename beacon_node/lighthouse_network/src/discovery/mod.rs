@@ -168,6 +168,7 @@ pub struct Discovery<E: EthSpec> {
     /// This is behind a Reference counter to allow for futures to be spawned and polled with a
     /// static lifetime.
     discv5: Discv5,
+    local_key: Keypair,
 
     /// A collection of network constants that can be read from other threads.
     network_globals: Arc<NetworkGlobals<E>>,
@@ -219,7 +220,7 @@ impl<E: EthSpec> Discovery<E> {
         );
 
         // convert the keypair into an ENR key
-        let enr_key: CombinedKey = CombinedKey::from_libp2p(local_key)?;
+        let enr_key: CombinedKey = CombinedKey::from_libp2p(local_key.clone())?;
 
         let mut discv5 = Discv5::new(local_enr, enr_key, config.discv5_config.clone())
             .map_err(|e| format!("Discv5 service failed. Error: {:?}", e))?;
@@ -336,6 +337,7 @@ impl<E: EthSpec> Discovery<E> {
             queued_queries: VecDeque::with_capacity(10),
             active_queries: FuturesUnordered::new(),
             discv5,
+            local_key,
             event_stream,
             started: !config.disable_discovery,
             update_ports,
@@ -496,6 +498,16 @@ impl<E: EthSpec> Discovery<E> {
             .map_err(|e| format!("{:?}", e))?;
         enr::save_enr_to_disk(Path::new(&self.enr_dir), &self.local_enr());
         *self.network_globals.local_enr.write() = self.discv5.local_enr();
+        Ok(())
+    }
+
+    pub fn set_izar_subnets(&mut self) -> Result<(), String> {
+        let key = CombinedKey::from_libp2p(self.local_key.clone())?;
+        let enr = self.discv5.external_enr();
+        let mut enr = enr.write();
+        enr::set_izar_subnets::<E>(&mut enr, &key)?;
+        *self.network_globals.local_enr.write() = enr.clone();
+        enr::save_enr_to_disk(Path::new(&self.enr_dir), &enr);
         Ok(())
     }
 

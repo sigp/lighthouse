@@ -214,11 +214,16 @@ impl<E: EthSpec> Network<E> {
             advertised_cgc,
             next_fork_digest,
             &ctx.chain_spec,
+            ctx.fork_context.current_fork_name(),
         )?;
 
         // Construct the metadata
 
-        let meta_data = utils::load_or_build_metadata(&config.network_dir, advertised_cgc);
+        let meta_data = utils::load_or_build_metadata(
+            &config.network_dir,
+            advertised_cgc,
+            ctx.fork_context.current_fork_name(),
+        );
         let seq_number = *meta_data.seq_number();
         let globals = NetworkGlobals::new(
             enr,
@@ -815,6 +820,15 @@ impl<E: EthSpec> Network<E> {
     ///
     /// Returns `true` if the subscription was successful and `false` otherwise.
     pub fn subscribe(&mut self, topic: GossipTopic) -> bool {
+        if (self.fork_context.current_fork_name().izar_enabled()
+            || self
+                .fork_context
+                .get_fork_from_context_bytes(topic.fork_digest)
+                .is_some_and(|fork| fork.izar_enabled()))
+            && !topic.kind().supported_in_izar()
+        {
+            return false;
+        }
         // update the network globals
         self.network_globals
             .gossipsub_subscriptions
@@ -1176,6 +1190,9 @@ impl<E: EthSpec> Network<E> {
     ///
     /// The `value` is `true` if a subnet is being added and false otherwise.
     pub fn update_enr_subnet(&mut self, subnet_id: Subnet, value: bool) {
+        if self.fork_context.current_fork_name().izar_enabled() {
+            return;
+        }
         if let Err(e) = self.discovery_mut().update_enr_bitfield(subnet_id, value) {
             crit!(error = e, "Could not update ENR bitfield");
         }
@@ -1249,6 +1266,38 @@ impl<E: EthSpec> Network<E> {
 
     /// Updates the local ENR's "eth2" field with the latest EnrForkId.
     pub fn update_fork_version(&mut self, enr_fork_id: EnrForkId) {
+        if self.fork_context.current_fork_name().izar_enabled()
+            && !matches!(
+                *self.network_globals.local_metadata.read(),
+                crate::rpc::MetaData::V4(_)
+            )
+        {
+            if let Err(error) = self.discovery_mut().set_izar_subnets() {
+                crit!(%error, "Unable to update subnet fields for Izar");
+            } else {
+                let mut metadata = self.network_globals.local_metadata.write();
+                let mut new_metadata = metadata.metadata_v4(&self.fork_context.spec);
+                *new_metadata.attnets_mut() = crate::discovery::enr::izar_attnet_bitfield::<E>();
+                *new_metadata.seq_number_mut() = metadata.seq_number().saturating_add(1);
+                *metadata = new_metadata.clone();
+                drop(metadata);
+                self.eth2_rpc_mut()
+                    .update_seq_number(*new_metadata.seq_number());
+                utils::save_metadata_to_disk(&self.network_dir, new_metadata);
+            }
+
+            let deprecated_topics = self
+                .network_globals
+                .gossipsub_subscriptions
+                .read()
+                .iter()
+                .filter(|topic| !topic.kind().supported_in_izar())
+                .cloned()
+                .collect::<Vec<_>>();
+            for topic in deprecated_topics {
+                self.unsubscribe(topic);
+            }
+        }
         self.discovery_mut().update_eth2_enr(enr_fork_id.clone());
 
         // update the local reference
@@ -1317,7 +1366,9 @@ impl<E: EthSpec> Network<E> {
 
     /// Sends a METADATA request to a peer.
     fn send_meta_data_request(&mut self, peer_id: PeerId) {
-        let event = if self.fork_context.spec.is_peer_das_scheduled() {
+        let event = if self.fork_context.current_fork_name().izar_enabled() {
+            RequestType::MetaData(MetadataRequest::new_v4())
+        } else if self.fork_context.spec.is_peer_das_scheduled() {
             // Nodes with higher custody will probably start advertising it
             // before peerdas is activated
             RequestType::MetaData(MetadataRequest::new_v3())

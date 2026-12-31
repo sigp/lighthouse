@@ -1602,10 +1602,11 @@ impl<E: EthSpec> PeerManager<E> {
                 .entry((direction, transport))
                 .or_default() += 1;
 
-            if let Some(MetaData::V3(meta_data)) = peer_info.meta_data() {
-                *peers_per_custody_group_count
-                    .entry(meta_data.custody_group_count)
-                    .or_default() += 1;
+            if let Some(cgc) = peer_info
+                .meta_data()
+                .and_then(|meta_data| meta_data.custody_group_count().ok())
+            {
+                *peers_per_custody_group_count.entry(*cgc).or_default() += 1;
             }
             // Check if incoming peer is ipv4
             if peer_info.is_incoming_ipv4_connection() {

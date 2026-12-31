@@ -137,7 +137,7 @@ pub struct Ping {
 
 /// The METADATA request structure.
 #[superstruct(
-    variants(V1, V2, V3),
+    variants(V1, V2, V3, V4),
     variant_attributes(derive(Clone, Debug, PartialEq, Serialize),)
 )]
 #[derive(Clone, Debug, PartialEq)]
@@ -163,11 +163,16 @@ impl<E: EthSpec> MetadataRequest<E> {
             _phantom_data: PhantomData,
         })
     }
+    pub fn new_v4() -> Self {
+        Self::V4(MetadataRequestV4 {
+            _phantom_data: PhantomData,
+        })
+    }
 }
 
 /// The METADATA response structure.
 #[superstruct(
-    variants(V1, V2, V3),
+    variants(V1, V2, V3, V4),
     variant_attributes(
         derive(Encode, Decode, Clone, Debug, PartialEq, Serialize),
         serde(bound = "E: EthSpec", deny_unknown_fields),
@@ -183,7 +188,7 @@ pub struct MetaData<E: EthSpec> {
     /// The persistent sync committee bitfield.
     #[superstruct(only(V2, V3))]
     pub syncnets: EnrSyncCommitteeBitfield<E>,
-    #[superstruct(only(V3))]
+    #[superstruct(only(V3, V4))]
     pub custody_group_count: u64,
 }
 
@@ -197,6 +202,10 @@ impl<E: EthSpec> MetaData<E> {
                 attnets: metadata.attnets.clone(),
             }),
             MetaData::V3(metadata) => MetaData::V1(MetaDataV1 {
+                seq_number: metadata.seq_number,
+                attnets: metadata.attnets.clone(),
+            }),
+            MetaData::V4(metadata) => MetaData::V1(MetaDataV1 {
                 seq_number: metadata.seq_number,
                 attnets: metadata.attnets.clone(),
             }),
@@ -217,6 +226,11 @@ impl<E: EthSpec> MetaData<E> {
                 attnets: metadata.attnets.clone(),
                 syncnets: metadata.syncnets.clone(),
             }),
+            MetaData::V4(metadata) => MetaData::V2(MetaDataV2 {
+                seq_number: metadata.seq_number,
+                attnets: metadata.attnets.clone(),
+                syncnets: Default::default(),
+            }),
         }
     }
 
@@ -236,7 +250,24 @@ impl<E: EthSpec> MetaData<E> {
                 custody_group_count: spec.custody_requirement,
             }),
             md @ MetaData::V3(_) => md.clone(),
+            MetaData::V4(metadata) => MetaData::V3(MetaDataV3 {
+                seq_number: metadata.seq_number,
+                attnets: metadata.attnets.clone(),
+                syncnets: Default::default(),
+                custody_group_count: metadata.custody_group_count,
+            }),
         }
+    }
+
+    pub fn metadata_v4(&self, spec: &ChainSpec) -> Self {
+        MetaData::V4(MetaDataV4 {
+            seq_number: *self.seq_number(),
+            attnets: self.attnets().clone(),
+            custody_group_count: self
+                .custody_group_count()
+                .copied()
+                .unwrap_or(spec.custody_requirement),
+        })
     }
 
     pub fn as_ssz_bytes(&self) -> Vec<u8> {
@@ -244,6 +275,7 @@ impl<E: EthSpec> MetaData<E> {
             MetaData::V1(md) => md.as_ssz_bytes(),
             MetaData::V2(md) => md.as_ssz_bytes(),
             MetaData::V3(md) => md.as_ssz_bytes(),
+            MetaData::V4(md) => md.as_ssz_bytes(),
         }
     }
 }

@@ -1,5 +1,5 @@
 use crate::multiaddr::Protocol;
-use crate::rpc::{MetaData, MetaDataV2, MetaDataV3};
+use crate::rpc::{MetaData, MetaDataV2, MetaDataV3, MetaDataV4};
 use crate::types::{EnrAttestationBitfield, EnrSyncCommitteeBitfield, GossipEncoding, GossipKind};
 use crate::{GossipTopic, NetworkConfig};
 use futures::future::Either;
@@ -16,7 +16,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, warn};
 use types::{
-    ChainSpec, DataColumnSubnetId, EnrForkId, EthSpec, ForkContext, SubnetId, SyncSubnetId,
+    ChainSpec, DataColumnSubnetId, EnrForkId, EthSpec, ForkContext, ForkName, SubnetId,
+    SyncSubnetId,
 };
 
 pub const NETWORK_KEY_FILENAME: &str = "key";
@@ -205,60 +206,41 @@ pub fn strip_peer_id(addr: &mut Multiaddr) {
 pub fn load_or_build_metadata<E: EthSpec>(
     network_dir: &Path,
     custody_group_count: u64,
+    fork: ForkName,
 ) -> MetaData<E> {
-    // We load a V3 metadata version by default (regardless of current fork)
-    // since a V3 metadata can be converted to V1 or V2. The RPC encoder is responsible
-    // for sending the correct metadata version based on the negotiated protocol version.
-    let mut meta_data = MetaDataV3 {
-        seq_number: 0,
-        attnets: EnrAttestationBitfield::<E>::default(),
-        syncnets: EnrSyncCommitteeBitfield::<E>::default(),
-        custody_group_count,
+    let mut metadata = if fork.izar_enabled() {
+        MetaData::V4(MetaDataV4 {
+            seq_number: 0,
+            attnets: crate::discovery::enr::izar_attnet_bitfield::<E>(),
+            custody_group_count,
+        })
+    } else {
+        MetaData::V3(MetaDataV3 {
+            seq_number: 0,
+            attnets: EnrAttestationBitfield::<E>::default(),
+            syncnets: EnrSyncCommitteeBitfield::<E>::default(),
+            custody_group_count,
+        })
     };
-
-    // Read metadata from persisted file if available
-    let metadata_path = network_dir.join(METADATA_FILENAME);
-    if let Ok(mut metadata_file) = File::open(metadata_path) {
-        let mut metadata_ssz = Vec::new();
-        if metadata_file.read_to_end(&mut metadata_ssz).is_ok() {
-            // Attempt to read a MetaDataV3 version from the persisted file,
-            // if that fails, read MetaDataV2
-            match MetaDataV3::<E>::from_ssz_bytes(&metadata_ssz) {
-                Ok(persisted_metadata) => {
-                    meta_data.seq_number = persisted_metadata.seq_number;
-                    // Increment seq number if persisted attnet is not default
-                    if persisted_metadata.attnets != meta_data.attnets
-                        || persisted_metadata.syncnets != meta_data.syncnets
-                        || persisted_metadata.custody_group_count != meta_data.custody_group_count
-                    {
-                        meta_data.seq_number += 1;
-                    }
-                    debug!("Loaded metadata from disk");
-                }
-                Err(_) => {
-                    match MetaDataV2::<E>::from_ssz_bytes(&metadata_ssz) {
-                        Ok(persisted_metadata) => {
-                            let persisted_metadata = MetaData::V2(persisted_metadata);
-                            // Increment seq number as the persisted metadata version is updated
-                            meta_data.seq_number = *persisted_metadata.seq_number() + 1;
-                            debug!("Loaded metadata from disk");
-                        }
-                        Err(e) => {
-                            debug!(
-                                error = ?e,
-                                "Metadata from file could not be decoded"
-                            );
-                        }
-                    }
+    if let Ok(bytes) = std::fs::read(network_dir.join(METADATA_FILENAME)) {
+        let persisted = MetaDataV4::<E>::from_ssz_bytes(&bytes)
+            .map(MetaData::V4)
+            .or_else(|_| MetaDataV3::<E>::from_ssz_bytes(&bytes).map(MetaData::V3))
+            .or_else(|_| MetaDataV2::<E>::from_ssz_bytes(&bytes).map(MetaData::V2));
+        match persisted {
+            Ok(persisted) => {
+                *metadata.seq_number_mut() = *persisted.seq_number();
+                if persisted != metadata {
+                    *metadata.seq_number_mut() = metadata.seq_number().saturating_add(1);
                 }
             }
+            Err(e) => debug!(error = ?e, "Metadata from file could not be decoded"),
         }
-    };
+    }
 
-    debug!(seq_num = meta_data.seq_number, "Metadata sequence number");
-    let meta_data = MetaData::V3(meta_data);
-    save_metadata_to_disk(network_dir, meta_data.clone());
-    meta_data
+    debug!(seq_num = *metadata.seq_number(), "Metadata sequence number");
+    save_metadata_to_disk(network_dir, metadata.clone());
+    metadata
 }
 
 /// Creates a whitelist topic filter that covers all possible topics using the given set of

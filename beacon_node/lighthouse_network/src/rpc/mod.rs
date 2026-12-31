@@ -19,7 +19,9 @@ use tracing::{debug, trace};
 use types::{EthSpec, ForkContext};
 
 pub(crate) use handler::{HandlerErr, HandlerEvent};
-pub(crate) use methods::{MetaData, MetaDataV2, MetaDataV3, Ping, RpcResponse, RpcSuccessResponse};
+pub(crate) use methods::{
+    MetaData, MetaDataV2, MetaDataV3, MetaDataV4, Ping, RpcResponse, RpcSuccessResponse,
+};
 pub use protocol::RequestType;
 
 use self::config::{InboundRateLimiterConfig, OutboundRateLimiterConfig};

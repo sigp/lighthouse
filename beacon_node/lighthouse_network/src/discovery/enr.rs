@@ -161,6 +161,7 @@ pub fn build_or_load_enr<E: EthSpec>(
     custody_group_count: u64,
     next_fork_digest: [u8; 4],
     spec: &ChainSpec,
+    fork: types::ForkName,
 ) -> Result<Enr, String> {
     // Build the local ENR.
     // Note: Discovery should update the ENR record's IP to the external IP as seen by the
@@ -175,8 +176,44 @@ pub fn build_or_load_enr<E: EthSpec>(
         spec,
     )?;
 
+    if fork.izar_enabled() {
+        set_izar_subnets::<E>(&mut local_enr, &enr_key)?;
+    }
     use_or_load_enr(&enr_key, &mut local_enr, config)?;
     Ok(local_enr)
+}
+
+pub(crate) fn izar_attnet_bitfield<E: EthSpec>() -> BitVector<E::SubnetBitfieldLength> {
+    let mut attnets = BitVector::new();
+    attnets
+        .set(0, true)
+        .expect("attnets must contain subnet zero");
+    attnets
+}
+
+/// Update the subnet fields before publishing the Izar ENR.
+pub(crate) fn set_izar_subnets<E: EthSpec>(enr: &mut Enr, key: &CombinedKey) -> Result<(), String> {
+    let attnets = izar_attnet_bitfield::<E>();
+    let mut updated = enr.clone();
+    if updated.attestation_bitfield::<E>() != Ok(attnets.clone()) {
+        updated
+            .insert::<Bytes>(
+                ATTESTATION_BITFIELD_ENR_KEY,
+                &attnets.as_ssz_bytes().into(),
+                key,
+            )
+            .map_err(|e| format!("update Izar attnets: {e:?}"))?;
+    }
+    if updated
+        .get_decodable::<Bytes>(SYNC_COMMITTEE_BITFIELD_ENR_KEY)
+        .is_some()
+    {
+        updated
+            .remove_key(SYNC_COMMITTEE_BITFIELD_ENR_KEY, key)
+            .map_err(|e| format!("remove Izar syncnets: {e:?}"))?;
+    }
+    *enr = updated;
+    Ok(())
 }
 
 /// Builds a lighthouse ENR given a `NetworkConfig`.
@@ -379,6 +416,26 @@ mod test {
         let enr_fork_id = EnrForkId::default();
         let enr = build_enr::<E>(&enr_key, &config, &enr_fork_id, cgc, TEST_NFD, spec).unwrap();
         (enr, enr_key)
+    }
+
+    #[test]
+    fn izar_enr_subnets() {
+        let spec = make_fulu_spec();
+        let (mut enr, key) =
+            build_enr_with_config(NetworkConfig::default(), spec.custody_requirement, &spec);
+        assert!(enr.sync_committee_bitfield::<E>().is_ok());
+        let seq = enr.seq();
+
+        set_izar_subnets::<E>(&mut enr, &key).unwrap();
+        let attnets = enr.attestation_bitfield::<E>().unwrap();
+        assert_eq!(attnets.num_set_bits(), 1);
+        assert!(attnets.get(0).unwrap());
+        assert!(enr.sync_committee_bitfield::<E>().is_err());
+        assert!(enr.seq() > seq);
+
+        let seq_at_fork = enr.seq();
+        set_izar_subnets::<E>(&mut enr, &key).unwrap();
+        assert_eq!(enr.seq(), seq_at_fork);
     }
 
     #[test]
