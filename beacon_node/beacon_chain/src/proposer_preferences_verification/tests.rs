@@ -71,7 +71,7 @@ impl TestContext {
         // Build a signed block with the correct state root for the snapshot.
         let mut genesis_block = BeaconBlock::empty(&spec);
         *genesis_block.state_root_mut() = genesis_state_root;
-        let signed_block = SignedBeaconBlock::from_block(genesis_block, Signature::empty());
+        let signed_block = SignedBeaconBlock::with_empty_signature(genesis_block);
 
         let _ = store
             .init_anchor_info(Hash256::ZERO, Slot::new(0), Slot::new(0), false)

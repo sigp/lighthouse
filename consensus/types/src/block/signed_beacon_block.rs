@@ -219,6 +219,11 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> SignedBeaconBlock<E, Payload> 
         }
     }
 
+    /// Create a new `SignedBeaconBlock` with an empty signature, for a block that is not signed.
+    pub fn with_empty_signature(block: BeaconBlock<E, Payload>) -> Self {
+        Self::from_block(block, Signature::empty())
+    }
+
     /// Deconstruct the `SignedBeaconBlock` into a `BeaconBlock` and `Signature`.
     ///
     /// This is necessary to get a `&BeaconBlock` from a `SignedBeaconBlock` because
@@ -764,20 +769,16 @@ mod test {
         type E = Spec;
 
         let spec = &ForkName::Bellatrix.make_genesis_spec(E::default_spec());
-        let sig = Signature::empty();
         let blocks = vec![
-            SignedBeaconBlock::<E>::from_block(
-                BeaconBlock::Base(BeaconBlockBase::empty(spec)),
-                sig.clone(),
-            ),
-            SignedBeaconBlock::from_block(
-                BeaconBlock::Altair(BeaconBlockAltair::empty(spec)),
-                sig.clone(),
-            ),
-            SignedBeaconBlock::from_block(
-                BeaconBlock::Bellatrix(BeaconBlockBellatrix::empty(spec)),
-                sig,
-            ),
+            SignedBeaconBlock::<E>::with_empty_signature(BeaconBlock::Base(
+                BeaconBlockBase::empty(spec),
+            )),
+            SignedBeaconBlock::with_empty_signature(BeaconBlock::Altair(BeaconBlockAltair::empty(
+                spec,
+            ))),
+            SignedBeaconBlock::with_empty_signature(BeaconBlock::Bellatrix(
+                BeaconBlockBellatrix::empty(spec),
+            )),
         ];
 
         for block in blocks {
@@ -822,45 +823,37 @@ mod test {
         type E = Spec;
 
         let spec = &spec_with_all_forks_enabled::<E>();
-        let sig = Signature::empty();
         let blocks = vec![
-            SignedBeaconBlock::<E>::from_block(
-                BeaconBlock::Base(BeaconBlockBase::empty(spec)),
-                sig.clone(),
-            ),
-            SignedBeaconBlock::from_block(
-                BeaconBlock::Altair(BeaconBlockAltair::empty(spec)),
-                sig.clone(),
-            ),
-            SignedBeaconBlock::from_block(
-                BeaconBlock::Bellatrix(BeaconBlockBellatrix::empty(spec)),
-                sig.clone(),
-            ),
-            SignedBeaconBlock::from_block(
-                BeaconBlock::Capella(BeaconBlockCapella::empty(spec)),
-                sig.clone(),
-            ),
-            SignedBeaconBlock::from_block(
-                BeaconBlock::Deneb(BeaconBlockDeneb::empty(spec)),
-                sig.clone(),
-            ),
-            SignedBeaconBlock::from_block(
-                BeaconBlock::Electra(BeaconBlockElectra::empty(spec)),
-                sig.clone(),
-            ),
-            SignedBeaconBlock::from_block(
-                BeaconBlock::Fulu(BeaconBlockFulu::empty(spec)),
-                sig.clone(),
-            ),
-            SignedBeaconBlock::from_block(
-                BeaconBlock::Gloas(BeaconBlockGloas::empty(spec)),
-                sig.clone(),
-            ),
-            SignedBeaconBlock::from_block(
-                BeaconBlock::Heze(BeaconBlockHeze::empty(spec)),
-                sig.clone(),
-            ),
-            SignedBeaconBlock::from_block(BeaconBlock::Izar(BeaconBlockIzar::empty(spec)), sig),
+            SignedBeaconBlock::<E>::with_empty_signature(BeaconBlock::Base(
+                BeaconBlockBase::empty(spec),
+            )),
+            SignedBeaconBlock::with_empty_signature(BeaconBlock::Altair(BeaconBlockAltair::empty(
+                spec,
+            ))),
+            SignedBeaconBlock::with_empty_signature(BeaconBlock::Bellatrix(
+                BeaconBlockBellatrix::empty(spec),
+            )),
+            SignedBeaconBlock::with_empty_signature(BeaconBlock::Capella(
+                BeaconBlockCapella::empty(spec),
+            )),
+            SignedBeaconBlock::with_empty_signature(BeaconBlock::Deneb(BeaconBlockDeneb::empty(
+                spec,
+            ))),
+            SignedBeaconBlock::with_empty_signature(BeaconBlock::Electra(
+                BeaconBlockElectra::empty(spec),
+            )),
+            SignedBeaconBlock::with_empty_signature(BeaconBlock::Fulu(BeaconBlockFulu::empty(
+                spec,
+            ))),
+            SignedBeaconBlock::with_empty_signature(BeaconBlock::Gloas(BeaconBlockGloas::empty(
+                spec,
+            ))),
+            SignedBeaconBlock::with_empty_signature(BeaconBlock::Heze(BeaconBlockHeze::empty(
+                spec,
+            ))),
+            SignedBeaconBlock::with_empty_signature(BeaconBlock::Izar(BeaconBlockIzar::empty(
+                spec,
+            ))),
         ];
 
         for block in blocks {
