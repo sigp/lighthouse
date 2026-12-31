@@ -103,7 +103,14 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> SyncCommitteeService<S
             .altair_fork_epoch
             .and_then(|fork_epoch| {
                 let current_epoch = self.slot_clock.now()?.epoch(S::E::slots_per_epoch());
-                Some(current_epoch >= fork_epoch)
+                Some(
+                    current_epoch >= fork_epoch
+                        && !self
+                            .duties_service
+                            .spec
+                            .fork_name_at_epoch(current_epoch)
+                            .izar_enabled(),
+                )
             })
             .unwrap_or(false)
     }

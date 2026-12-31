@@ -78,6 +78,7 @@ tree_hash = { workspace = true }
 tree_hash_derive = { workspace = true }
 typenum = { workspace = true }
 types = { workspace = true }
+xmss = { workspace = true }
 zstd = { workspace = true }
 
 [dev-dependencies]

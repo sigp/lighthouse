@@ -93,6 +93,15 @@ pub fn custom_server_error(msg: String) -> warp::reject::Rejection {
 }
 
 #[derive(Debug)]
+pub struct ServiceUnavailable(pub String);
+
+impl Reject for ServiceUnavailable {}
+
+pub fn service_unavailable(msg: String) -> warp::reject::Rejection {
+    warp::reject::custom(ServiceUnavailable(msg))
+}
+
+#[derive(Debug)]
 pub struct BroadcastWithoutImport(pub String);
 
 impl Reject for BroadcastWithoutImport {}
@@ -208,6 +217,9 @@ pub async fn handle_rejection(err: warp::Rejection) -> Result<impl warp::Reply, 
     } else if let Some(e) = err.find::<crate::reject::ObjectInvalid>() {
         code = StatusCode::BAD_REQUEST;
         message = format!("BAD_REQUEST: Invalid object: {}", e.0);
+    } else if let Some(e) = err.find::<ServiceUnavailable>() {
+        code = StatusCode::SERVICE_UNAVAILABLE;
+        message = e.0.clone();
     } else if let Some(e) = err.find::<crate::reject::NotSynced>() {
         code = StatusCode::SERVICE_UNAVAILABLE;
         message = format!("SERVICE_UNAVAILABLE: beacon node is syncing: {}", e.0);

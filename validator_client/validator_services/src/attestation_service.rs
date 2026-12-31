@@ -253,6 +253,15 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
     ) -> Result<(), String> {
         let slot = self.slot_clock.now().ok_or("Failed to read slot clock")?;
 
+        if self
+            .duties_service
+            .spec
+            .fork_name_at_slot::<S::E>(slot)
+            .izar_enabled()
+        {
+            return Ok(());
+        }
+
         // Create and publish an `Attestation` for all validators only once
         // as the committee_index is not included in AttestationData post-Electra
         let attestation_duties: Vec<_> = self.duties_service.attesters(slot).into_iter().collect();

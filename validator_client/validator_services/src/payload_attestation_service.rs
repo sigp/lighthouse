@@ -264,7 +264,11 @@ where
             return None;
         }
 
-        Some(attestation_slot)
+        (!self
+            .chain_spec
+            .fork_name_at_slot::<S::E>(attestation_slot)
+            .izar_enabled())
+        .then_some(attestation_slot)
     }
 
     /// Produce the payload attestation data for the trigger's slot, returned alongside the

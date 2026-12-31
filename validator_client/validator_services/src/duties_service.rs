@@ -633,6 +633,14 @@ pub fn start_update_service<S: ValidatorStore + 'static, T: SlotClock + 'static>
             loop {
                 // Run this poll before the wait, this should hopefully download all the indices
                 // before the block/attestation tasks need them.
+                if duties_service.slot_clock.now().is_some_and(|slot| {
+                    duties_service
+                        .spec
+                        .fork_name_at_slot::<S::E>(slot)
+                        .izar_enabled()
+                }) {
+                    break;
+                }
                 poll_validator_indices(&duties_service).await;
 
                 if let Some(duration) = duties_service.slot_clock.duration_to_next_slot() {
@@ -663,6 +671,14 @@ pub fn start_update_service<S: ValidatorStore + 'static, T: SlotClock + 'static>
                     continue;
                 }
 
+                if duties_service.slot_clock.now().is_some_and(|slot| {
+                    duties_service
+                        .spec
+                        .fork_name_at_slot::<S::E>(slot)
+                        .izar_enabled()
+                }) {
+                    break;
+                }
                 if let Err(e) = poll_beacon_proposers(&duties_service, &mut block_service_tx).await
                 {
                     error!(
@@ -696,6 +712,14 @@ pub fn start_update_service<S: ValidatorStore + 'static, T: SlotClock + 'static>
                     continue;
                 }
 
+                if duties_service.slot_clock.now().is_some_and(|slot| {
+                    duties_service
+                        .spec
+                        .fork_name_at_slot::<S::E>(slot)
+                        .izar_enabled()
+                }) {
+                    break;
+                }
                 if let Err(e) = poll_beacon_attesters(&duties_service).await {
                     error!(
                         error = ?e,
@@ -712,6 +736,14 @@ pub fn start_update_service<S: ValidatorStore + 'static, T: SlotClock + 'static>
     core_duties_service.executor.spawn(
         async move {
             loop {
+                if duties_service.slot_clock.now().is_some_and(|slot| {
+                    duties_service
+                        .spec
+                        .fork_name_at_slot::<S::E>(slot)
+                        .izar_enabled()
+                }) {
+                    break;
+                }
                 if let Err(e) = poll_sync_committee_duties(&duties_service).await {
                     error!(
                         error = ?e,
@@ -750,6 +782,14 @@ pub fn start_update_service<S: ValidatorStore + 'static, T: SlotClock + 'static>
                         continue;
                     };
 
+                    if duties_service.slot_clock.now().is_some_and(|slot| {
+                        duties_service
+                            .spec
+                            .fork_name_at_slot::<S::E>(slot)
+                            .izar_enabled()
+                    }) {
+                        break;
+                    }
                     let current_epoch = current_slot.epoch(S::E::slots_per_epoch());
                     let Some(gloas_fork_epoch) = duties_service.spec.gloas_fork_epoch else {
                         // Gloas fork epoch not configured, should not reach here

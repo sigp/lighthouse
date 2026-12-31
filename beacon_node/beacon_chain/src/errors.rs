@@ -100,6 +100,7 @@ pub enum BeaconChainError {
     ValidatorPubkeyCacheError(String),
     ValidatorIndexUnknown(usize),
     ValidatorPubkeyUnknown(PublicKeyBytes),
+    XmssValidatorPubkeyUnknown(xmss::XmssPublicKey),
     OpPoolError(OpPoolError),
     NaiveAggregationError(NaiveAggregationError),
     ObservedAttestationsError(ObservedAttestationsError),

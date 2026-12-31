@@ -17,6 +17,7 @@ mod caches;
 mod custody;
 mod database;
 mod debug_fork_choice;
+mod izar_duties;
 mod light_client;
 mod metrics;
 mod peer;

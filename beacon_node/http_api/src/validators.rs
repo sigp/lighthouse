@@ -40,9 +40,8 @@ pub fn get_beacon_state_validators<T: BeaconChainTypes>(
                         // filter by validator id(s) if provided
                         .filter(|(index, (validator, _))| {
                             ids_filter_set.as_ref().is_none_or(|ids_set| {
-                                validator.pubkey_bls().is_ok_and(|pubkey| {
-                                    ids_set.contains(&ValidatorId::PublicKey(*pubkey))
-                                }) || ids_set.contains(&ValidatorId::Index(*index as u64))
+                                ids_set.contains(&ValidatorId::from(validator.pubkey()))
+                                    || ids_set.contains(&ValidatorId::Index(*index as u64))
                             })
                         })
                         // filter by status(es) if provided and map the result
@@ -110,9 +109,8 @@ pub fn get_beacon_state_validator_balances<T: BeaconChainTypes>(
                         // filter by validator id(s) if provided
                         .filter(|(index, (validator, _))| {
                             ids_filter_set.as_ref().is_none_or(|ids_set| {
-                                validator.pubkey_bls().is_ok_and(|pubkey| {
-                                    ids_set.contains(&ValidatorId::PublicKey(*pubkey))
-                                }) || ids_set.contains(&ValidatorId::Index(*index as u64))
+                                ids_set.contains(&ValidatorId::from(validator.pubkey()))
+                                    || ids_set.contains(&ValidatorId::Index(*index as u64))
                             })
                         })
                         .map(|(index, (_, balance))| ValidatorBalanceData {
@@ -163,9 +161,8 @@ pub fn get_beacon_state_validator_identities<T: BeaconChainTypes>(
                         // filter by validator id(s) if provided
                         .filter(|(index, validator)| {
                             ids_filter_set.as_ref().is_none_or(|ids_set| {
-                                validator.pubkey_bls().is_ok_and(|pubkey| {
-                                    ids_set.contains(&ValidatorId::PublicKey(*pubkey))
-                                }) || ids_set.contains(&ValidatorId::Index(*index as u64))
+                                ids_set.contains(&ValidatorId::from(validator.pubkey()))
+                                    || ids_set.contains(&ValidatorId::Index(*index as u64))
                             })
                         })
                         .filter_map(|(index, validator)| {

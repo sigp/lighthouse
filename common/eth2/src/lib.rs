@@ -2887,6 +2887,23 @@ impl BeaconNodeHttpClient {
             .await
     }
 
+    pub async fn get_validator_duties_proposer_v2_by_fork(
+        &self,
+        epoch: Epoch,
+    ) -> Result<DutiesResponse<Vec<ProposerData<ValidatorPubkey>>>, Error> {
+        let mut path = self.eth_path(V2)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("validator")
+            .push("duties")
+            .push("proposer")
+            .push(&epoch.to_string());
+
+        self.get_with_timeout(path, self.timeouts.proposer_duties)
+            .await
+    }
+
     /// `GET v2/validator/blocks/{slot}`
     pub async fn get_validator_blocks<E: EthSpec>(
         &self,
@@ -4102,6 +4119,28 @@ impl BeaconNodeHttpClient {
         .await
     }
 
+    pub async fn post_validator_duties_attester_by_fork(
+        &self,
+        epoch: Epoch,
+        indices: &[u64],
+    ) -> Result<DutiesResponse<Vec<AttesterData<ValidatorPubkey>>>, Error> {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("validator")
+            .push("duties")
+            .push("attester")
+            .push(&epoch.to_string());
+
+        self.post_with_timeout_and_response(
+            path,
+            &ValidatorIndexDataRef(indices),
+            self.timeouts.attester_duties,
+        )
+        .await
+    }
+
     /// `POST v1/validator/aggregate_and_proofs`
     pub async fn post_validator_aggregate_and_proof_v1<E: EthSpec>(
         &self,
@@ -4302,6 +4341,28 @@ impl BeaconNodeHttpClient {
         epoch: Epoch,
         indices: &[u64],
     ) -> Result<DutiesResponse<Vec<PtcDuty>>, Error> {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("validator")
+            .push("duties")
+            .push("ptc")
+            .push(&epoch.to_string());
+
+        self.post_with_timeout_and_response(
+            path,
+            &ValidatorIndexDataRef(indices),
+            self.timeouts.ptc_duties,
+        )
+        .await
+    }
+
+    pub async fn post_validator_duties_ptc_by_fork(
+        &self,
+        epoch: Epoch,
+        indices: &[u64],
+    ) -> Result<DutiesResponse<Vec<PtcDuty<ValidatorPubkey>>>, Error> {
         let mut path = self.eth_path(V1)?;
 
         path.path_segments_mut()

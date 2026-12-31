@@ -74,14 +74,22 @@ pub fn validator_inclusion_data<T: BeaconChainTypes>(
     let validator_index = match validator_id {
         ValidatorId::Index(index) => *index as usize,
         ValidatorId::PublicKey(pubkey) => {
-            if let Some(index) = state
+            let Some(index) = state
                 .get_validator_index(pubkey)
                 .map_err(warp_utils::reject::beacon_state_error)?
-            {
-                index
-            } else {
+            else {
                 return Ok(None);
-            }
+            };
+            index
+        }
+        ValidatorId::XmssPublicKey(pubkey) => {
+            let Some(index) = state
+                .get_xmss_validator_index(pubkey)
+                .map_err(warp_utils::reject::beacon_state_error)?
+            else {
+                return Ok(None);
+            };
+            index
         }
     };
 

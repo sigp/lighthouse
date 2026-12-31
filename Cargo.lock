@@ -1495,6 +1495,7 @@ dependencies = [
  "tree_hash_derive",
  "typenum",
  "types",
+ "xmss",
  "zstd",
 ]
 
@@ -3598,6 +3599,7 @@ dependencies = [
  "fork_choice",
  "futures",
  "futures-util",
+ "hex",
  "libp2p",
  "lighthouse_version",
  "mediatype",
@@ -3612,6 +3614,7 @@ dependencies = [
  "superstruct",
  "tokio",
  "types",
+ "xmss",
  "zeroize",
 ]
 
@@ -10878,6 +10881,7 @@ version = "0.4.2"
 source = "git+https://github.com/macladson/warp?rev=6f5f21beab6a240e59470caaab56afd46d46b709#6f5f21beab6a240e59470caaab56afd46d46b709"
 dependencies = [
  "bytes",
+ "futures-channel",
  "futures-util",
  "headers",
  "http",

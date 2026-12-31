@@ -25,7 +25,7 @@ enum DependentRootSelection {
 }
 
 /// The struct that is returned to the requesting HTTP client.
-type ApiDuties = api_types::DutiesResponse<Vec<api_types::ProposerData>>;
+type ApiDuties = api_types::DutiesResponse<Vec<api_types::ProposerData<types::ValidatorPubkey>>>;
 
 /// Handles a request from the HTTP API for v1 proposer duties.
 ///
@@ -77,6 +77,46 @@ fn proposer_duties_internal<T: BeaconChainTypes>(
             })?
             .epoch(T::EthSpec::slots_per_epoch())
     };
+
+    if chain.spec.fork_name_at_epoch(request_epoch).izar_enabled()
+        && request_epoch <= tolerant_current_epoch + 1
+    {
+        let duties = crate::izar_duties::duty_state(chain, request_epoch)?;
+        let indices = duties
+            .state
+            .get_beacon_proposer_indices(request_epoch, &chain.spec)
+            .map_err(warp_utils::reject::beacon_state_error)?;
+        let root = match root_selection {
+            DependentRootSelection::Legacy => duties
+                .state
+                .legacy_proposer_shuffling_decision_root_at_epoch(request_epoch, duties.block_root),
+            DependentRootSelection::True => duties.state.proposer_shuffling_decision_root_at_epoch(
+                request_epoch,
+                duties.block_root,
+                &chain.spec,
+            ),
+        }
+        .map_err(warp_utils::reject::beacon_state_error)?;
+
+        let start = request_epoch.start_slot(T::EthSpec::slots_per_epoch());
+        let data = indices
+            .into_iter()
+            .enumerate()
+            .map(|(offset, index)| {
+                let pubkey = duties
+                    .state
+                    .get_validator_record(index)
+                    .map_err(warp_utils::reject::beacon_state_error)?
+                    .pubkey();
+                Ok(api_types::ProposerData {
+                    pubkey,
+                    validator_index: index as u64,
+                    slot: start + Slot::from(offset),
+                })
+            })
+            .collect::<Result<Vec<_>, warp::reject::Rejection>>()?;
+        return Ok(duties.response(root, data));
+    }
 
     if request_epoch == current_epoch || request_epoch == tolerant_current_epoch {
         // If we could consider ourselves in the `request_epoch` when allowing for clock disparity
@@ -325,7 +365,7 @@ fn convert_to_api_response<T: BeaconChainTypes>(
             let slot = epoch.start_slot(T::EthSpec::slots_per_epoch()) + Slot::from(i);
 
             Some(api_types::ProposerData {
-                pubkey: *index_to_pubkey_map.get(&validator_index)?,
+                pubkey: (*index_to_pubkey_map.get(&validator_index)?).into(),
                 validator_index: validator_index as u64,
                 slot,
             })

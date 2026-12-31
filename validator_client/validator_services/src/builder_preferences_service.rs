@@ -202,7 +202,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BuilderPreferencesServ
                 self.inner.chain_spec.fork_name_at_epoch(current_epoch + 1),
             ),
         ] {
-            if !fork_name.gloas_enabled() {
+            if !fork_name.gloas_enabled() || fork_name.izar_enabled() {
                 continue;
             }
 

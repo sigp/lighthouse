@@ -368,6 +368,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 ValidatorId::PublicKey(pubkey) => state
                     .get_validator_index(&pubkey)?
                     .ok_or(BeaconChainError::ValidatorPubkeyUnknown(pubkey)),
+                ValidatorId::XmssPublicKey(pubkey) => state
+                    .get_xmss_validator_index(&pubkey)?
+                    .ok_or(BeaconChainError::XmssValidatorPubkeyUnknown(pubkey)),
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(indices)

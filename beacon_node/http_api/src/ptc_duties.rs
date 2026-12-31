@@ -10,7 +10,7 @@ use state_processing::builder_deposits_cache::OnboardBuildersCache;
 use state_processing::state_advance::partial_state_advance;
 use types::{AttestationShufflingId, BeaconState, ChainSpec, Epoch, EthSpec, Hash256};
 
-type ApiDuties = api_types::DutiesResponse<Vec<PtcDuty>>;
+type ApiDuties = api_types::DutiesResponse<Vec<PtcDuty<types::ValidatorPubkey>>>;
 
 pub fn ptc_duties<T: BeaconChainTypes>(
     request_epoch: Epoch,
@@ -54,6 +54,44 @@ pub fn ptc_duties<T: BeaconChainTypes>(
     let is_within_clock_tolerance = request_epoch == current_epoch
         || request_epoch == current_epoch + 1
         || request_epoch == tolerant_current_epoch + 1;
+
+    if chain.spec.fork_name_at_epoch(request_epoch).izar_enabled()
+        && (is_within_clock_tolerance || request_epoch < current_epoch)
+    {
+        let duties = crate::izar_duties::duty_state(chain, request_epoch)?;
+        let relative_epoch = duties.relative_epoch(request_epoch)?;
+        let root = duties
+            .state
+            .attester_shuffling_decision_root(duties.block_root, relative_epoch)
+            .map_err(warp_utils::reject::beacon_state_error)?;
+        let requests = request_indices
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>();
+        let mut data = Vec::new();
+        for slot in request_epoch.slot_iter(T::EthSpec::slots_per_epoch()) {
+            let ptc = duties
+                .state
+                .get_ptc(slot, &chain.spec)
+                .map_err(warp_utils::reject::beacon_state_error)?;
+            let mut added = std::collections::HashSet::new();
+            for index in ptc.0 {
+                if requests.contains(&(index as u64)) && added.insert(index) {
+                    let pubkey = duties
+                        .state
+                        .get_validator_record(index)
+                        .map_err(warp_utils::reject::beacon_state_error)?
+                        .pubkey();
+                    data.push(PtcDuty {
+                        pubkey,
+                        validator_index: index as u64,
+                        slot,
+                    });
+                }
+            }
+        }
+        return Ok(duties.response(root, data));
+    }
 
     if is_within_clock_tolerance {
         let (cached_head, execution_status) = chain
@@ -292,6 +330,14 @@ fn convert_to_api_response(
     Ok(api_types::DutiesResponse {
         dependent_root,
         execution_optimistic: Some(execution_optimistic),
-        data: duties.into_iter().flatten().collect(),
+        data: duties
+            .into_iter()
+            .flatten()
+            .map(|duty| PtcDuty {
+                pubkey: duty.pubkey.into(),
+                validator_index: duty.validator_index,
+                slot: duty.slot,
+            })
+            .collect(),
     })
 }

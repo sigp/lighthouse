@@ -1206,6 +1206,14 @@ impl<E: EthSpec> BeaconState<E> {
         Ok(self.pubkey_cache().get(pubkey))
     }
 
+    pub fn get_xmss_validator_index(
+        &mut self,
+        pubkey: &xmss::XmssPublicKey,
+    ) -> Result<Option<usize>, BeaconStateError> {
+        self.update_pubkey_cache()?;
+        Ok(self.pubkey_cache().get_xmss(pubkey))
+    }
+
     /// The epoch corresponding to `self.slot()`.
     pub fn current_epoch(&self) -> Epoch {
         self.slot().epoch(E::slots_per_epoch())

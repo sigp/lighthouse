@@ -9,7 +9,7 @@ use crate::{
     EXECUTION_PAYLOAD_BLINDED_HEADER, EXECUTION_PAYLOAD_INCLUDED_HEADER,
     EXECUTION_PAYLOAD_VALUE_HEADER, Error as ServerError,
 };
-use bls::{PublicKeyBytes, SecretKey, Signature, SignatureBytes};
+use bls::{PublicKeyBytes, SecretKey, Signature};
 use context_deserialize::{ContextDeserialize, context_deserialize};
 #[cfg(feature = "network")]
 use enr::{CombinedKey, Enr};
@@ -261,6 +261,7 @@ pub struct FinalityCheckpointsData {
 #[serde(try_from = "std::borrow::Cow<str>")]
 pub enum ValidatorId {
     PublicKey(PublicKeyBytes),
+    XmssPublicKey(xmss::XmssPublicKey),
     Index(u64),
 }
 
@@ -277,9 +278,9 @@ impl FromStr for ValidatorId {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         if s.starts_with("0x") {
-            PublicKeyBytes::from_str(s)
-                .map(ValidatorId::PublicKey)
-                .map_err(|e| format!("{} cannot be parsed as a public key: {}", s, e))
+            s.parse::<ValidatorPubkey>()
+                .map(Self::from)
+                .map_err(|e| format!("{s} cannot be parsed as a public key: {e}"))
         } else {
             u64::from_str(s)
                 .map(ValidatorId::Index)
@@ -292,7 +293,17 @@ impl fmt::Display for ValidatorId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ValidatorId::PublicKey(pubkey) => write!(f, "{:?}", pubkey),
+            ValidatorId::XmssPublicKey(pubkey) => write!(f, "{pubkey}"),
             ValidatorId::Index(index) => write!(f, "{}", index),
+        }
+    }
+}
+
+impl From<ValidatorPubkey> for ValidatorId {
+    fn from(pubkey: ValidatorPubkey) -> Self {
+        match pubkey {
+            ValidatorPubkey::Bls(pubkey) => Self::PublicKey(pubkey),
+            ValidatorPubkey::Xmss(pubkey) => Self::XmssPublicKey(pubkey),
         }
     }
 }
@@ -861,8 +872,8 @@ pub struct ValidatorIndexDataRef<'a>(
 );
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AttesterData {
-    pub pubkey: PublicKeyBytes,
+pub struct AttesterData<K = PublicKeyBytes> {
+    pub pubkey: K,
     #[serde(with = "serde_utils::quoted_u64")]
     pub validator_index: u64,
     #[serde(with = "serde_utils::quoted_u64")]
@@ -876,7 +887,7 @@ pub struct AttesterData {
     pub slot: Slot,
 }
 
-impl AttesterData {
+impl<K> AttesterData<K> {
     pub fn match_attestation_data<E: EthSpec>(
         &self,
         attestation_data: &AttestationData,
@@ -892,8 +903,8 @@ impl AttesterData {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProposerData {
-    pub pubkey: PublicKeyBytes,
+pub struct ProposerData<K = PublicKeyBytes> {
+    pub pubkey: K,
     #[serde(with = "serde_utils::quoted_u64")]
     pub validator_index: u64,
     pub slot: Slot,
@@ -907,8 +918,8 @@ pub enum GraffitiPolicy {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PtcDuty {
-    pub pubkey: PublicKeyBytes,
+pub struct PtcDuty<K = PublicKeyBytes> {
+    pub pubkey: K,
     #[serde(with = "serde_utils::quoted_u64")]
     pub validator_index: u64,
     pub slot: Slot,
@@ -916,7 +927,7 @@ pub struct PtcDuty {
 
 #[derive(Clone, Deserialize)]
 pub struct ValidatorBlocksQuery {
-    pub randao_reveal: SignatureBytes,
+    pub randao_reveal: String,
     pub graffiti: Option<Graffiti>,
     pub skip_randao_verification: SkipRandaoVerification,
     pub include_payload: Option<bool>,

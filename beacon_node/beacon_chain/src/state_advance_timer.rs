@@ -20,7 +20,9 @@ use crate::{
     shuffling_cache::{CachedPTCs, CachedShuffling},
 };
 use slot_clock::SlotClock;
-use state_processing::{GloasVerificationContext, per_slot_processing};
+use state_processing::{
+    AllCaches, GloasVerificationContext, per_slot_processing, state_advance::complete_state_advance,
+};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -453,6 +455,32 @@ fn advance_head<T: BeaconChainTypes>(beacon_chain: &Arc<BeaconChain<T>>) -> Resu
     // case is we end up with a finalized state stored, that will get pruned the next time pruning
     // runs.
     beacon_chain.store.put_state(&advanced_state_root, &state)?;
+
+    // At F-1, prepare duties against this exact head before any duty request. The cached
+    // state is indexed by the original block root, so an F-1 reorg selects a new snapshot.
+    if let Some(fork_epoch) = beacon_chain.spec.izar_fork_epoch
+        && current_slot.epoch(T::EthSpec::slots_per_epoch()) + 1 == fork_epoch
+        && let fork_slot = fork_epoch.start_slot(T::EthSpec::slots_per_epoch())
+        && state.slot() < fork_slot
+        && !beacon_chain
+            .store
+            .get_advanced_hot_state_from_cache(head_block_root, fork_slot)
+            .is_some_and(|(_, state)| state.slot() == fork_slot)
+    {
+        complete_state_advance(
+            &mut state,
+            Some(advanced_state_root),
+            fork_slot,
+            beacon_chain.builder_onboarding_cache.as_deref(),
+            &beacon_chain.spec,
+        )
+        .map_err(BeaconChainError::from)?;
+        state
+            .build_all_caches(&beacon_chain.spec)
+            .map_err(BeaconChainError::from)?;
+        let fork_state_root = state.update_tree_hash_cache()?;
+        beacon_chain.store.put_state(&fork_state_root, &state)?;
+    }
 
     debug!(
         ?head_block_root,

@@ -25,6 +25,7 @@ ethereum_ssz_derive = { workspace = true }
 fork_choice = { workspace = true }
 futures = { workspace = true, optional = true }
 futures-util = { version = "0.3.8", optional = true }
+hex = { workspace = true }
 libp2p = { workspace = true, optional = true }
 lighthouse_version = { workspace = true }
 mediatype = "0.19.13"
@@ -38,6 +39,7 @@ serde_json = { workspace = true }
 ssz_types = { workspace = true }
 superstruct = { workspace = true }
 types = { workspace = true }
+xmss = { workspace = true }
 zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]

@@ -6,10 +6,13 @@ use eth2::types::{self as api_types};
 use slot_clock::SlotClock;
 use state_processing::builder_deposits_cache::OnboardBuildersCache;
 use state_processing::state_advance::partial_state_advance;
-use types::{AttestationDuty, BeaconState, ChainSpec, Epoch, EthSpec, Hash256, RelativeEpoch};
+use types::{
+    AttestationDuty, BeaconState, ChainSpec, Epoch, EthSpec, Hash256, RelativeEpoch,
+    ValidatorPubkey,
+};
 
 /// The struct that is returned to the requesting HTTP client.
-type ApiDuties = api_types::DutiesResponse<Vec<api_types::AttesterData>>;
+type ApiDuties = api_types::DutiesResponse<Vec<api_types::AttesterData<ValidatorPubkey>>>;
 
 /// Handles a request from the HTTP API for attester duties.
 pub fn attester_duties<T: BeaconChainTypes>(
@@ -41,6 +44,45 @@ pub fn attester_duties<T: BeaconChainTypes>(
             })?
             .epoch(T::EthSpec::slots_per_epoch())
     };
+
+    if chain.spec.fork_name_at_epoch(request_epoch).izar_enabled()
+        && request_epoch <= tolerant_current_epoch + 1
+    {
+        let mut duty_state = crate::izar_duties::duty_state(chain, request_epoch)?;
+        let relative_epoch = duty_state.relative_epoch(request_epoch)?;
+        duty_state
+            .state
+            .build_committee_cache(relative_epoch, &chain.spec)
+            .map_err(warp_utils::reject::beacon_state_error)?;
+        let dependent_root = duty_state
+            .state
+            .attester_shuffling_decision_root(duty_state.block_root, relative_epoch)
+            .map_err(warp_utils::reject::beacon_state_error)?;
+        let mut data = Vec::new();
+        for &index in request_indices {
+            if let Some(duty) = duty_state
+                .state
+                .get_attestation_duties(index as usize, relative_epoch)
+                .map_err(warp_utils::reject::beacon_state_error)?
+            {
+                let pubkey = duty_state
+                    .state
+                    .get_validator_record(index as usize)
+                    .map_err(warp_utils::reject::beacon_state_error)?
+                    .pubkey();
+                data.push(api_types::AttesterData {
+                    pubkey,
+                    validator_index: index,
+                    committees_at_slot: duty.committees_at_slot,
+                    committee_index: duty.index,
+                    committee_length: duty.committee_len as u64,
+                    validator_committee_index: duty.committee_position as u64,
+                    slot: duty.slot,
+                });
+            }
+        }
+        return Ok(duty_state.response(dependent_root, data));
+    }
 
     if request_epoch == current_epoch
         || request_epoch == current_epoch + 1
@@ -234,7 +276,7 @@ fn convert_to_api_response<T: BeaconChainTypes>(
         .filter_map(|(duty_opt, &validator_index)| {
             let duty = duty_opt?;
             Some(api_types::AttesterData {
-                pubkey: *index_to_pubkey_map.get(&(validator_index as usize))?,
+                pubkey: (*index_to_pubkey_map.get(&(validator_index as usize))?).into(),
                 validator_index,
                 committees_at_slot: duty.committees_at_slot,
                 committee_index: duty.index,
