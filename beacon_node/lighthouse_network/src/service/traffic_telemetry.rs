@@ -249,11 +249,13 @@ mod tests {
         assert_eq!(CATEGORIES[OTHER_CL_GOSSIP], "other_cl_gossip");
     }
 
-    /// Mainnet as configured: Fulu is the last scheduled fork, so there are data-column topics
-    /// and no separately gossiped envelope.
+    /// A network whose last scheduled fork is Fulu has no separate envelope topic.
     #[test]
-    fn mainnet_allowlist_has_data_columns_and_no_envelope() {
-        let spec = ChainSpec::mainnet();
+    fn fulu_allowlist_has_data_columns_and_no_envelope() {
+        let mut spec = ChainSpec::mainnet();
+        spec.gloas_fork_epoch = None;
+        spec.heze_fork_epoch = None;
+        spec.izar_fork_epoch = None;
         assert!(spec.is_fulu_scheduled() && !spec.is_gloas_scheduled());
         let categories = categories(&spec);
         assert!(categories.windows(2).all(|pair| pair[0].0 < pair[1].0));

@@ -79,6 +79,7 @@ fn block_disposition(error: Option<&BlockError>, has_root: bool) -> (&'static st
         | BlockError::PerBlockProcessingError(_)
         | BlockError::NonLinearParentRoots
         | BlockError::BlockIsNotLaterThanParent { .. }
+        | BlockError::AttesterSlashingsDisabled
         | BlockError::InvalidSignature(_)
         | BlockError::WeakSubjectivityConflict
         | BlockError::InconsistentFork(_)
@@ -127,7 +128,8 @@ fn envelope_disposition(error: Option<&EnvelopeError>) -> (&'static str, &'stati
         EnvelopeError::EnvelopeAlreadySeen { .. } => ("ignored", "duplicate"),
         EnvelopeError::PriorToFinalization { .. }
         | EnvelopeError::UnknownBlockEnvelopeRejected { .. } => ("ignored", "other"),
-        EnvelopeError::BadSignature
+        EnvelopeError::InconsistentFork(_)
+        | EnvelopeError::BadSignature
         | EnvelopeError::BuilderIndexMismatch { .. }
         | EnvelopeError::SlotMismatch { .. }
         | EnvelopeError::ForkMismatch

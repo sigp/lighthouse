@@ -102,12 +102,12 @@ pub fn context(
     );
     let packing = hook(
         !context.validator && context.izar_scheduled,
-        "BN produce_block_on_state_izar, including its blocking workers and final construction result. Packing brackets the ordinary vote packer, including the pool read lock wait; acquiring that lock fixes the input snapshot. The inputs include the separately prepared attester-slashing reservation and ordinary limit. Assessed candidates have passed participation, committee and signature checks before group, orbit or total caps; assessed scope ends at the native cutoff. Final selected counts exclude discarded groups. Requests lost before a native proposer index is known cannot form a row. The standard Beacon API exposes no exact VC duty reference.",
+        "BN Izar construction after selecting the parent. Packing spans the ordinary vote packer and pool lock acquisition. The pool lock fixes the input snapshot. Eligibility covers candidates examined against the selected state, subject to native caps. Attester slashings have a separate list and reserve no ordinary signature slots. An included local envelope exposes the candidate root.",
         "This process does not construct Orbit blocks.",
     );
     let verification = hook(
         !context.validator && context.izar_scheduled,
-        "BN ordinary XMSS positions in live single-block and range signature verification. Count positions at the existing worker check and preserve short-circuit failures. This verifier has no valid-result cache. Mixed signature work and multi-block batches have no isolated interval. Gossip CL processing is linked when it owns the same attempt; the range path has no CL gossip attempt.",
+        "BN live and range block verification. Each ordinary XMSS verification is counted at the check of its indexed attestation. A known invalid signature stops the scan. Times bracket ordinary attestation processing for that block. The verifier does not cache ordinary signatures. Gossip attempts link to CL processing when available.",
         "This process does not verify received Orbit blocks.",
     );
     json!({
@@ -559,6 +559,7 @@ pub(crate) mod test_support {
                 proposal.recorder.point(),
                 true,
                 PackingCounts {
+                    slashing_reservation: Some(2),
                     eligible_core: 225,
                     eligible_orbit: 32,
                     selected_core: 224,
