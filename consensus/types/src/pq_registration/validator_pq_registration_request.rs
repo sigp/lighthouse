@@ -18,6 +18,7 @@ pub struct ValidatorPqRegistrationRequest {
     pub source_address: Address,
     pub validator_pubkey: PublicKeyBytes,
     pub pq_data: Bytes80,
+    #[serde(with = "serde_utils::quoted_u16")]
     pub sweep_threshold: u16,
 }
 
@@ -37,8 +38,32 @@ impl ValidatorPqRegistrationRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tree_hash::TreeHash as _;
 
     ssz_and_tree_hash_tests!(ValidatorPqRegistrationRequest);
+
+    #[test]
+    fn quoted_sweep_threshold() {
+        let request = ValidatorPqRegistrationRequest {
+            source_address: Address::ZERO,
+            validator_pubkey: PublicKeyBytes::empty(),
+            pq_data: Bytes80::ZERO,
+            sweep_threshold: 2048,
+        };
+
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(value["sweep_threshold"], "2048");
+        let decoded: ValidatorPqRegistrationRequest = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, request);
+
+        let mut expected_ssz = vec![0; 150];
+        expected_ssz[149] = 8;
+        assert_eq!(decoded.as_ssz_bytes(), expected_ssz);
+        assert_eq!(
+            hex::encode(decoded.tree_hash_root()),
+            "190ae514e0e704cc5455f76861bdceeee2664838112146139df7ed7856d25882"
+        );
+    }
 
     #[test]
     fn ssz_size() {
