@@ -2,6 +2,7 @@ use crate::{ProductionValidatorClient, ValidatorStore};
 use beacon_node_fallback::{ApiTopic, BeaconNodeFallback};
 use builder_store::BuilderStore;
 use doppelganger_service::DoppelgangerService;
+use eth_telemetry::orbit::{Duty, DutyOutcome, DutyScheduler};
 use eth2::{
     BeaconNodeHttpClient,
     types::{
@@ -80,6 +81,7 @@ struct IzarService<E: EthSpec> {
     graffiti: Option<Graffiti>,
     graffiti_policy: Option<GraffitiPolicy>,
     preferences: tokio::sync::Mutex<HashMap<(Slot, Hash256, ValidatorPubkey), PendingPreference>>,
+    scheduled: parking_lot::Mutex<HashMap<(Slot, ValidatorPubkey, u64), Arc<Duty>>>,
     indices: Arc<IndexCache>,
     safety: Option<Arc<DoppelgangerService<ValidatorPubkey>>>,
 }
@@ -114,6 +116,7 @@ pub fn start<E: EthSpec>(client: &ProductionValidatorClient<E>) -> Result<(), St
         graffiti: client.config.graffiti,
         graffiti_policy: client.config.graffiti_policy,
         preferences: tokio::sync::Mutex::default(),
+        scheduled: parking_lot::Mutex::default(),
         indices,
         safety,
     });
@@ -124,6 +127,7 @@ pub fn start<E: EthSpec>(client: &ProductionValidatorClient<E>) -> Result<(), St
     let duty_executor = executor.clone();
     executor.spawn(
         async move {
+            let _scheduler = DutyScheduler::start();
             let fork_slot = fork_epoch.start_slot(E::slots_per_epoch());
             let mut last_slot = None;
             loop {
@@ -218,8 +222,10 @@ impl<E: EthSpec> IzarService<E> {
     async fn proposer_duties(
         &self,
         epoch: Epoch,
+        keys: &[ValidatorPubkey],
     ) -> Result<DutiesResponse<Vec<ProposerData<ValidatorPubkey>>>, String> {
-        self.beacon_nodes
+        let response = self
+            .beacon_nodes
             .first_success(|node| async move {
                 let response = node
                     .get_validator_duties_proposer_v2_by_fork(epoch)
@@ -231,7 +237,48 @@ impl<E: EthSpec> IzarService<E> {
                 Ok(response)
             })
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        if eth_telemetry::orbit_global().is_some()
+            && let Some(now) = self.clock.now()
+        {
+            let mut scheduled = self.scheduled.lock();
+            scheduled.retain(|&(slot, key, index), duty| {
+                if slot < now {
+                    if !duty.started()
+                        && let Some(deadline) = self.clock.start_of(slot.saturating_add(1u64))
+                    {
+                        duty.finish(DutyOutcome::Missed(deadline));
+                    }
+                    return false;
+                }
+                if slot.epoch(E::slots_per_epoch()) == epoch
+                    && !duty.started()
+                    && !response
+                        .data
+                        .iter()
+                        .any(|d| d.slot == slot && d.pubkey == key && d.validator_index == index)
+                {
+                    duty.finish(DutyOutcome::Cancelled("other"));
+                    return false;
+                }
+                true
+            });
+            for d in response.data.iter().filter(|d| {
+                d.slot >= now && d.slot != self.spec.genesis_slot && keys.contains(&d.pubkey)
+            }) {
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    scheduled.entry((d.slot, d.pubkey, d.validator_index))
+                    && let Some(duty) = Duty::schedule(
+                        d.slot.as_u64(),
+                        d.validator_index,
+                        self.clock.start_of(d.slot),
+                    )
+                {
+                    entry.insert(duty);
+                }
+            }
+        }
+        Ok(response)
     }
 
     async fn publish_preferences(&self, slot: Slot, keys: &[ValidatorPubkey]) {
@@ -244,7 +291,7 @@ impl<E: EthSpec> IzarService<E> {
             if self.spec.izar_fork_epoch == Some(epoch) && epoch != 0 {
                 continue;
             }
-            let Ok(response) = self.proposer_duties(epoch).await else {
+            let Ok(response) = self.proposer_duties(epoch, keys).await else {
                 continue;
             };
             let dependent_root = response.dependent_root;
@@ -380,7 +427,7 @@ impl<E: EthSpec> IzarService<E> {
             return Ok(());
         }
         let epoch = slot.epoch(E::slots_per_epoch());
-        let response = self.proposer_duties(epoch).await?;
+        let response = self.proposer_duties(epoch, keys).await?;
         let Some(duty) = response.data.into_iter().find(|duty| duty.slot == slot) else {
             return Ok(());
         };
@@ -391,9 +438,26 @@ impl<E: EthSpec> IzarService<E> {
         else {
             return Ok(());
         };
+        let observation = if eth_telemetry::orbit_global().is_some() {
+            self.scheduled
+                .lock()
+                .get(&(slot, duty.pubkey, duty.validator_index))
+                .cloned()
+        } else {
+            None
+        };
+        let observation = observation.as_deref();
+        if let Some(duty) = observation {
+            duty.start();
+        }
         let proof = self
             .store
             .prove_izar_randao(*pubkey, slot)
+            .inspect_err(|_| {
+                if let Some(duty) = observation {
+                    duty.finish(DutyOutcome::Failed("signing"));
+                }
+            })
             .map_err(|error| format!("{error:?}"))?;
         let preparation = self
             .store
@@ -431,6 +495,9 @@ impl<E: EthSpec> IzarService<E> {
                     {
                         debug!(%slot, ?error, "Izar proposer preparation failed");
                     }
+                    if let Some(duty) = observation {
+                        duty.requested();
+                    }
                     let result = node
                         .post_validator_blocks_izar::<E>(
                             slot,
@@ -446,8 +513,18 @@ impl<E: EthSpec> IzarService<E> {
                 }
             })
             .await
+            .inspect_err(|_| {
+                if let Some(duty) = observation {
+                    duty.finish(DutyOutcome::Failed("construction"));
+                }
+            })
             .map_err(|error| error.to_string())?;
         if self.clock.now() != Some(slot) {
+            if let (Some(duty), Some(deadline)) =
+                (observation, self.clock.start_of(slot.saturating_add(1u64)))
+            {
+                duty.finish(DutyOutcome::Missed(deadline));
+            }
             return Err("proposal slot elapsed during block production".into());
         }
 
@@ -465,20 +542,43 @@ impl<E: EthSpec> IzarService<E> {
         let signed = self
             .store
             .sign_izar_proposal(*pubkey, block, slot)
+            .inspect_err(|_| {
+                if let Some(duty) = observation {
+                    duty.finish(DutyOutcome::Failed("signing"));
+                }
+            })
             .map_err(|error| format!("{error:?}"))?;
+        if let Some(duty) = observation {
+            duty.signed_output_produced();
+            if let Some((envelope, _, _)) = &envelope {
+                duty.signed(format!("{:#x}", envelope.beacon_block_root()));
+            }
+        }
         let block = Arc::new(PublishBlockRequest::Block(Arc::new(signed)));
         self.proposer_nodes
             .request_proposers_first(|node| {
                 let block = block.clone();
                 let builder = metadata.builder_url.as_deref();
                 async move {
+                    if let Some(duty) = observation {
+                        duty.submitted();
+                    }
                     node.post_beacon_blocks_v2_ssz(&block, None, builder)
                         .await
                         .map(|_| ())
                 }
             })
             .await
+            .inspect_err(|_| {
+                if let Some(duty) = observation {
+                    duty.finish(DutyOutcome::Unresolved("interrupted"));
+                }
+            })
             .map_err(|error| error.to_string())?;
+        if let Some(duty) = observation {
+            // An HTTP acceptance cannot establish whole-object GossipSub publication in the BN.
+            duty.finish(DutyOutcome::Unresolved("interrupted"));
+        }
 
         if let Some((envelope, kzg_proofs, blobs)) = envelope {
             let signed_execution_payload_envelope = self
