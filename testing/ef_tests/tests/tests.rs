@@ -42,6 +42,11 @@ fn operations_exit() {
 }
 
 #[test]
+fn operations_izar_randao() {
+    OperationsHandler::<Spec, IzarRandao<Spec>>::default().run();
+}
+
+#[test]
 fn operations_proposer_slashing() {
     OperationsHandler::<Spec, ProposerSlashingBase>::default().run();
 }

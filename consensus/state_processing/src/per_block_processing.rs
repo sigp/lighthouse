@@ -335,6 +335,10 @@ pub fn process_randao<E: EthSpec, Payload: AbstractExecPayload<E>>(
     ctxt: &mut ConsensusContext<E>,
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
+    if state.fork_name_unchecked().izar_enabled() {
+        return process_izar_randao(state, block.body().randao_reveal_izar()?, spec);
+    }
+
     if verify_signatures.is_true() {
         // Verify RANDAO reveal signature.
         let proposer_index = ctxt.get_proposer_index(state, spec)?;
@@ -354,6 +358,34 @@ pub fn process_randao<E: EthSpec, Payload: AbstractExecPayload<E>>(
     // Update the current epoch RANDAO mix.
     state.update_randao_mix(state.current_epoch(), block.body().randao_reveal()?)?;
 
+    Ok(())
+}
+
+/// Verify the Izar proposer reveal for the state slot and mix its secret into the epoch RANDAO.
+pub fn process_izar_randao<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    proof: &types::xmss_ext::VrfProof,
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    let slot = state.slot();
+    let proposer = state.get_beacon_proposer_index(slot, spec)?;
+    let root = state.get_validator_record(proposer)?.vrf_root()?;
+    let proof: lean_vrf::VrfProof = std::array::from_fn(|index| proof[index].0);
+    block_verify!(
+        lean_vrf::verify_vrf_proof(&root.0, slot.as_u64(), &proof),
+        BlockProcessingError::RandaoSignatureInvalid
+    );
+
+    let epoch = state.current_epoch();
+    let previous_mix = state.get_randao_mix(epoch)?;
+    let mut input = [0; 76];
+    let (mix, remainder) = input.split_at_mut(32);
+    let (secret, domain) = remainder.split_at_mut(40);
+    mix.copy_from_slice(previous_mix.as_slice());
+    secret.copy_from_slice(&proof[0]);
+    domain.copy_from_slice(&spec.get_domain_constant(Domain::Randao).to_le_bytes());
+    let updated_mix = Hash256::from_slice(&ethereum_hashing::hash(&input));
+    state.set_randao_mix(epoch, updated_mix)?;
     Ok(())
 }
 

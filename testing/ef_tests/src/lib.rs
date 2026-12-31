@@ -1,7 +1,7 @@
 pub use case_result::CaseResult;
 pub use cases::{
     BuilderPendingPayments, Case, EffectiveBalanceUpdates, Eth1DataReset, ExecutionPayloadBidBlock,
-    FeatureName, HistoricalRootsUpdate, HistoricalSummariesUpdate, InactivityUpdates,
+    FeatureName, HistoricalRootsUpdate, HistoricalSummariesUpdate, InactivityUpdates, IzarRandao,
     JustificationAndFinalization, ParentExecutionPayloadBlock, ParticipationFlagUpdates,
     ParticipationRecordUpdates, PendingBalanceDeposits, PendingConsolidations,
     PendingDepositsChurn, ProposerLookahead, PtcWindow, RandaoMixesReset, RegistryUpdates,

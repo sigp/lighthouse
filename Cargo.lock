@@ -9436,6 +9436,7 @@ dependencies = [
  "int_to_bytes",
  "integer-sqrt",
  "itertools 0.14.0",
+ "lean_vrf",
  "lru",
  "merkle_proof",
  "metrics",

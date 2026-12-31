@@ -21,6 +21,7 @@ use state_processing::{
         VerifyBlockRoot, VerifySignatures,
         errors::BlockProcessingError,
         process_block_header, process_execution_payload, process_execution_payload_bid,
+        process_izar_randao,
         process_operations::{
             altair_deneb, base, gloas, process_attester_slashings,
             process_bls_to_execution_changes, process_deposits, process_exits,
@@ -76,6 +77,38 @@ pub struct ExecutionPayloadBidBlock<E: EthSpec> {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ParentExecutionPayloadBlock<E: EthSpec> {
     block: BeaconBlock<E>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IzarRandao<E: EthSpec>(types::BeaconBlockBodyIzar<E>);
+
+impl<E: EthSpec> Operation<E> for IzarRandao<E> {
+    type Error = BlockProcessingError;
+
+    fn handler_name() -> String {
+        "randao".into()
+    }
+
+    fn filename() -> String {
+        "body.ssz_snappy".into()
+    }
+
+    fn is_enabled_for_fork(fork_name: ForkName) -> bool {
+        fork_name == ForkName::Izar
+    }
+
+    fn decode(path: &Path, _: ForkName, _: &ChainSpec) -> Result<Self, Error> {
+        Ok(Self(ssz_decode_file(path)?))
+    }
+
+    fn apply_to(
+        &self,
+        state: &mut BeaconState<E>,
+        spec: &ChainSpec,
+        _: &Operations<E, Self>,
+    ) -> Result<(), Self::Error> {
+        process_izar_randao(state, &self.0.randao_reveal, spec)
+    }
 }
 
 #[derive(Debug, Clone)]

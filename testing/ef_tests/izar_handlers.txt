@@ -1,6 +1,7 @@
 # Enabled Izar handlers, one runner/handler path per line.
 # The access audit reports each available handler omitted here as pending.
 fork/fork
+operations/randao
 ssz_static/AggregationBits
 ssz_static/Attestation
 ssz_static/AttestationData
