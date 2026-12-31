@@ -8,6 +8,7 @@ use signature_sets::{
     block_proposal_signature_set, execution_payload_bid_signature_set,
     get_builder_pubkey_from_state, get_pubkey_from_state, randao_signature_set,
 };
+use ssz_types::ProgressiveVariableList;
 use std::borrow::Cow;
 use tree_hash::TreeHash;
 use typenum::Unsigned;
@@ -581,11 +582,28 @@ pub fn process_parent_execution_payload<E: EthSpec, Payload: AbstractExecPayload
         return Ok(());
     }
 
-    let requests_root = match requests {
+    let parent_fork = spec.fork_name_at_slot::<E>(parent_bid.slot);
+    let requests_root = parent_execution_requests_root(requests, parent_fork)?;
+
+    // Parent was FULL -- verify the bid commitment and apply the payload.
+    block_verify!(
+        requests_root == parent_bid.execution_requests_root,
+        BlockProcessingError::ExecutionRequestsRootMismatch {
+            expected: parent_bid.execution_requests_root,
+            found: requests_root,
+        }
+    );
+
+    apply_parent_execution_payload(state, requests, spec)
+}
+
+fn parent_execution_requests_root<E: EthSpec>(
+    requests: ExecutionRequestsRef<'_, E>,
+    parent_fork: ForkName,
+) -> Result<Hash256, BlockProcessingError> {
+    let root = match requests {
         // [New in Heze:EIP8483]
-        ExecutionRequestsRef::Heze(requests)
-            if !spec.fork_name_at_slot::<E>(parent_bid.slot).heze_enabled() =>
-        {
+        ExecutionRequestsRef::Heze(requests) if !parent_fork.heze_enabled() => {
             // Parent was FULL before the fork -- its bid commits to the Gloas type
             block_verify!(
                 requests.validator_pq_registrations.is_empty()
@@ -601,22 +619,74 @@ pub fn process_parent_execution_payload<E: EthSpec, Payload: AbstractExecPayload
             }
             .tree_hash_root()
         }
+        // A full pre-Izar parent commits to the same request bytes in the Heze container.
+        ExecutionRequestsRef::Izar(requests) if !parent_fork.izar_enabled() => {
+            block_verify!(
+                requests.validator_deposits.is_empty() && requests.builder_deposits.is_empty(),
+                BlockProcessingError::PreForkParentPqDepositRequests
+            );
+            ExecutionRequestsHeze::<E> {
+                deposits: requests.deposits.clone(),
+                withdrawals: requests.withdrawals.clone(),
+                consolidations: requests.consolidations.clone(),
+                builder_deposits: ProgressiveVariableList::new(
+                    requests.legacy_builder_deposits.to_vec(),
+                )?,
+                builder_exits: requests.builder_exits.clone(),
+                validator_pq_registrations: requests.validator_pq_registrations.clone(),
+                builder_pq_registrations: requests.builder_pq_registrations.clone(),
+            }
+            .tree_hash_root()
+        }
         ExecutionRequestsRef::Electra(_)
         | ExecutionRequestsRef::Gloas(_)
         | ExecutionRequestsRef::Heze(_)
         | ExecutionRequestsRef::Izar(_) => requests.tree_hash_root(),
     };
+    Ok(root)
+}
 
-    // Parent was FULL -- verify the bid commitment and apply the payload
-    block_verify!(
-        requests_root == parent_bid.execution_requests_root,
-        BlockProcessingError::ExecutionRequestsRootMismatch {
-            expected: parent_bid.execution_requests_root,
-            found: requests_root,
-        }
-    );
+#[cfg(test)]
+mod parent_requests_root_tests {
+    use super::*;
 
-    apply_parent_execution_payload(state, requests, spec)
+    #[test]
+    fn izar_child_commits_to_its_parent_request_schema() {
+        let heze = ExecutionRequestsHeze::<Spec> {
+            builder_deposits: ProgressiveVariableList::new(vec![BuilderDepositRequest {
+                pubkey: bls::PublicKeyBytes::empty(),
+                withdrawal_credentials: Hash256::repeat_byte(1),
+                amount: 32_000_000_000,
+                signature: bls::SignatureBytes::empty(),
+            }])
+            .unwrap(),
+            ..Default::default()
+        };
+        let heze_root = heze.tree_hash_root();
+        let mut izar = ExecutionRequestsIzar::<Spec>::try_from(heze).unwrap();
+        assert_eq!(
+            parent_execution_requests_root(ExecutionRequestsRef::Izar(&izar), ForkName::Heze),
+            Ok(heze_root)
+        );
+        assert_ne!(izar.tree_hash_root(), heze_root);
+
+        izar.validator_deposits = ProgressiveVariableList::new(vec![ValidatorDepositRequest {
+            pubkey: xmss::XmssPublicKey::empty(),
+            vrf_root: Bytes40::ZERO,
+            execution_address: Address::ZERO,
+            max_effective_balance: 32_000_000_000,
+            amount: 32_000_000_000,
+        }])
+        .unwrap();
+        assert_eq!(
+            parent_execution_requests_root(ExecutionRequestsRef::Izar(&izar), ForkName::Heze),
+            Err(BlockProcessingError::PreForkParentPqDepositRequests)
+        );
+        assert_eq!(
+            parent_execution_requests_root(ExecutionRequestsRef::Izar(&izar), ForkName::Izar),
+            Ok(izar.tree_hash_root())
+        );
+    }
 }
 
 /// Apply the parent execution payload's deferred effects to the state.

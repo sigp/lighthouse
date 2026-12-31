@@ -123,6 +123,8 @@ pub enum BlockProcessingError {
     NonEmptyParentExecutionRequests,
     /// Parent was full before Heze but PQ registration requests were provided
     PreForkParentPqRegistrationRequests,
+    /// Parent was full before Izar but PQ deposit requests were provided.
+    PreForkParentPqDepositRequests,
 }
 
 impl From<BeaconStateError> for BlockProcessingError {
