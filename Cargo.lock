@@ -6137,6 +6137,7 @@ dependencies = [
  "either",
  "enr",
  "eth2",
+ "eth_telemetry",
  "ethereum_ssz",
  "ethereum_ssz_derive",
  "fixed_bytes",
@@ -6159,6 +6160,7 @@ dependencies = [
  "rand 0.9.5",
  "regex",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "smallvec",
  "snap",
@@ -6171,9 +6173,11 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "tree_hash",
  "typenum",
  "types",
  "unsigned-varint",
+ "xmss",
 ]
 
 [[package]]
@@ -6777,6 +6781,7 @@ dependencies = [
  "enr",
  "eth2",
  "eth2_network_config",
+ "eth_telemetry",
  "ethereum_ssz",
  "execution_layer",
  "fixed_bytes",

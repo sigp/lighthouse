@@ -15,4 +15,5 @@ pub use network_beacon_processor::{
 };
 pub use service::{
     NetworkMessage, NetworkReceivers, NetworkSenders, NetworkService, ValidatorSubscriptionMessage,
+    observe_api_publication,
 };
