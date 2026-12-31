@@ -1111,14 +1111,14 @@ impl<E> GossipValidationHandler<E> {
         Self::for_forks(handler_name, vec![ForkName::latest_stable()])
     }
 
-    pub fn latest_stable_and_later(handler_name: &'static str) -> Self {
+    pub fn latest_stable_through_heze(handler_name: &'static str) -> Self {
         Self::for_forks(
             handler_name,
             vec![ForkName::latest_stable(), ForkName::Gloas, ForkName::Heze],
         )
     }
 
-    pub fn gloas_and_later(handler_name: &'static str) -> Self {
+    pub fn gloas_and_heze(handler_name: &'static str) -> Self {
         Self::for_forks(handler_name, vec![ForkName::Gloas, ForkName::Heze])
     }
 }
