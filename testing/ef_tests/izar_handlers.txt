@@ -1,0 +1,3 @@
+# Enabled Izar handlers, one runner/handler path per line.
+# The access audit reports each available handler omitted here as pending.
+ssz_static/AttestationData

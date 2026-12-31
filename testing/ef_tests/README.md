@@ -18,6 +18,9 @@ _Note: this may download hundreds of MB of compressed archives from the
 which may expand into several GB of files._
 
 If successful, you should now have the extracted tests in `./consensus-spec-tests`.
+Set `CONSENSUS_SPECS_TEST_SOURCE` to an existing fixture directory to use locally generated
+vectors. It must contain `tests/` and a `.vector-version` file with the selected release tag.
+Use `EF_TEST_FORK=izar` to run Izar tests against a corpus with only that fork.
 
 Run them with:
 

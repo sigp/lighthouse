@@ -9,6 +9,8 @@
 import os
 import re
 import sys
+from collections import defaultdict
+from pathlib import Path
 
 # First argument should the path to a file which contains a list of accessed file names.
 accessed_files_filename = sys.argv[1]
@@ -20,6 +22,7 @@ tests_dir_filename = sys.argv[2]
 # following regular expressions, we will assume they are to be ignored (i.e., we are purposefully
 # *not* running the spec tests).
 excluded_paths = [
+    r'^\.vector-version$',
     # Eth1Block and PowBlock
     #
     # Intentionally omitted, as per https://github.com/sigp/lighthouse/issues/1835
@@ -52,8 +55,6 @@ excluded_paths = [
     # Heze light client types are not implemented
     "tests/.*/heze/ssz_static/LightClient.*/.*",
     "tests/.*/heze/light_client/.*",
-    # Izar fork is not implemented
-    "tests/.*/izar/.*",
     # Every case has a config.yaml since v1.7.0-beta.5, only some handlers apply it.
     "tests/.*/config\\.yaml",
     # Ignore MatrixEntry SSZ tests for now.
@@ -108,8 +109,12 @@ excluded_paths = [
     "tests/.*/(fulu|gloas|heze)/networking/gossip_data_column_sidecar/.*/gossip_data_column_sidecar__(reject_block_failed_validation|reject_parent_failed_validation|reject_non_ancestor_finalized_checkpoint)/.*",
 ]
 
-# Extra arguments are ignored paths. Useful for skipping another preset's vectors.
-excluded_paths += sys.argv[3:]
+# Extra arguments select files outside the scope of this run, e.g. another preset.
+out_of_scope = sys.argv[3:]
+izar_handlers = {
+    line for line in Path(__file__).with_name('izar_handlers.txt').read_text().splitlines()
+    if line and not line.startswith('#')
+}
 
 
 def normalize_path(path):
@@ -125,12 +130,26 @@ for line in open(accessed_files_filename, 'r').readlines():
 missed = set()
 accessed_files = 0
 excluded_files = 0
+izar_cases = defaultdict(set)
+pending_izar_cases = defaultdict(set)
 
 # Iterate all files in the tests directory, ensure that all files were either accessed
 # or intentionally missed.
-for root, dirs, files in os.walk(tests_dir_filename):
+for root, dirs, files in os.walk(tests_dir_filename, followlinks=True):
     for name in files:
         name = normalize_path(os.path.join(root, name))
+        if any(re.match(pattern, name) for pattern in out_of_scope):
+            continue
+        parts = name.split('/')
+        if len(parts) >= 8 and parts[0] == 'tests' and parts[2] == 'izar':
+            handler = '/'.join(parts[3:5])
+            handler_path = '/'.join(parts[:5])
+            case_path = '/'.join(parts[:7])
+            if handler not in izar_handlers:
+                pending_izar_cases[handler_path].add(case_path)
+                continue
+            if name in passed:
+                izar_cases[handler_path].add(case_path)
         if name not in passed:
             excluded = False
             for excluded_path_regex in excluded_paths:
@@ -146,6 +165,10 @@ for root, dirs, files in os.walk(tests_dir_filename):
             accessed_files += 1
 
 # Exit with an error if there were any files missed.
+for handler_path, cases in sorted(izar_cases.items()):
+    print(f'{handler_path}: {len(cases)} cases accessed')
+for handler_path, cases in sorted(pending_izar_cases.items()):
+    print(f'{handler_path}: {len(cases)} cases pending implementation')
 assert len(missed) == 0, "{} missed files".format(len(missed))
 
 print("Accessed {} files ({} intentionally excluded)".format(

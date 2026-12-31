@@ -310,6 +310,7 @@ test-ef-mainnet: make-ef-tests run-ef-tests-mainnet
 test-ef-minimal: make-ef-tests run-ef-tests-minimal
 
 # Downloads and runs the nightly EF test vectors.
+test-ef-nightly: export CONSENSUS_SPECS_TEST_VERSION = nightly
 test-ef-nightly: make-ef-tests-nightly run-ef-tests
 
 # Runs tests checking interop between Lighthouse and execution clients.

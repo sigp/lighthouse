@@ -8,6 +8,8 @@ use std::marker::PhantomData;
 use std::path::PathBuf;
 use types::{BeaconState, EthSpec, ForkName};
 
+const IZAR_HANDLERS: &str = include_str!("../izar_handlers.txt");
+
 // TODO: run the `ssz_limit` suite. Lighthouse has no decode limit on the outer `Transactions`
 // list or on `AggregationBits` yet. Both cases are still rejected at import or on gossip.
 fn is_skipped_suite(suite: &DirEntry) -> bool {
@@ -50,14 +52,49 @@ pub trait Handler {
     }
 
     fn run(&self) {
+        // Allow a single fork to be exercised against a locally generated corpus.
+        let selected_fork = std::env::var("EF_TEST_FORK").ok().map(|name| {
+            name.parse::<ForkName>()
+                .expect("EF_TEST_FORK is a recognized fork name")
+        });
         for fork_name in ForkName::list_all() {
-            // TODO(izar): remove this skip once the Izar features are implemented.
-            if fork_name == ForkName::Izar {
+            if selected_fork.is_some_and(|selected| selected != fork_name) {
                 continue;
+            }
+            if fork_name == ForkName::Izar {
+                let name = format!("{}/{}", Self::runner_name(), self.handler_name());
+                if !IZAR_HANDLERS.lines().any(|line| line == name) {
+                    continue;
+                }
+                // A caller can explicitly select the pre-Izar corpus for historical tests.
+                if selected_fork.is_none()
+                    && std::env::var("CONSENSUS_SPECS_TEST_VERSION").as_deref() == Ok("v1.7.4")
+                {
+                    continue;
+                }
+                let version_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("consensus-spec-tests/.vector-version");
+                let version = fs::read_to_string(&version_path).unwrap_or_else(|error| {
+                    panic!(
+                        "missing EF corpus version at {}: {error}",
+                        version_path.display()
+                    )
+                });
+                let expected_version = std::env::var("CONSENSUS_SPECS_TEST_VERSION")
+                    .unwrap_or_else(|_| "v1.7.5".to_owned());
+                assert_eq!(
+                    version.trim(),
+                    expected_version,
+                    "EF corpus version mismatch"
+                );
             }
             if !self.disabled_forks().contains(&fork_name) && self.is_enabled_for_fork(fork_name) {
                 self.run_for_fork(fork_name);
             }
+        }
+
+        if selected_fork.is_some() {
+            return;
         }
 
         // Run feature tests for future forks that are not yet added to `ForkName`.
@@ -113,6 +150,24 @@ pub trait Handler {
             .collect();
 
         let results = Cases { test_cases }.test_results(fork_name, Self::rayon_enabled());
+        if fork_name == ForkName::Izar {
+            assert!(
+                !results.is_empty(),
+                "no cases in {}",
+                handler_path.display()
+            );
+            let (failed, skipped_crypto, skipped_known) =
+                crate::results::categorize_results(&results);
+            println!(
+                "{}: {} cases, {} passed, {} failed, {} crypto skips, {} known skips",
+                handler_path.display(),
+                results.len(),
+                results.len() - failed.len() - skipped_crypto.len() - skipped_known.len(),
+                failed.len(),
+                skipped_crypto.len(),
+                skipped_known.len()
+            );
+        }
 
         let name = format!(
             "{}/{}/{}",
