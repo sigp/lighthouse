@@ -70,7 +70,7 @@ use crate::{
 };
 use bls::{PublicKey, PublicKeyBytes};
 use educe::Educe;
-use eth_telemetry::orbit::Verification as OrbitVerification;
+use eth_telemetry::orbit::{Verification as OrbitVerification, VerificationOutcome};
 use eth2::types::{BlockGossip, EventKind};
 use execution_layer::PayloadStatus;
 pub use fork_choice::{AttestationFromBlock, ParentImportStatus, PayloadVerificationStatus};
@@ -756,25 +756,12 @@ pub fn signature_verify_chain_segment<T: BeaconChainTypes>(
             &mut svb.consensus_context,
             stats,
         );
-        if let Err(error) = included {
-            if let Some((observations, stats)) = orbit.as_mut() {
-                for (observation, stats) in observations.iter_mut().zip(stats).take(index + 1) {
-                    finish_orbit_verification(observation.as_mut(), stats, false);
-                }
-            }
-            return Err(error.into());
+        if let Some((observations, stats)) = orbit.as_mut() {
+            finish_orbit_verification(observations[index].as_mut(), &stats[index]);
         }
+        included?;
     }
-    let signature_result = if let Some((observations, stats)) = orbit.as_mut() {
-        let result = signature_verifier.verify();
-        for (observation, stats) in observations.iter_mut().zip(stats) {
-            finish_orbit_verification(observation.as_mut(), stats, result.is_ok());
-        }
-        result
-    } else {
-        signature_verifier.verify()
-    };
-    if signature_result.is_err() {
+    if signature_verifier.verify().is_err() {
         return Err(BlockError::InvalidSignature(InvalidSignature::Unknown));
     }
 
@@ -1364,10 +1351,11 @@ impl<T: BeaconChainTypes> SignatureVerifiedBlock<T> {
             &mut consensus_context,
             stats.as_mut(),
         );
-        let result = included.and_then(|()| signature_verifier.verify());
         if let Some(stats) = &stats {
-            finish_orbit_verification(orbit.as_mut(), stats, result.is_ok());
+            finish_orbit_verification(orbit.as_mut(), stats);
         }
+        included?;
+        let result = signature_verifier.verify();
 
         if result.is_ok() {
             Ok(Self {
@@ -1454,11 +1442,11 @@ impl<T: BeaconChainTypes> SignatureVerifiedBlock<T> {
             stats.as_mut(),
         );
 
-        let result = info_span!("signature_verify")
-            .in_scope(|| included.and_then(|()| signature_verifier.verify()));
         if let Some(stats) = &stats {
-            finish_orbit_verification(orbit.as_deref_mut(), stats, result.is_ok());
+            finish_orbit_verification(orbit.as_deref_mut(), stats);
         }
+        included?;
+        let result = info_span!("signature_verify").in_scope(|| signature_verifier.verify());
         match result {
             Ok(_) => {
                 // gloas blocks are always available.
@@ -2410,17 +2398,19 @@ pub fn get_validator_pubkey_cache<T: BeaconChainTypes>(
 fn finish_orbit_verification(
     observation: Option<&mut OrbitVerification>,
     stats: &OrdinaryXmssStats,
-    valid: bool,
 ) {
     if let Some(observation) = observation {
         observation.set_times(stats.started, stats.finished);
-        observation.close(
-            stats.input,
-            stats.fresh(),
-            stats.invalid(),
-            valid,
-            stats.comparable,
-        );
+        let result = if stats.invalid() {
+            VerificationOutcome::Invalid
+        } else if stats.valid {
+            VerificationOutcome::Valid
+        } else if stats.started.is_some() {
+            VerificationOutcome::Failed
+        } else {
+            VerificationOutcome::NotReached
+        };
+        observation.close(stats.input, stats.fresh(), result);
     }
 }
 

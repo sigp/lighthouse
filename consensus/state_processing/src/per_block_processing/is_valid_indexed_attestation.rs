@@ -82,12 +82,7 @@ pub(super) fn verify_with_observation<E: EthSpec>(
                 let valid = xmss::verify(validator.pubkey_xmss()?, &message, signature);
                 if let Some(stats) = ordinary.as_deref_mut() {
                     stats.fresh += 1;
-                    if !valid {
-                        stats.failed = true;
-                        stats.finished =
-                            Some((std::time::SystemTime::now(), std::time::Instant::now()));
-                        stats.comparable = true;
-                    }
+                    stats.failed |= !valid;
                 }
                 verify!(valid, Invalid::BadSignature);
             }

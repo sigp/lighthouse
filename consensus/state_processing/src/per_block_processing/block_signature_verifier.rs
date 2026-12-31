@@ -94,13 +94,13 @@ where
     sets: ParallelSignatureSets<'a>,
 }
 
-/// Native evidence for one block within the existing short-circuiting XMSS batch.
+/// Ordinary attestation signature checks for a single Izar block.
 #[derive(Default)]
 pub struct OrdinaryXmssStats {
     pub input: Option<usize>,
     pub started: Option<(SystemTime, Instant)>,
     pub finished: Option<(SystemTime, Instant)>,
-    pub comparable: bool,
+    pub valid: bool,
     pub(super) fresh: usize,
     pub(super) failed: bool,
 }
@@ -239,6 +239,9 @@ where
         let body = block.message().body();
         let input_count = super::process_operations::validate_izar_attestation_counts(body)
             .map_err(|_| Error::SignatureInvalid)?;
+        if let Some(stats) = ordinary.as_deref_mut() {
+            stats.input = Some(input_count);
+        }
         super::verify_izar_vrf(
             self.state,
             proposer,
@@ -265,10 +268,9 @@ where
             .map_err(|_| Error::SignatureInvalid)?;
         }
         if let Some(stats) = ordinary.as_deref_mut() {
-            stats.input = Some(input_count);
             stats.started = Some((SystemTime::now(), Instant::now()));
         }
-        for attestation in body.attestations() {
+        let result = body.attestations().try_for_each(|attestation| {
             let indexed = ctxt.get_indexed_attestation(self.state, attestation)?;
             super::is_valid_indexed_attestation::verify_with_observation(
                 self.state,
@@ -277,12 +279,13 @@ where
                 self.spec,
                 ordinary.as_deref_mut(),
             )
-            .map_err(|_| Error::SignatureInvalid)?;
-        }
+            .map_err(|_| Error::SignatureInvalid)
+        });
         if let Some(stats) = ordinary {
             stats.finished = Some((SystemTime::now(), Instant::now()));
-            stats.comparable = true;
+            stats.valid = result.is_ok();
         }
+        result?;
         super::verify_izar_bid_signature(
             self.state,
             body.signed_execution_payload_bid()?,

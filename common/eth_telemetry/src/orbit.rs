@@ -425,6 +425,13 @@ pub struct Verification {
     closed: bool,
 }
 
+pub enum VerificationOutcome {
+    NotReached,
+    Valid,
+    Invalid,
+    Failed,
+}
+
 impl Verification {
     pub fn new(
         slot: u64,
@@ -465,7 +472,7 @@ impl Verification {
     /// The early-block queue holds the decoded block, but the current attempt closes now.
     pub fn defer_for_reprocessing(&mut self) {
         self.deferred();
-        self.close(None, 0, false, false, false);
+        self.close(None, 0, VerificationOutcome::NotReached);
     }
 
     pub fn begin_reprocessing_if_deferred(&mut self) {
@@ -477,35 +484,18 @@ impl Verification {
         }
     }
 
-    pub fn close(
-        &mut self,
-        input: Option<usize>,
-        fresh: usize,
-        invalid: bool,
-        native_valid: bool,
-        comparable: bool,
-    ) {
+    pub fn close(&mut self, input: Option<usize>, fresh: usize, result: VerificationOutcome) {
         self.closed = true;
-        let (outcome, cause, reason, coverage) = if invalid {
-            ("invalid", "resolved", "invalid_signature", "complete")
-        } else if native_valid || input == Some(fresh) {
-            ("valid", "resolved", "none", "complete")
-        } else if fresh == 0 {
-            (
-                "not_reached",
-                "resolved",
-                self.closure_reason,
-                "not_reached",
-            )
-        } else {
-            // The enclosing native batch stopped after an unrelated signature failed. Rayon
-            // has joined all workers, so both counters cover every decision actually reached.
-            ("cancelled", "resolved", "cancelled", "complete")
+        let (outcome, reason, coverage) = match result {
+            VerificationOutcome::NotReached => ("not_reached", self.closure_reason, "not_reached"),
+            VerificationOutcome::Valid => ("valid", "none", "complete"),
+            VerificationOutcome::Invalid => ("invalid", "invalid_signature", "complete"),
+            VerificationOutcome::Failed => ("failed", "other", "complete"),
         };
         let at = self.recorder.point();
         let (started, finished) = if outcome == "not_reached" {
             (missing("not_reached"), missing("not_reached"))
-        } else if !comparable || input == Some(0) {
+        } else if input == Some(0) {
             (missing("not_applicable"), missing("not_applicable"))
         } else {
             (
@@ -516,7 +506,7 @@ impl Verification {
         self.recorder.emit(BLOCK_VERIFICATION, &at, Mode::Production, json!({
             "attempt": self.attempt, "slot": self.slot, "block_root": observed(self.root.as_deref(), "not_exposed"),
             "cl_processing": observed(self.processing.as_ref(), "not_exposed"),
-            "closed": {"at":at,"cause":cause}, "outcome":outcome, "reason":reason,
+            "closed": {"at":at,"cause":"resolved"}, "outcome":outcome, "reason":reason,
             "started":started, "finished":finished, "counts_coverage":coverage,
             "input_signatures":observed(input, "not_exposed"),
             "fresh_verifications":if outcome == "not_reached" {missing("not_reached")} else {json!(fresh)},
@@ -528,7 +518,7 @@ impl Verification {
 impl Drop for Verification {
     fn drop(&mut self) {
         if !self.closed {
-            self.close(None, 0, false, false, false);
+            self.close(None, 0, VerificationOutcome::NotReached);
         }
     }
 }
@@ -580,11 +570,11 @@ pub(crate) mod test_support {
         let started = (SystemTime::now(), Instant::now());
         let finished = (SystemTime::now(), Instant::now());
         verification.set_times(Some(started), Some(finished));
-        verification.close(Some(256), 256, false, true, true);
+        verification.close(Some(256), 256, VerificationOutcome::Valid);
         let mut failed = Verification::new(slot, || Some(root()), None).unwrap();
-        failed.close(Some(256), 15, true, false, false);
+        failed.close(Some(256), 15, VerificationOutcome::Invalid);
         let mut short_circuited = Verification::new(slot, || Some(root()), None).unwrap();
-        short_circuited.close(Some(256), 11, false, false, false);
+        short_circuited.close(Some(256), 11, VerificationOutcome::Failed);
         let mut deferred = Verification::new(slot, || Some(root()), None).unwrap();
         deferred.deferred();
     }
@@ -640,15 +630,14 @@ pub(crate) mod test_support {
             .unwrap();
         assert_eq!(verifier["data"]["cache_hits"], 0);
         assert_eq!(verifier["data"]["fresh_verifications"], 256);
-        let cancelled = records
+        let failed = records
             .iter()
             .find(|record| {
-                record["event_name"] == BLOCK_VERIFICATION
-                    && record["data"]["outcome"] == "cancelled"
+                record["event_name"] == BLOCK_VERIFICATION && record["data"]["outcome"] == "failed"
             })
             .unwrap();
-        assert_eq!(cancelled["data"]["counts_coverage"], "complete");
-        assert_eq!(cancelled["data"]["fresh_verifications"], 11);
-        assert_eq!(cancelled["data"]["cache_hits"], 0);
+        assert_eq!(failed["data"]["counts_coverage"], "complete");
+        assert_eq!(failed["data"]["fresh_verifications"], 11);
+        assert_eq!(failed["data"]["cache_hits"], 0);
     }
 }
