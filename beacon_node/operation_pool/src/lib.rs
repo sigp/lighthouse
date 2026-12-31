@@ -920,6 +920,7 @@ impl<E: EthSpec + Default> PartialEq for OperationPool<E> {
             return true;
         }
         *self.attestations.read() == *other.attestations.read()
+            && *self.izar_attestations.read() == *other.izar_attestations.read()
             && *self.sync_contributions.read() == *other.sync_contributions.read()
             && *self.attester_slashings.read() == *other.attester_slashings.read()
             && *self.proposer_slashings.read() == *other.proposer_slashings.read()

@@ -11,7 +11,7 @@ use types::{
     EthSpec, SingleAttestationIzar, Slot,
 };
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct IzarAttestationPool {
     by_slot: BTreeMap<Slot, Vec<SingleAttestationIzar>>,
 }

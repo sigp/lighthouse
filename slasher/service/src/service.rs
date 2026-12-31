@@ -48,7 +48,12 @@ impl<T: BeaconChainTypes> SlasherService<T> {
             .clone()
             .ok_or("No slasher is configured")?;
 
-        info!(broadcast = slasher.config().broadcast, "Starting slasher");
+        info!(
+            broadcast = slasher.config().broadcast,
+            history_epochs = slasher.config().history_length,
+            maximum_db_size_mb = slasher.config().max_db_size_mbs,
+            "Starting slasher"
+        );
 
         // Buffer just a single message in the channel. If the receiver is still processing, we
         // don't need to burden them with more work (we can wait).

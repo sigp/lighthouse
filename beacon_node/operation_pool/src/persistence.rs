@@ -311,7 +311,7 @@ impl<E: EthSpec> StoreItem for PersistedOperationPoolV20<E> {
     }
 }
 
-/// Deserialization for `PersistedOperationPool` defaults to `PersistedOperationPool::V12`.
+/// Decode the current operation pool and the previously stored V20 representation.
 impl<E: EthSpec> StoreItem for PersistedOperationPool<E> {
     fn db_column() -> DBColumn {
         DBColumn::OpPool
@@ -326,5 +326,35 @@ impl<E: EthSpec> StoreItem for PersistedOperationPool<E> {
             .map(Self::V29)
             .or_else(|_| PersistedOperationPoolV20::from_ssz_bytes(bytes).map(Self::V20))
             .map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn izar_singles_survive_loading_the_operation_pool() {
+        type E = MinimalEthSpec;
+
+        let pool = OperationPool::<E>::new();
+        let old = PersistedOperationPool::from_operation_pool(&pool);
+        let decoded = PersistedOperationPool::<E>::from_store_bytes(&old.as_store_bytes()).unwrap();
+        assert!(matches!(decoded, PersistedOperationPool::V20(_)));
+        assert_eq!(decoded.into_operation_pool().unwrap(), pool);
+
+        let signed = types::test_utils::test_arbitrary_instance::<SingleAttestationIzar>();
+        let mut next = signed.clone();
+        next.data.slot += 1;
+        pool.insert_izar_attestation(signed.clone());
+        pool.insert_izar_attestation(next.clone());
+        let persisted = PersistedOperationPool::from_operation_pool(&pool);
+        let decoded =
+            PersistedOperationPool::<E>::from_store_bytes(&persisted.as_store_bytes()).unwrap();
+        let PersistedOperationPool::V29(inner) = &decoded else {
+            panic!("Izar attestations must use the current format");
+        };
+        assert_eq!(inner.izar_attestations, vec![next, signed]);
+        assert_eq!(decoded.into_operation_pool().unwrap(), pool);
     }
 }

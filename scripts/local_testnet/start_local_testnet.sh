@@ -60,6 +60,11 @@ if ! command -v yq &> /dev/null; then
     echo "yq not found. Please install yq and try again."
 fi
 
+if [ "$(yq eval '.network_params.izar_fork_epoch != null' "$NETWORK_PARAMS_FILE")" = true ]; then
+  yq eval '(.participants[] | select(.cl_type == "lighthouse") | .cl_extra_params) |= ((. // []) + ["--slasher"] | unique)' -i "$NETWORK_PARAMS_FILE"
+  echo "Izar slasher enabled with the default 4096-epoch history. Check the configured slasher DB size before launch."
+fi
+
 if [ "$BUILDER_PROPOSALS" = true ]; then
   yq eval '.participants[0].vc_extra_params = ["--builder-proposals"]' -i $NETWORK_PARAMS_FILE
   echo "--builder-proposals VC flag added to network_params.yaml"
