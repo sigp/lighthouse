@@ -193,7 +193,7 @@ impl<E: EthSpec> ServerSentEventHandler<E> {
                 .execution_payload_bid_tx
                 .send(kind)
                 .map(|count| log_count("execution payload bid", count)),
-            EventKind::ProposerPreferences(_) => self
+            EventKind::ProposerPreferences(_) | EventKind::ProposerPreferencesIzar(_) => self
                 .proposer_preferences_tx
                 .send(kind)
                 .map(|count| log_count("proposer preferences", count)),

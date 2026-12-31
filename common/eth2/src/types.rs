@@ -1419,6 +1419,7 @@ pub enum EventKind<E: EthSpec> {
     ExecutionPayloadAvailable(SseExecutionPayloadAvailable),
     ExecutionPayloadBid(Box<VersionedSseExecutionPayloadBid<E>>),
     ProposerPreferences(Box<VersionedSseProposerPreferences>),
+    ProposerPreferencesIzar(Box<ForkVersionedResponse<types::SignedProposerPreferencesIzar>>),
     PayloadAttestationMessage(Box<VersionedSsePayloadAttestationMessage>),
     FastConfirmation(SseFastConfirmation),
 }
@@ -1448,7 +1449,9 @@ impl<E: EthSpec> EventKind<E> {
             EventKind::ExecutionPayloadGossip(_) => "execution_payload_gossip",
             EventKind::ExecutionPayloadAvailable(_) => "execution_payload_available",
             EventKind::ExecutionPayloadBid(_) => "execution_payload_bid",
-            EventKind::ProposerPreferences(_) => "proposer_preferences",
+            EventKind::ProposerPreferences(_) | EventKind::ProposerPreferencesIzar(_) => {
+                "proposer_preferences"
+            }
             EventKind::PayloadAttestationMessage(_) => "payload_attestation_message",
             EventKind::FastConfirmation(_) => "fast_confirmation",
         }
@@ -1567,11 +1570,23 @@ impl<E: EthSpec> EventKind<E> {
                     ServerError::InvalidServerSentEvent(format!("Execution Payload Bid: {:?}", e))
                 })?,
             ))),
-            "proposer_preferences" => Ok(EventKind::ProposerPreferences(Box::new(
-                serde_json::from_str(data).map_err(|e| {
-                    ServerError::InvalidServerSentEvent(format!("Proposer Preferences: {:?}", e))
-                })?,
-            ))),
+            "proposer_preferences" => {
+                let parse_error =
+                    |e| ServerError::InvalidServerSentEvent(format!("Proposer Preferences: {e:?}"));
+                let response: serde_json::Value =
+                    serde_json::from_str(data).map_err(parse_error)?;
+                if response.get("version").and_then(serde_json::Value::as_str) == Some("izar") {
+                    serde_json::from_value(response)
+                        .map(Box::new)
+                        .map(EventKind::ProposerPreferencesIzar)
+                        .map_err(parse_error)
+                } else {
+                    serde_json::from_value(response)
+                        .map(Box::new)
+                        .map(EventKind::ProposerPreferences)
+                        .map_err(parse_error)
+                }
+            }
             "payload_attestation_message" => Ok(EventKind::PayloadAttestationMessage(Box::new(
                 serde_json::from_str(data).map_err(|e| {
                     ServerError::InvalidServerSentEvent(format!(

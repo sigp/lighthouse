@@ -298,8 +298,26 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     ) -> Result<(), ProposerPreferencesError> {
         let ctx = self.proposer_preferences_gossip_verification_context();
         GossipVerifiedProposerPreferences::verify(SignedPreferences::Izar(&signed), &ctx)?;
-        ctx.gossip_verified_proposer_preferences_cache
-            .insert_izar_preferences(signed);
+        if !ctx
+            .gossip_verified_proposer_preferences_cache
+            .insert_izar_preferences(signed.clone())
+        {
+            return Err(ProposerPreferencesError::AlreadySeen {
+                validator_index: signed.message.validator_index,
+                proposal_slot: signed.message.proposal_slot,
+            });
+        }
+        if let Some(events) = self.event_handler.as_ref()
+            && events.has_proposer_preferences_subscribers()
+        {
+            events.register(EventKind::ProposerPreferencesIzar(Box::new(
+                ForkVersionedResponse {
+                    version: types::ForkName::Izar,
+                    metadata: Default::default(),
+                    data: (*signed).clone(),
+                },
+            )));
+        }
         Ok(())
     }
 

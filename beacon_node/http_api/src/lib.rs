@@ -1483,34 +1483,25 @@ pub async fn serve<T: BeaconChainTypes>(
              chain: Arc<BeaconChain<T>>,
              accept_header: Option<api_types::Accept>| {
                 task_spawner.blocking_response_task(Priority::P1, move || {
-                    let preferences = chain
-                        .gossip_verified_proposer_preferences_cache
-                        .get_filtered_preferences(query.slot, query.dependent_root);
-
-                    // The Beacon API currently defines this response as Gloas, including
-                    // when preferences for an upcoming Gloas slot are read before the fork.
-                    let fork_name = ForkName::Gloas;
-
-                    match accept_header {
-                        Some(api_types::Accept::Ssz) => Builder::new()
-                            .status(200)
-                            .body(preferences.as_ssz_bytes())
-                            .map(add_ssz_content_type_header)
-                            .map_err(|e| {
-                                warp_utils::reject::custom_server_error(format!(
-                                    "failed to create response: {}",
-                                    e
-                                ))
-                            }),
-                        _ => {
-                            let res = beacon_response(
-                                ResponseIncludesVersion::Yes(fork_name),
-                                &preferences,
-                            );
-                            Ok(warp::reply::json(&res).into_response())
-                        }
+                    let slot = match query.slot {
+                        Some(slot) => slot,
+                        None => chain.slot().map_err(warp_utils::reject::unhandled_error)?,
+                    };
+                    let cache = &chain.gossip_verified_proposer_preferences_cache;
+                    let fork = chain.spec.fork_name_at_slot::<T::EthSpec>(slot);
+                    if fork.izar_enabled() {
+                        proposer_preferences_response(
+                            cache.get_filtered_izar_preferences(query.slot, query.dependent_root),
+                            ForkName::Izar,
+                            accept_header,
+                        )
+                    } else {
+                        proposer_preferences_response(
+                            cache.get_filtered_preferences(query.slot, query.dependent_root),
+                            ForkName::Gloas,
+                            accept_header,
+                        )
                     }
-                    .map(|resp| add_consensus_version_header(resp, fork_name))
                 })
             },
         );
@@ -3675,4 +3666,23 @@ pub async fn serve<T: BeaconChainTypes>(
     };
 
     Ok((address, server_future))
+}
+
+fn proposer_preferences_response<P: serde::Serialize + ssz::Encode>(
+    preferences: P,
+    fork: ForkName,
+    accept_header: Option<api_types::Accept>,
+) -> Result<warp::reply::Response, warp::Rejection> {
+    let response = match accept_header {
+        Some(api_types::Accept::Ssz) => Builder::new()
+            .status(200)
+            .body(preferences.as_ssz_bytes())
+            .map(add_ssz_content_type_header)
+            .map_err(|error| warp_utils::reject::custom_server_error(error.to_string()))?,
+        _ => {
+            let response = beacon_response(ResponseIncludesVersion::Yes(fork), &preferences);
+            warp::reply::json(&response).into_response()
+        }
+    };
+    Ok(add_consensus_version_header(response, fork))
 }

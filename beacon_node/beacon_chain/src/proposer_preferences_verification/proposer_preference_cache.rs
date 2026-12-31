@@ -54,12 +54,36 @@ impl GossipVerifiedProposerPreferenceCache {
             })
     }
 
-    pub fn insert_izar_preferences(&self, signed: Arc<SignedProposerPreferencesIzar>) {
-        let message = &signed.message;
+    pub fn get_filtered_izar_preferences(
+        &self,
+        slot: Option<Slot>,
+        dependent_root: Option<Hash256>,
+    ) -> Vec<SignedProposerPreferencesIzar> {
         self.izar_preferences
+            .read()
+            .iter()
+            .filter(|((preference_slot, preference_root), _)| {
+                slot.is_none_or(|slot| slot == *preference_slot)
+                    && dependent_root.is_none_or(|root| root == *preference_root)
+            })
+            .map(|(_, p)| (**p).clone())
+            .collect()
+    }
+
+    pub fn insert_izar_preferences(&self, signed: Arc<SignedProposerPreferencesIzar>) -> bool {
+        let message = &signed.message;
+        use std::collections::btree_map::Entry;
+        match self
+            .izar_preferences
             .write()
             .entry((message.proposal_slot, message.dependent_root))
-            .or_insert(signed);
+        {
+            Entry::Vacant(entry) => {
+                entry.insert(signed);
+                true
+            }
+            Entry::Occupied(_) => false,
+        }
     }
 
     pub fn get_filtered_preferences(
