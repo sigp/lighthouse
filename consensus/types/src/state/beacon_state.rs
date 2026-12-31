@@ -2593,6 +2593,14 @@ impl<E: EthSpec> BeaconState<E> {
             .ok_or(BeaconStateError::UnknownBuilder(builder_index))
     }
 
+    pub fn builder_registry_len(&self) -> Result<usize, BeaconStateError> {
+        if let Self::Izar(state) = self {
+            Ok(state.builders.len())
+        } else {
+            Ok(self.builders()?.len())
+        }
+    }
+
     /// Read a builder from its fork's registry.
     pub fn get_builder_record(
         &self,

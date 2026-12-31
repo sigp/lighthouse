@@ -806,7 +806,7 @@ impl<E: EthSpec> Operation<E> for BuilderDepositRequest {
     }
 
     fn is_enabled_for_fork(fork_name: ForkName) -> bool {
-        fork_name.gloas_enabled()
+        fork_name.gloas_enabled() && !fork_name.izar_enabled()
     }
 
     fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
@@ -820,6 +820,33 @@ impl<E: EthSpec> Operation<E> for BuilderDepositRequest {
         _extra: &Operations<E, Self>,
     ) -> Result<(), BlockProcessingError> {
         process_builder_deposit_requests(state, std::slice::from_ref(self), spec)
+    }
+}
+
+impl<E: EthSpec> Operation<E> for types::BuilderDepositRequestIzar {
+    type Error = BlockProcessingError;
+
+    fn handler_name() -> String {
+        "builder_deposit_request".into()
+    }
+
+    fn is_enabled_for_fork(fork_name: ForkName) -> bool {
+        fork_name.izar_enabled()
+    }
+
+    fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
+        ssz_decode_file(path)
+    }
+
+    fn apply_to(
+        &self,
+        state: &mut BeaconState<E>,
+        spec: &ChainSpec,
+        _: &Operations<E, Self>,
+    ) -> Result<(), BlockProcessingError> {
+        state_processing::per_block_processing::process_operations::process_izar_builder_deposit_request(
+            state, self, spec,
+        )
     }
 }
 

@@ -783,20 +783,66 @@ pub fn apply_parent_execution_payload<E: EthSpec>(
     state.update_pubkey_cache()?;
     state.build_total_active_balance_cache(spec)?;
 
-    // Process execution requests from the parent's payload
-    process_operations::process_deposit_requests(state, requests.deposits_gloas()?, spec)?;
-    process_operations::process_withdrawal_requests(state, requests.withdrawals_gloas()?, spec)?;
-    process_operations::process_consolidation_requests(
-        state,
-        requests.consolidations_gloas()?,
-        spec,
-    )?;
-    let legacy_builder_deposits = match requests {
-        ExecutionRequestsRef::Izar(requests) => &requests.legacy_builder_deposits[..],
-        _ => &requests.legacy_builder_deposits_pre_izar()?[..],
-    };
-    process_operations::process_builder_deposit_requests(state, legacy_builder_deposits, spec)?;
-    process_operations::process_builder_exit_requests(state, requests.builder_exits()?, spec)?;
+    // Process execution requests from the parent's payload in protocol order.
+    if state_fork.izar_enabled() {
+        for deposit in requests.deposits_gloas()? {
+            builder::queue_legacy_deposit_refund(
+                state,
+                deposit.withdrawal_credentials,
+                deposit.amount,
+                spec,
+            )?;
+        }
+        process_operations::process_withdrawal_requests(
+            state,
+            requests.withdrawals_gloas()?,
+            spec,
+        )?;
+        process_operations::process_consolidation_requests(
+            state,
+            requests.consolidations_gloas()?,
+            spec,
+        )?;
+        let legacy_builder_deposits: &[BuilderDepositRequest] = match requests {
+            ExecutionRequestsRef::Izar(requests) => &requests.legacy_builder_deposits,
+            _ => requests.legacy_builder_deposits_pre_izar()?,
+        };
+        for deposit in legacy_builder_deposits {
+            builder::queue_legacy_deposit_refund(
+                state,
+                deposit.withdrawal_credentials,
+                deposit.amount,
+                spec,
+            )?;
+        }
+        process_operations::process_builder_exit_requests(state, requests.builder_exits()?, spec)?;
+        if let ExecutionRequestsRef::Izar(requests) = requests {
+            for request in &requests.validator_deposits {
+                process_operations::process_izar_validator_deposit_request(state, request)?;
+            }
+            for request in &requests.builder_deposits {
+                process_operations::process_izar_builder_deposit_request(state, request, spec)?;
+            }
+        }
+    } else {
+        process_operations::process_deposit_requests(state, requests.deposits_gloas()?, spec)?;
+        process_operations::process_withdrawal_requests(
+            state,
+            requests.withdrawals_gloas()?,
+            spec,
+        )?;
+        process_operations::process_consolidation_requests(
+            state,
+            requests.consolidations_gloas()?,
+            spec,
+        )?;
+        process_operations::process_builder_deposit_requests(
+            state,
+            requests.legacy_builder_deposits_pre_izar()?,
+            spec,
+        )?;
+        process_operations::process_builder_exit_requests(state, requests.builder_exits()?, spec)?;
+    }
     // [New in Heze:EIP8483] [Removed in Izar:EIP8530]
     if let (ForkName::Heze, ExecutionRequestsRef::Heze(requests)) = (state_fork, requests) {
         process_operations::process_validator_pq_registration_requests(

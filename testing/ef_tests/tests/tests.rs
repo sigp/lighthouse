@@ -129,6 +129,12 @@ fn operations_builder_deposit_requests() {
 }
 
 #[test]
+#[cfg(not(feature = "fake_crypto"))]
+fn operations_izar_builder_deposit_requests() {
+    OperationsHandler::<Spec, BuilderDepositRequestIzar>::default().run();
+}
+
+#[test]
 fn operations_builder_exit_requests() {
     OperationsHandler::<Spec, BuilderExitRequest>::default().run();
 }

@@ -1,7 +1,7 @@
 use crate::common::decrease_balance;
 use crate::per_block_processing::builder::{
-    convert_builder_index_to_validator_index, convert_validator_index_to_builder_index,
-    is_builder_index,
+    BUILDER_INDEX_DEPOSIT_REFUND, convert_builder_index_to_validator_index,
+    convert_validator_index_to_builder_index, is_builder_index,
 };
 use crate::per_block_processing::errors::BlockProcessingError;
 use safe_arith::{SafeArith, SafeArithIter};
@@ -9,7 +9,7 @@ use tree_hash::TreeHash;
 use types::{
     AbstractExecPayload, BeaconState, BeaconStateError, ChainSpec, EthSpec, ExecPayload,
     ExpectedWithdrawals, ExpectedWithdrawalsCapella, ExpectedWithdrawalsElectra,
-    ExpectedWithdrawalsGloas, ProgressiveWithdrawals, Validator, Withdrawal, Withdrawals,
+    ExpectedWithdrawalsGloas, ProgressiveWithdrawals, ValidatorRecordRef, Withdrawal, Withdrawals,
 };
 
 /// Compute the next batch of withdrawals which should be included in a block.
@@ -83,7 +83,11 @@ pub fn get_builder_withdrawals<E: EthSpec>(
         return Ok(None);
     };
 
-    let withdrawals_limit = E::max_withdrawals_per_payload().safe_sub(1)?;
+    let withdrawals_limit = if state.fork_name_unchecked().izar_enabled() {
+        E::max_withdrawals_per_payload().safe_div(2)?
+    } else {
+        E::max_withdrawals_per_payload().safe_sub(1)?
+    };
 
     block_verify!(
         withdrawals.len() <= withdrawals_limit,
@@ -152,7 +156,7 @@ pub fn get_pending_partial_withdrawals<E: EthSpec>(
         }
 
         let validator_index = withdrawal.validator_index;
-        let validator = state.get_validator(validator_index as usize)?;
+        let validator = state.get_validator_record(validator_index as usize)?;
         let balance = get_balance_after_withdrawals(state, validator_index, withdrawals)?;
 
         if is_eligible_for_partial_withdrawals(validator, balance, spec) {
@@ -163,9 +167,12 @@ pub fn get_pending_partial_withdrawals<E: EthSpec>(
             withdrawals.push(Withdrawal {
                 index: *withdrawal_index,
                 validator_index,
-                address: validator
-                    .get_execution_withdrawal_address(spec)
-                    .ok_or(BeaconStateError::NonExecutionAddressWithdrawalCredential)?,
+                address: match validator {
+                    ValidatorRecordRef::Base(validator) => validator
+                        .get_execution_withdrawal_address(spec)
+                        .ok_or(BeaconStateError::NonExecutionAddressWithdrawalCredential)?,
+                    ValidatorRecordRef::Izar(validator) => validator.execution_address,
+                },
                 amount: withdrawal_amount,
             });
             withdrawal_index.safe_add_assign(1)?;
@@ -187,17 +194,17 @@ pub fn get_builders_sweep_withdrawals<E: EthSpec>(
     withdrawal_index: &mut u64,
     withdrawals: &mut Vec<Withdrawal>,
 ) -> Result<Option<u64>, BlockProcessingError> {
-    let Ok(builders) = state.builders() else {
+    let Ok(builder_count) = state.builder_registry_len() else {
         // Pre-Gloas, nothing to do.
         return Ok(None);
     };
 
-    if builders.is_empty() {
+    if builder_count == 0 {
         return Ok(Some(0));
     }
 
     let epoch = state.current_epoch();
-    let builders_limit = std::cmp::min(builders.len(), E::max_builders_per_withdrawals_sweep());
+    let builders_limit = std::cmp::min(builder_count, E::max_builders_per_withdrawals_sweep());
 
     let withdrawals_limit = E::max_withdrawals_per_payload().safe_sub(1)?;
 
@@ -217,22 +224,26 @@ pub fn get_builders_sweep_withdrawals<E: EthSpec>(
             break;
         }
 
-        let builder = builders
-            .get(builder_index as usize)
-            .ok_or(BeaconStateError::UnknownBuilder(builder_index))?;
+        let builder = state.get_builder_record(builder_index)?;
 
-        let balance = get_builder_balance_after_withdrawals(state, builder_index, withdrawals)?;
-        if builder.withdrawable_epoch <= epoch && balance > 0 {
+        let balance = if state.fork_name_unchecked().izar_enabled() {
+            builder
+                .balance()
+                .saturating_sub(state.get_pending_balance_to_withdraw_for_builder(builder_index)?)
+        } else {
+            get_builder_balance_after_withdrawals(state, builder_index, withdrawals)?
+        };
+        if builder.withdrawable_epoch() <= epoch && balance > 0 {
             withdrawals.push(Withdrawal {
                 index: *withdrawal_index,
                 validator_index: convert_builder_index_to_validator_index(builder_index),
-                address: builder.execution_address,
+                address: builder.execution_address(),
                 amount: balance,
             });
             withdrawal_index.safe_add_assign(1)?;
         }
 
-        builder_index = builder_index.safe_add(1)?.safe_rem(builders.len() as u64)?;
+        builder_index = builder_index.safe_add(1)?.safe_rem(builder_count as u64)?;
         processed_count.safe_add_assign(1)?;
     }
 
@@ -276,7 +287,7 @@ pub fn get_validators_sweep_withdrawals<E: EthSpec>(
             break;
         }
 
-        let validator = state.get_validator(validator_index as usize)?;
+        let validator = state.get_validator_record(validator_index as usize)?;
         let balance = get_balance_after_withdrawals(state, validator_index, withdrawals)?;
 
         if validator.is_fully_withdrawable_validator(balance, epoch, spec, fork_name) {
@@ -339,20 +350,20 @@ pub fn get_builder_balance_after_withdrawals<E: EthSpec>(
         .map(|withdrawal| withdrawal.amount)
         .safe_sum()?;
     Ok(state
-        .get_builder(builder_index)?
-        .balance
+        .get_builder_record(builder_index)?
+        .balance()
         .saturating_sub(withdrawn))
 }
 
 fn is_eligible_for_partial_withdrawals(
-    validator: &Validator,
+    validator: ValidatorRecordRef<'_>,
     balance: u64,
     spec: &ChainSpec,
 ) -> bool {
     let has_sufficient_effective_balance =
-        validator.effective_balance >= spec.min_activation_balance;
+        validator.effective_balance() >= spec.min_activation_balance;
     let has_excess_balance = balance > spec.min_activation_balance;
-    validator.exit_epoch == spec.far_future_epoch
+    validator.exit_epoch() == spec.far_future_epoch
         && has_sufficient_effective_balance
         && has_excess_balance
 }
@@ -401,12 +412,13 @@ fn update_next_withdrawal_builder_index<E: EthSpec>(
     state: &mut BeaconState<E>,
     processed_builders_sweep_count: u64,
 ) -> Result<(), BlockProcessingError> {
-    if !state.builders()?.is_empty() {
+    let builder_count = state.builder_registry_len()?;
+    if builder_count > 0 {
         // Update the next builder index to start the next withdrawal sweep
         let next_index = state
             .next_withdrawal_builder_index()?
             .safe_add(processed_builders_sweep_count)?;
-        let next_builder_index = next_index.safe_rem(state.builders()?.len() as u64)?;
+        let next_builder_index = next_index.safe_rem(builder_count as u64)?;
         *state.next_withdrawal_builder_index_mut()? = next_builder_index;
     }
     Ok(())
@@ -449,11 +461,22 @@ pub fn apply_withdrawals<E: EthSpec>(
         {
             let builder_index =
                 convert_validator_index_to_builder_index(withdrawal.validator_index);
-            let builder = state
-                .builders_mut()?
-                .get_mut(builder_index as usize)
-                .ok_or(BeaconStateError::UnknownBuilder(builder_index))?;
-            builder.balance = builder.balance.saturating_sub(withdrawal.amount);
+            if state.fork_name_unchecked().izar_enabled() {
+                if builder_index == BUILDER_INDEX_DEPOSIT_REFUND {
+                    continue;
+                }
+                let builder = state
+                    .builders_izar_mut()?
+                    .get_mut(builder_index as usize)
+                    .ok_or(BeaconStateError::UnknownBuilder(builder_index))?;
+                builder.balance = builder.balance.saturating_sub(withdrawal.amount);
+            } else {
+                let builder = state
+                    .builders_mut()?
+                    .get_mut(builder_index as usize)
+                    .ok_or(BeaconStateError::UnknownBuilder(builder_index))?;
+                builder.balance = builder.balance.saturating_sub(withdrawal.amount);
+            }
         } else {
             decrease_balance(
                 state,

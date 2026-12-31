@@ -1,7 +1,13 @@
 # Enabled Izar handlers, one runner/handler path per line.
 # The access audit reports each available handler omitted here as pending.
 fork/fork
+operations/builder_deposit_request
+operations/builder_exit_request
+operations/consolidation_request
+operations/parent_execution_payload
 operations/randao
+operations/withdrawal_request
+operations/withdrawals
 ssz_static/AggregationBits
 ssz_static/Attestation
 ssz_static/AttestationData

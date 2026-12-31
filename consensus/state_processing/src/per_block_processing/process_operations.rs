@@ -13,6 +13,7 @@ use typenum::U33;
 use types::consts::altair::{PARTICIPATION_FLAG_WEIGHTS, PROPOSER_WEIGHT, WEIGHT_DENOMINATOR};
 use types::consts::gloas::PAYLOAD_BUILDER_VERSION;
 use types::is_builder_withdrawal_credential;
+use xmss::XmssPublicKey;
 
 pub fn process_operations<E: EthSpec, Payload: AbstractExecPayload<E>>(
     state: &mut BeaconState<E>,
@@ -606,26 +607,34 @@ pub fn process_exits<E: EthSpec>(
     Ok(())
 }
 
-/// Initiate the exit of a builder. [New in Gloas:EIP7732]
+/// Initiate the exit of a builder.
 fn initiate_builder_exit<E: EthSpec>(
     state: &mut BeaconState<E>,
     builder_index: u64,
     spec: &ChainSpec,
 ) -> Result<(), BeaconStateError> {
-    let current_epoch = state.current_epoch();
-    let builder = state
-        .builders_mut()?
-        .get_mut(builder_index as usize)
-        .ok_or(BeaconStateError::UnknownBuilder(builder_index))?;
-
-    // Return if builder already initiated exit
-    if builder.withdrawable_epoch != spec.far_future_epoch {
-        return Ok(());
+    if state
+        .get_builder_record(builder_index)?
+        .withdrawable_epoch()
+        == spec.far_future_epoch
+    {
+        let exit_epoch = state
+            .current_epoch()
+            .safe_add(spec.min_builder_withdrawability_delay)?;
+        if state.fork_name_unchecked().izar_enabled() {
+            let builder = state
+                .builders_izar_mut()?
+                .get_mut(builder_index as usize)
+                .ok_or(BeaconStateError::UnknownBuilder(builder_index))?;
+            builder.withdrawable_epoch = exit_epoch;
+        } else {
+            let builder = state
+                .builders_mut()?
+                .get_mut(builder_index as usize)
+                .ok_or(BeaconStateError::UnknownBuilder(builder_index))?;
+            builder.withdrawable_epoch = exit_epoch;
+        }
     }
-
-    // Set builder exit epoch
-    builder.withdrawable_epoch = current_epoch.safe_add(spec.min_builder_withdrawability_delay)?;
-
     Ok(())
 }
 
@@ -793,6 +802,39 @@ pub fn apply_deposit<E: EthSpec>(
     Ok(())
 }
 
+fn request_xmss_pubkey(pubkey: &PublicKeyBytes) -> Option<XmssPublicKey> {
+    let bytes = pubkey.as_serialized();
+    let (prefix, key) = bytes.split_at(8);
+    if prefix != [0; 8] {
+        return None;
+    }
+    XmssPublicKey::from_bytes(key).ok()
+}
+
+fn get_request_validator_index<E: EthSpec>(
+    state: &BeaconState<E>,
+    pubkey: &PublicKeyBytes,
+) -> Option<usize> {
+    if state.fork_name_unchecked().izar_enabled() {
+        state.pubkey_cache().get_xmss(&request_xmss_pubkey(pubkey)?)
+    } else {
+        state.pubkey_cache().get(pubkey)
+    }
+}
+
+fn request_matches_source(
+    validator: ValidatorRecordRef<'_>,
+    source_address: Address,
+    spec: &ChainSpec,
+) -> bool {
+    match validator {
+        ValidatorRecordRef::Base(validator) => {
+            validator.get_execution_withdrawal_address(spec) == Some(source_address)
+        }
+        ValidatorRecordRef::Izar(validator) => validator.execution_address == source_address,
+    }
+}
+
 // Make sure to build the pubkey cache before calling this function
 pub fn process_withdrawal_requests<E: EthSpec>(
     state: &mut BeaconState<E>,
@@ -811,19 +853,13 @@ pub fn process_withdrawal_requests<E: EthSpec>(
         }
 
         // Verify pubkey exists
-        let Some(validator_index) = state.pubkey_cache().get(&request.validator_pubkey) else {
+        let Some(validator_index) = get_request_validator_index(state, &request.validator_pubkey)
+        else {
             continue;
         };
 
-        let validator = state.get_validator(validator_index)?;
-        // Verify withdrawal credentials
-        let has_correct_credential = validator.has_execution_withdrawal_credential(spec);
-        let is_correct_source_address = validator
-            .get_execution_withdrawal_address(spec)
-            .map(|addr| addr == request.source_address)
-            .unwrap_or(false);
-
-        if !(has_correct_credential && is_correct_source_address) {
+        let validator = state.get_validator_record(validator_index)?;
+        if !request_matches_source(validator, request.source_address, spec) {
             continue;
         }
 
@@ -833,14 +869,14 @@ pub fn process_withdrawal_requests<E: EthSpec>(
         }
 
         // Verify exit has not been initiated
-        if validator.exit_epoch != spec.far_future_epoch {
+        if validator.exit_epoch() != spec.far_future_epoch {
             continue;
         }
 
         // Verify the validator has been active long enough
         if state.current_epoch()
             < validator
-                .activation_epoch
+                .activation_epoch()
                 .safe_add(spec.shard_committee_period)?
         {
             continue;
@@ -857,17 +893,15 @@ pub fn process_withdrawal_requests<E: EthSpec>(
 
         let balance = state.get_balance(validator_index)?;
         let has_sufficient_effective_balance =
-            validator.effective_balance >= spec.min_activation_balance;
+            validator.effective_balance() >= spec.min_activation_balance;
         let has_excess_balance = balance
             > spec
                 .min_activation_balance
                 .safe_add(pending_balance_to_withdraw)?;
 
-        // Only allow partial withdrawals with compounding withdrawal credentials
-        if validator.has_compounding_withdrawal_credential(spec)
-            && has_sufficient_effective_balance
-            && has_excess_balance
-        {
+        let partials_allowed = state.fork_name_unchecked().izar_enabled()
+            || validator.has_compounding_withdrawal_credential(spec);
+        if partials_allowed && has_sufficient_effective_balance && has_excess_balance {
             let to_withdraw = std::cmp::min(
                 balance
                     .safe_sub(spec.min_activation_balance)?
@@ -980,6 +1014,56 @@ fn process_builder_deposit_request<E: EthSpec>(
     Ok(())
 }
 
+pub fn process_izar_validator_deposit_request<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    request: &ValidatorDepositRequest,
+) -> Result<(), BlockProcessingError> {
+    let deposit = PendingValidatorDeposit::from_request(request, state.slot());
+    state.pending_validator_deposits_mut()?.push(deposit)?;
+    Ok(())
+}
+
+pub fn process_izar_builder_deposit_request<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    request: &BuilderDepositRequestIzar,
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    let epoch = state.current_epoch();
+    let builders = state.builders_izar_mut()?;
+    let known_builder = builders
+        .iter()
+        .position(|builder| builder.pubkey == request.pubkey);
+    if let Some(index) = known_builder {
+        let builder = builders
+            .get_mut(index)
+            .ok_or(BeaconStateError::UnknownBuilder(index as u64))?;
+        if builder.withdrawable_epoch != spec.far_future_epoch && builder.balance == 0 {
+            builder.withdrawable_epoch = epoch.safe_add(spec.min_builder_withdrawability_delay)?;
+        }
+        builder.balance.safe_add_assign(request.amount)?;
+    } else {
+        let index = builders
+            .iter()
+            .position(|builder| builder.withdrawable_epoch <= epoch && builder.balance == 0);
+        let builder = BuilderIzar {
+            pubkey: request.pubkey,
+            version: PAYLOAD_BUILDER_VERSION,
+            execution_address: request.execution_address,
+            balance: request.amount,
+            deposit_epoch: epoch,
+            withdrawable_epoch: spec.far_future_epoch,
+        };
+        if let Some(index) = index {
+            *builders
+                .get_mut(index)
+                .ok_or(BeaconStateError::UnknownBuilder(index as u64))? = builder;
+        } else {
+            builders.push(builder)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn process_builder_exit_requests<E: EthSpec>(
     state: &mut BeaconState<E>,
     builder_exit_requests: &[BuilderExitRequest],
@@ -997,12 +1081,21 @@ fn process_builder_exit_request<E: EthSpec>(
     builder_exit_request: &BuilderExitRequest,
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
-    let Some(builder_index) = state
-        .builders()?
-        .iter()
-        .position(|builder| builder.pubkey == builder_exit_request.pubkey)
-        .map(|i| i as u64)
-    else {
+    let builder_index = if state.fork_name_unchecked().izar_enabled() {
+        let Some(pubkey) = request_xmss_pubkey(&builder_exit_request.pubkey) else {
+            return Ok(());
+        };
+        state
+            .builders_izar()?
+            .iter()
+            .position(|builder| builder.pubkey == pubkey)
+    } else {
+        state
+            .builders()?
+            .iter()
+            .position(|builder| builder.pubkey == builder_exit_request.pubkey)
+    };
+    let Some(builder_index) = builder_index.map(|index| index as u64) else {
         return Ok(());
     };
 
@@ -1010,7 +1103,9 @@ fn process_builder_exit_request<E: EthSpec>(
         return Ok(());
     }
 
-    if state.get_builder(builder_index)?.execution_address != builder_exit_request.source_address {
+    if state.get_builder_record(builder_index)?.execution_address()
+        != builder_exit_request.source_address
+    {
         return Ok(());
     }
 
@@ -1096,7 +1191,8 @@ pub fn process_consolidation_request<E: EthSpec>(
     consolidation_request: &ConsolidationRequest,
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
-    if is_valid_switch_to_compounding_request(state, consolidation_request, spec)? {
+    let izar = state.fork_name_unchecked().izar_enabled();
+    if !izar && is_valid_switch_to_compounding_request(state, consolidation_request, spec)? {
         let Some(source_index) = state
             .pubkey_cache()
             .get(&consolidation_request.source_pubkey)
@@ -1123,35 +1219,25 @@ pub fn process_consolidation_request<E: EthSpec>(
         return Ok(());
     }
 
-    let Some(source_index) = state
-        .pubkey_cache()
-        .get(&consolidation_request.source_pubkey)
+    let Some(source_index) =
+        get_request_validator_index(state, &consolidation_request.source_pubkey)
     else {
         // source validator doesn't exist
         return Ok(());
     };
-    let Some(target_index) = state
-        .pubkey_cache()
-        .get(&consolidation_request.target_pubkey)
+    let Some(target_index) =
+        get_request_validator_index(state, &consolidation_request.target_pubkey)
     else {
         // target validator doesn't exist
         return Ok(());
     };
 
-    let source_validator = state.get_validator(source_index)?;
-    // Verify the source withdrawal credentials
-    if let Some(withdrawal_address) = source_validator.get_execution_withdrawal_address(spec) {
-        if withdrawal_address != consolidation_request.source_address {
-            return Ok(());
-        }
-    } else {
-        // Source doen't have execution withdrawal credentials
+    let source_validator = state.get_validator_record(source_index)?;
+    if !request_matches_source(source_validator, consolidation_request.source_address, spec) {
         return Ok(());
     }
-
-    let target_validator = state.get_validator(target_index)?;
-    // Verify the target has compounding withdrawal credentials
-    if !target_validator.has_compounding_withdrawal_credential(spec) {
+    let target_validator = state.get_validator_record(target_index)?;
+    if !izar && !target_validator.has_compounding_withdrawal_credential(spec) {
         return Ok(());
     }
 
@@ -1163,15 +1249,15 @@ pub fn process_consolidation_request<E: EthSpec>(
         return Ok(());
     }
     // Verify exits for source and target have not been initiated
-    if source_validator.exit_epoch != spec.far_future_epoch
-        || target_validator.exit_epoch != spec.far_future_epoch
+    if source_validator.exit_epoch() != spec.far_future_epoch
+        || target_validator.exit_epoch() != spec.far_future_epoch
     {
         return Ok(());
     }
     // Verify the source has been active long enough
     if current_epoch
         < source_validator
-            .activation_epoch
+            .activation_epoch()
             .safe_add(spec.shard_committee_period)?
     {
         return Ok(());
@@ -1183,11 +1269,13 @@ pub fn process_consolidation_request<E: EthSpec>(
 
     // Initiate source validator exit and append pending consolidation
     let source_exit_epoch = state
-        .compute_consolidation_epoch_and_update_churn(source_validator.effective_balance, spec)?;
-    let source_validator = state.get_validator_mut(source_index)?;
-    source_validator.exit_epoch = source_exit_epoch;
-    source_validator.withdrawable_epoch =
-        source_exit_epoch.safe_add(spec.min_validator_withdrawability_delay)?;
+        .compute_consolidation_epoch_and_update_churn(source_validator.effective_balance(), spec)?;
+    state
+        .get_validator_record_mut(source_index)?
+        .set_exit_epochs(
+            source_exit_epoch,
+            source_exit_epoch.safe_add(spec.min_validator_withdrawability_delay)?,
+        );
     state
         .pending_consolidations_mut()?
         .push(PendingConsolidation {
