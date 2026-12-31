@@ -17,10 +17,19 @@ pub enum BalanceSourceKey {
     /// At least one slashing has been processed in the epoch. Slashings flip `Validator.slashed`
     /// mid-epoch without moving the epoch boundary root, so the snapshot is keyed on its own block
     /// root instead and every head change rebuilds it for the rest of the epoch.
-    SlashingsPresent { head_block_root: Hash256 },
+    SlashingsPresent {
+        head_block_root: Hash256,
+        epoch: Epoch,
+    },
 }
 
 impl BalanceSourceKey {
+    pub fn epoch(self) -> Epoch {
+        match self {
+            Self::NoSlashings { epoch, .. } | Self::SlashingsPresent { epoch, .. } => epoch,
+        }
+    }
+
     /// Create a key for a specific `block_root` and its state.
     pub(crate) fn compute<E: EthSpec>(
         state: &BeaconState<E>,
@@ -33,6 +42,7 @@ impl BalanceSourceKey {
         if epoch_slashings > 0 {
             Ok(Self::SlashingsPresent {
                 head_block_root: block_root,
+                epoch,
             })
         } else {
             Ok(Self::NoSlashings {
@@ -50,6 +60,7 @@ impl BalanceSourceKey {
 #[derive(Clone, Debug)]
 pub struct BalanceSourceData {
     pub key: BalanceSourceKey,
+    pub core_only: bool,
     /// Total effective balance of active validators, slashed included.
     /// Spec: `get_total_active_balance(balance_source)`.
     pub total_active_balance: u64,
@@ -78,14 +89,28 @@ impl BalanceSourceData {
         let current_epoch = state.current_epoch();
         let key = BalanceSourceKey::compute(state, block_root)?;
         let validators = state.validators();
+        let core = if state.fork_name_unchecked().izar_enabled() {
+            Some(
+                &state
+                    .get_attesting_set(current_epoch)
+                    .map_err(Error::CommitteeCacheError)?
+                    .core,
+            )
+        } else {
+            None
+        };
         let mut effective_balances = Vec::with_capacity(validators.len());
         let mut slashed = Vec::with_capacity(validators.len());
         let mut total_active_balance = 0u64;
         let mut total_unslashed_active_balance = 0u64;
 
-        for validator in validators.iter() {
+        for (index, validator) in validators.iter().enumerate() {
             slashed.push(validator.slashed());
-            if validator.is_active_at(current_epoch) {
+            let votes = core.map_or_else(
+                || validator.is_active_at(current_epoch),
+                |core| core.binary_search(&(index as u64)).is_ok(),
+            );
+            if votes {
                 effective_balances.push(validator.effective_balance());
                 total_active_balance =
                     total_active_balance.saturating_add(validator.effective_balance());
@@ -105,6 +130,7 @@ impl BalanceSourceData {
 
         Ok(Self {
             key,
+            core_only: core.is_some(),
             total_active_balance,
             total_unslashed_active_balance,
             effective_balances,

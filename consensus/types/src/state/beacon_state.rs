@@ -3802,9 +3802,25 @@ impl<E: EthSpec> BeaconState<E> {
         &self,
         spec: &ChainSpec,
     ) -> Result<Epoch, BeaconStateError> {
-        let total_active_balance = self.get_total_active_balance()?;
         let fork_name = self.fork_name_unchecked();
+        if fork_name.izar_enabled() {
+            let core_balance = self.get_total_core_balance(spec)?;
+            let entry_churn = core_balance
+                .safe_div(spec.core_entry_churn_limit_quotient)?
+                .max(spec.min_per_epoch_churn_limit_electra);
+            let entry_churn =
+                entry_churn.safe_sub(entry_churn.safe_rem(spec.effective_balance_increment)?)?;
+            return compute_weak_subjectivity_period_with_churn(
+                core_balance,
+                self.get_exit_churn_limit(spec)?,
+                self.get_activation_exit_churn_limit(spec)?,
+                self.get_consolidation_churn_limit(spec)?,
+                entry_churn,
+                spec,
+            );
+        }
 
+        let total_active_balance = self.get_total_active_balance()?;
         if fork_name.gloas_enabled() {
             // [Modified in Gloas:EIP8061]
             let exit_churn = self.get_exit_churn_limit(spec)?;
@@ -4425,14 +4441,32 @@ pub fn compute_weak_subjectivity_period_gloas(
     consolidation_churn_limit: u64,
     spec: &ChainSpec,
 ) -> Result<Epoch, BeaconStateError> {
-    // delta = 2 * exit_churn // 3 + activation_churn // 3 + consolidation_churn
+    compute_weak_subjectivity_period_with_churn(
+        total_active_balance,
+        exit_churn_limit,
+        activation_churn_limit,
+        consolidation_churn_limit,
+        0,
+        spec,
+    )
+}
+
+fn compute_weak_subjectivity_period_with_churn(
+    total_balance: u64,
+    exit_churn_limit: u64,
+    activation_churn_limit: u64,
+    consolidation_churn_limit: u64,
+    core_entry_churn_limit: u64,
+    spec: &ChainSpec,
+) -> Result<Epoch, BeaconStateError> {
     let delta = exit_churn_limit
         .safe_mul(2)?
         .safe_div(3)?
         .safe_add(activation_churn_limit.safe_div(3)?)?
-        .safe_add(consolidation_churn_limit)?;
+        .safe_add(consolidation_churn_limit)?
+        .safe_add(core_entry_churn_limit.safe_div(3)?)?;
     let epochs_for_validator_set_churn = SAFETY_DECAY
-        .safe_mul(total_active_balance)?
+        .safe_mul(total_balance)?
         .safe_div(delta.safe_mul(200)?)?;
     let ws_period = spec
         .min_validator_withdrawability_delay
@@ -4476,7 +4510,9 @@ mod progressive_container_tests {
 
 #[cfg(test)]
 mod weak_subjectivity_tests {
-    use crate::state::beacon_state::compute_weak_subjectivity_period_electra;
+    use super::{
+        compute_weak_subjectivity_period_electra, compute_weak_subjectivity_period_with_churn,
+    };
     use crate::{ChainSpec, Epoch, EthSpec, MainnetEthSpec};
 
     const GWEI_PER_ETH: u64 = 1_000_000_000;
@@ -4516,6 +4552,29 @@ mod weak_subjectivity_tests {
             .unwrap();
 
             assert_eq!(calculated_ws_period, expected_ws_period);
+        }
+    }
+
+    #[test]
+    fn izar_weak_subjectivity_matches_reference_table() {
+        let spec = MainnetEthSpec::default_spec();
+        for (core, exit, activation, consolidation, entry, expected) in [
+            (1_048_576, 128, 512, 16, 128, 422),
+            (2_097_152, 128, 1_024, 32, 128, 465),
+            (4_194_304, 128, 2_048, 64, 128, 495),
+            (8_388_608, 256, 4_096, 128, 256, 495),
+            (16_777_216, 512, 8_192, 256, 512, 495),
+        ] {
+            let result = compute_weak_subjectivity_period_with_churn(
+                core * GWEI_PER_ETH,
+                exit * GWEI_PER_ETH,
+                activation * GWEI_PER_ETH,
+                consolidation * GWEI_PER_ETH,
+                entry * GWEI_PER_ETH,
+                &spec,
+            )
+            .unwrap();
+            assert_eq!(result, Epoch::new(expected), "core balance {core} ETH");
         }
     }
 

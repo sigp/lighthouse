@@ -31,6 +31,19 @@ impl WindowEpoch {
         self,
         state: &BeaconState<E>,
     ) -> Result<AttestationShufflingId, Error> {
+        if state.fork_name_unchecked().izar_enabled() {
+            let epoch = self.epoch(state);
+            let slot = epoch.start_slot(E::slots_per_epoch());
+            let root = if slot == Slot::new(0) {
+                Hash256::ZERO
+            } else {
+                state
+                    .get_block_root(slot.safe_sub(1)?)
+                    .copied()
+                    .map_err(Error::AttestationShufflingIdError)?
+            };
+            return Ok(AttestationShufflingId::from_components(epoch, root));
+        }
         // Block root is only used for genesis so we use zero.
         let block_root = Hash256::ZERO;
         match self {
@@ -84,7 +97,7 @@ impl WindowEpoch {
 #[derive(Debug, Clone)]
 struct SlotAssignment {
     key: AttestationShufflingId,
-    committee_cache: Arc<CommitteeCache>,
+    committee_cache: Option<Arc<CommitteeCache>>,
     /// Start slot of `key.shuffling_epoch` cached for quick access.
     epoch_start_slot: Slot,
     /// End slot of `key.shuffling_epoch` cached for quick access.
@@ -107,17 +120,29 @@ impl SlotAssignment {
         window_epoch: WindowEpoch,
         spec: &ChainSpec,
         prev: Option<&SlotAssignments>,
+        historical_committee: &mut impl FnMut(Epoch) -> Result<Option<Arc<CommitteeCache>>, Error>,
     ) -> Result<Self, Error> {
         let key = window_epoch.shuffling_id(state)?;
-        if let Some(existing) =
-            prev.and_then(|prev| prev.assignments.iter().find(|existing| existing.key == key))
-        {
+        if let Some(existing) = prev.and_then(|prev| {
+            prev.assignments
+                .iter()
+                .find(|existing| existing.key == key && existing.committee_cache.is_some())
+        }) {
             return Ok(existing.clone());
         }
+
         let epoch = window_epoch.epoch(state);
+        let committee_cache = if state.fork_name_unchecked().izar_enabled()
+            && epoch < state.current_epoch()
+            && (epoch < state.fork().epoch || matches!(window_epoch, WindowEpoch::PrevPrev))
+        {
+            historical_committee(epoch)?
+        } else {
+            Some(window_epoch.committee_cache(state, spec)?)
+        };
         Ok(Self {
             key,
-            committee_cache: window_epoch.committee_cache(state, spec)?,
+            committee_cache,
             epoch_start_slot: epoch.start_slot(E::slots_per_epoch()),
             epoch_end_slot: epoch.end_slot(E::slots_per_epoch()),
         })
@@ -139,17 +164,50 @@ impl SlotAssignments {
         spec: &ChainSpec,
         prev: Option<&Self>,
     ) -> Result<Self, Error> {
+        Self::with_historical_committees(state, spec, prev, |_| Ok(None))
+    }
+
+    pub(crate) fn with_historical_committees<E: EthSpec>(
+        state: &BeaconState<E>,
+        spec: &ChainSpec,
+        prev: Option<&Self>,
+        mut historical_committee: impl FnMut(Epoch) -> Result<Option<Arc<CommitteeCache>>, Error>,
+    ) -> Result<Self, Error> {
         Ok(Self {
             assignments: [
-                SlotAssignment::new(state, WindowEpoch::PrevPrev, spec, prev)?,
-                SlotAssignment::new(state, WindowEpoch::Previous, spec, prev)?,
-                SlotAssignment::new(state, WindowEpoch::Current, spec, prev)?,
+                SlotAssignment::new(
+                    state,
+                    WindowEpoch::PrevPrev,
+                    spec,
+                    prev,
+                    &mut historical_committee,
+                )?,
+                SlotAssignment::new(
+                    state,
+                    WindowEpoch::Previous,
+                    spec,
+                    prev,
+                    &mut historical_committee,
+                )?,
+                SlotAssignment::new(
+                    state,
+                    WindowEpoch::Current,
+                    spec,
+                    prev,
+                    &mut historical_committee,
+                )?,
             ],
         })
     }
 
     pub(crate) fn key(&self) -> &AttestationShufflingId {
         &self.assignments[2].key
+    }
+
+    pub(crate) fn has_missing_committees(&self) -> bool {
+        self.assignments
+            .iter()
+            .any(|assignment| assignment.committee_cache.is_none())
     }
 
     /// True if `val_idx` attests in any window epoch at a slot within `[start, end]`.
@@ -164,12 +222,14 @@ impl SlotAssignments {
             if assignment.epoch_end_slot < start || assignment.epoch_start_slot > end {
                 continue;
             }
-            if assigned_slot(
-                &assignment.committee_cache,
-                assignment.epoch_start_slot,
-                val_idx,
-            )?
-            .is_some_and(|slot| slot >= start && slot <= end)
+            let committee_cache = assignment.committee_cache.as_ref().ok_or_else(|| {
+                Error::CommitteeCacheUninitialized(format!(
+                    "epoch {:?}",
+                    assignment.key.shuffling_epoch
+                ))
+            })?;
+            if assigned_slot(committee_cache, assignment.epoch_start_slot, val_idx)?
+                .is_some_and(|slot| slot >= start && slot <= end)
             {
                 return Ok(true);
             }

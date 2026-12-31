@@ -250,6 +250,7 @@ fn build_chain_inner(
 
     let total_active_balance = BALANCE.saturating_mul(num_validators as u64);
     let balance_source = BalanceSourceData {
+        core_only: false,
         key: BalanceSourceKey::NoSlashings {
             epoch_boundary_root: observed_justified_checkpoint.root,
             epoch: Slot::new(CHAIN_TIP_SLOT).epoch(E::slots_per_epoch()),

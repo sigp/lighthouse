@@ -54,6 +54,19 @@ use std::collections::BTreeSet;
 use tracing::{debug, debug_span};
 use types::{BeaconState, BeaconStateError, ChainSpec, Checkpoint, Epoch, EthSpec, Hash256, Slot};
 
+/// Epoch at which a checkpoint's balance source is evaluated.
+pub fn balance_source_epoch(
+    checkpoint: Checkpoint,
+    current_epoch: Epoch,
+    spec: &ChainSpec,
+) -> Epoch {
+    spec.izar_fork_epoch
+        .filter(|fork_epoch| *fork_epoch <= current_epoch)
+        .map_or(checkpoint.epoch, |fork_epoch| {
+            checkpoint.epoch.max(fork_epoch)
+        })
+}
+
 #[derive(Debug, strum::IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
 pub enum Error {
@@ -204,7 +217,9 @@ impl FastConfirmationRule {
         let byzantine_threshold = byzantine_threshold.min(Self::MAX_BYZANTINE_THRESHOLD);
         // Sanity: the supplied state must be the checkpoint's state, advanced to the
         // checkpoint's epoch.
-        if checkpoint_state.current_epoch() != finalized_checkpoint.epoch {
+        if checkpoint_state.current_epoch()
+            != balance_source_epoch(finalized_checkpoint, head_state.current_epoch(), spec)
+        {
             return Err(Error::MissingCheckpointState(finalized_checkpoint));
         }
         let checkpoint_balance =
@@ -253,9 +268,8 @@ impl FastConfirmationRule {
     /// All parameters are borrowed from fork choice. The `head_state` is used to
     /// rebuild the head balance source and committee assignments; `checkpoint_state`
     /// backs the observed-justified balance source at the epoch-boundary rotation
-    /// (spec: `store.checkpoint_states[checkpoint]`). Callers should obtain the
-    /// required checkpoint via `checkpoint_state_needed` and may pass `None` when
-    /// it returns `None`.
+    /// (spec: `store.checkpoint_states[checkpoint]`). The loader obtains the
+    /// state from the checkpoint's original block, advanced to the requested epoch.
     #[allow(clippy::too_many_arguments)]
     pub fn on_fast_confirmation<E: EthSpec>(
         &mut self,
@@ -267,7 +281,7 @@ impl FastConfirmationRule {
         votes: &[VoteTracker],
         equivocating_indices: &BTreeSet<u64>,
         head_state: &BeaconState<E>,
-        checkpoint_state: Option<&BeaconState<E>>,
+        mut load_checkpoint_state: impl FnMut(Checkpoint, Epoch) -> Result<BeaconState<E>, Error>,
         spec: &ChainSpec,
     ) -> Result<(), Error> {
         let _span = debug_span!("fcr_on_fast_confirmation", slot = %current_slot).entered();
@@ -277,7 +291,13 @@ impl FastConfirmationRule {
             unrealized_justified_checkpoint,
             current_slot,
             head_state,
-            checkpoint_state,
+            &mut load_checkpoint_state,
+            |epoch| {
+                let slot = epoch.start_slot(E::slots_per_epoch());
+                proto_array
+                    .iter_block_roots(&head_root)
+                    .find_map(|(root, ancestor_slot)| (ancestor_slot <= slot).then_some(root))
+            },
             spec,
         )?;
 
@@ -311,17 +331,6 @@ impl FastConfirmationRule {
             && is_start_slot_at_epoch::<E>(current_slot)
     }
 
-    /// The checkpoint whose state (spec: `store.checkpoint_states[checkpoint]`) must be
-    /// supplied to `on_fast_confirmation` at `current_slot`, or `None` if no state is
-    /// required — either no rotation happens this slot, or the rotating checkpoint is
-    /// unchanged so its existing balance snapshot is reused.
-    pub fn checkpoint_state_needed<E: EthSpec>(&self, current_slot: Slot) -> Option<Checkpoint> {
-        (self.will_rotate::<E>(current_slot)
-            && self.previous_epoch_greatest_unrealized_checkpoint
-                != self.current_epoch_observed_justified.checkpoint())
-        .then_some(self.previous_epoch_greatest_unrealized_checkpoint)
-    }
-
     /// Spec: `get_previous_balance_source`.
     fn get_previous_balance_source(&self) -> &BalanceSourceData {
         self.previous_epoch_observed_justified.balances()
@@ -339,7 +348,8 @@ impl FastConfirmationRule {
         unrealized_justified_checkpoint: &Checkpoint,
         current_slot: Slot,
         head_state: &BeaconState<E>,
-        checkpoint_state: Option<&BeaconState<E>>,
+        load_checkpoint_state: &mut impl FnMut(Checkpoint, Epoch) -> Result<BeaconState<E>, Error>,
+        boundary_block_root: impl Fn(Epoch) -> Option<Hash256>,
         spec: &ChainSpec,
     ) -> Result<(), Error> {
         let _span = debug_span!("fcr_update_variables", slot = %current_slot).entered();
@@ -350,10 +360,25 @@ impl FastConfirmationRule {
         let head_current_epoch_shuffling_id =
             attestation_shuffling_id(head_state, WindowEpoch::Current)?;
 
-        if *self.slot_assignments.key() != head_current_epoch_shuffling_id {
+        if *self.slot_assignments.key() != head_current_epoch_shuffling_id
+            || self.slot_assignments.has_missing_committees()
+        {
             let _span = debug_span!("fcr_rebuild_assignments").entered();
-            self.slot_assignments =
-                SlotAssignments::new(head_state, spec, Some(&self.slot_assignments))?;
+            self.slot_assignments = SlotAssignments::with_historical_committees(
+                head_state,
+                spec,
+                Some(&self.slot_assignments),
+                |epoch| {
+                    let Some(root) = boundary_block_root(epoch) else {
+                        return Ok(None);
+                    };
+                    let state = load_checkpoint_state(Checkpoint { root, epoch }, epoch)?;
+                    state
+                        .initialize_committee_cache(epoch, spec)
+                        .map(Some)
+                        .map_err(Error::CommitteeCacheError)
+                },
+            )?;
         }
 
         let head_balance_key = BalanceSourceKey::compute(head_state, head_root)?;
@@ -362,44 +387,56 @@ impl FastConfirmationRule {
             self.head_balance_source = BalanceSourceData::new(head_state, head_root, spec)?;
         }
 
+        let current_epoch = current_slot.epoch(E::slots_per_epoch());
+        let previous = &self.previous_epoch_observed_justified;
+        let current = &self.current_epoch_observed_justified;
+        let mut read_checkpoint = |checkpoint: Checkpoint| {
+            let epoch = balance_source_epoch(checkpoint, current_epoch, spec);
+            if current.checkpoint() == checkpoint && current.balances().key.epoch() == epoch {
+                return Ok(current.clone());
+            }
+            if previous.checkpoint() == checkpoint && previous.balances().key.epoch() == epoch {
+                return Ok(previous.clone());
+            }
+            let state = load_checkpoint_state(checkpoint, epoch)?;
+            if state.current_epoch() != epoch {
+                return Err(Error::MissingCheckpointState(checkpoint));
+            }
+            Ok(CheckpointAndBalance::new(
+                checkpoint,
+                BalanceSourceData::new(&state, checkpoint.root, spec)?,
+            ))
+        };
+
+        // The first slot processed after Izar activation can be a skipped slot. Refresh both
+        // snapshots by their own checkpoint roots even when there is no rotation.
+        if self.will_rotate::<E>(current_slot) {
+            let previous = read_checkpoint(current.checkpoint())?;
+            self.current_epoch_observed_justified =
+                read_checkpoint(self.previous_epoch_greatest_unrealized_checkpoint)?;
+            self.previous_epoch_observed_justified = previous;
+        } else if current.balances().key.epoch()
+            != balance_source_epoch(current.checkpoint(), current_epoch, spec)
+            || previous.balances().key.epoch()
+                != balance_source_epoch(previous.checkpoint(), current_epoch, spec)
+        {
+            let refreshed_current = read_checkpoint(current.checkpoint())?;
+            let refreshed_previous = if current.checkpoint() == previous.checkpoint() {
+                refreshed_current.clone()
+            } else {
+                read_checkpoint(previous.checkpoint())?
+            };
+            self.current_epoch_observed_justified = refreshed_current;
+            self.previous_epoch_observed_justified = refreshed_previous;
+        }
+
         // Spec: update_fast_confirmation_variables must be called at most once per slot.
         if self.last_update_slot.is_none_or(|s| current_slot > s) {
-            // Rotate the slot heads unconditionally, once per slot (spec).
             self.previous_slot_head = self.current_slot_head;
             self.current_slot_head = head_root;
-
-            // At last slot of epoch: snapshot greatest unrealized justified.
             if is_start_slot_at_epoch::<E>(current_slot.safe_add(1)?) {
                 self.previous_epoch_greatest_unrealized_checkpoint =
                     *unrealized_justified_checkpoint;
-            }
-
-            // At first slot of epoch: rotate the (checkpoint, balances) pairs. `previous` takes
-            // `current`'s snapshot (spec-equal, no O(V) re-derive); `current` is rebuilt in one
-            // step so the pair stays coherent, with balances from the new checkpoint's state
-            // (spec: `store.checkpoint_states[checkpoint]`) evaluated at the checkpoint's epoch.
-            // The first conjunct of `will_rotate` is always true inside the once-per-slot guard.
-            if self.will_rotate::<E>(current_slot) {
-                let new_current_cp = self.previous_epoch_greatest_unrealized_checkpoint;
-                let new_current =
-                    if new_current_cp == self.current_epoch_observed_justified.checkpoint() {
-                        // Same checkpoint keys the same `checkpoint_states` entry — reuse the snapshot.
-                        self.current_epoch_observed_justified.clone()
-                    } else {
-                        let checkpoint_state = checkpoint_state
-                            .ok_or(Error::MissingCheckpointState(new_current_cp))?;
-                        // Sanity: the supplied state must be the checkpoint's state, advanced to the
-                        // checkpoint's epoch.
-                        if checkpoint_state.current_epoch() != new_current_cp.epoch {
-                            return Err(Error::MissingCheckpointState(new_current_cp));
-                        }
-                        CheckpointAndBalance::new(new_current_cp, {
-                            let _span = debug_span!("fcr_rebuild_current_balance").entered();
-                            BalanceSourceData::new(checkpoint_state, new_current_cp.root, spec)?
-                        })
-                    };
-                self.previous_epoch_observed_justified =
-                    std::mem::replace(&mut self.current_epoch_observed_justified, new_current);
             }
 
             self.last_update_slot = Some(current_slot);
@@ -1091,7 +1128,7 @@ impl FastConfirmationRule {
             return Ok(0);
         }
 
-        if is_full_validator_set_covered::<E>(start_slot, end_slot)? {
+        if !balance_source.core_only && is_full_validator_set_covered::<E>(start_slot, end_slot)? {
             return Ok(balance_source.total_active_balance);
         }
 
@@ -1887,7 +1924,8 @@ mod tests {
             &checkpoint,
             state.slot(),
             &state,
-            None,
+            &mut |checkpoint, _| Err(Error::MissingCheckpointState(checkpoint)),
+            |_| None,
             &spec,
         )
         .expect("update variables");
@@ -1897,7 +1935,8 @@ mod tests {
         assert_eq!(
             fcr.head_balance_source.key,
             BalanceSourceKey::SlashingsPresent {
-                head_block_root: head_root_b
+                head_block_root: head_root_b,
+                epoch: state.current_epoch(),
             }
         );
         assert_ne!(fcr.head_balance_source.key, pre_slashing_key);
@@ -1909,14 +1948,16 @@ mod tests {
             &checkpoint,
             state.slot(),
             &state,
-            None,
+            &mut |checkpoint, _| Err(Error::MissingCheckpointState(checkpoint)),
+            |_| None,
             &spec,
         )
         .expect("update variables");
         assert_eq!(
             fcr.head_balance_source.key,
             BalanceSourceKey::SlashingsPresent {
-                head_block_root: head_root_c
+                head_block_root: head_root_c,
+                epoch: state.current_epoch(),
             }
         );
     }

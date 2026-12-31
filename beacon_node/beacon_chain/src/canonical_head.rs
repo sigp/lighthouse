@@ -1383,14 +1383,6 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             ))
         })?;
 
-        // Load the checkpoint state if it will be required.
-        let checkpoint_state = fcr
-            .checkpoint_state_needed::<T::EthSpec>(current_slot)
-            .map(|checkpoint| {
-                Self::load_fcr_checkpoint_state(store, builder_onboarding_cache, checkpoint)
-            })
-            .transpose()?;
-
         let old_update_slot = fcr.last_update_slot();
         fcr.on_fast_confirmation::<T::EthSpec>(
             head_root,
@@ -1401,7 +1393,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             votes,
             equivocating_indices,
             &head_state,
-            checkpoint_state.as_ref(),
+            |checkpoint, epoch| {
+                Self::load_fcr_checkpoint_state(store, builder_onboarding_cache, checkpoint, epoch)
+            },
             &store.spec,
         )?;
 
@@ -1444,9 +1438,12 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         store: &BeaconStore<T>,
         spec: &ChainSpec,
     ) -> Result<FastConfirmationRule, FastConfirmationError> {
-        let target_slot = finalized_checkpoint
-            .epoch
-            .start_slot(T::EthSpec::slots_per_epoch());
+        let epoch = fast_confirmation::balance_source_epoch(
+            finalized_checkpoint,
+            snapshot.beacon_state.current_epoch(),
+            spec,
+        );
+        let target_slot = epoch.start_slot(T::EthSpec::slots_per_epoch());
         let snapshot_is_checkpoint_state = snapshot.beacon_block_root == finalized_checkpoint.root
             && snapshot.beacon_state.slot() == target_slot;
         let loaded_checkpoint_state = if snapshot_is_checkpoint_state {
@@ -1456,6 +1453,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 store,
                 None,
                 finalized_checkpoint,
+                epoch,
             )?)
         };
         FastConfirmationRule::new(
@@ -1481,6 +1479,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         store: &BeaconStore<T>,
         builder_onboarding_cache: Option<&OnboardBuildersCache>,
         checkpoint: Checkpoint,
+        epoch: Epoch,
     ) -> Result<BeaconState<T::EthSpec>, FastConfirmationError> {
         let block = store
             .get_blinded_block(&checkpoint.root)
@@ -1489,13 +1488,22 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 block: checkpoint.root,
                 epoch: checkpoint.epoch,
             })?;
-        let target_slot = checkpoint.epoch.start_slot(T::EthSpec::slots_per_epoch());
-        let (state_root, mut state) = store
-            .get_advanced_hot_state(checkpoint.root, target_slot, block.state_root())
-            .map_err(|e| FastConfirmationError::UnableToObtainCheckpointState(format!("{e:?}")))?
-            .ok_or_else(|| {
-                FastConfirmationError::UnableToObtainCheckpointState("not found".to_owned())
-            })?;
+        let target_slot = epoch.start_slot(T::EthSpec::slots_per_epoch());
+        let original_state_root = block.state_root();
+        let (state_root, mut state) = if block.slot() < store.get_split_slot() {
+            store
+                .get_state(&original_state_root, Some(block.slot()), true)
+                .map(|state| state.map(|state| (original_state_root, state)))
+        } else {
+            store.get_advanced_hot_state(checkpoint.root, target_slot, original_state_root)
+        }
+        .map_err(|e| FastConfirmationError::UnableToObtainCheckpointState(format!("{e:?}")))?
+        .ok_or_else(|| {
+            FastConfirmationError::UnableToObtainCheckpointState(format!(
+                "missing state for {:?}",
+                checkpoint.root
+            ))
+        })?;
         if state.slot() < target_slot {
             complete_state_advance(
                 &mut state,
