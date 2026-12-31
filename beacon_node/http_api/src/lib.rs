@@ -780,10 +780,7 @@ pub async fn serve<T: BeaconChainTypes>(
                     let data = api_types::BlockHeaderData {
                         root,
                         canonical: true,
-                        header: api_types::BlockHeaderAndSignature {
-                            message: block.message().block_header(),
-                            signature: block.signature().clone().into(),
-                        },
+                        header: block.signed_block_header(),
                     };
 
                     Ok(api_types::GenericResponse::from(vec![data])
@@ -824,10 +821,7 @@ pub async fn serve<T: BeaconChainTypes>(
                     let data = api_types::BlockHeaderData {
                         root,
                         canonical,
-                        header: api_types::BlockHeaderAndSignature {
-                            message: block.message().block_header(),
-                            signature: block.signature().clone().into(),
-                        },
+                        header: block.signed_block_header(),
                     };
 
                     Ok(api_types::ExecutionOptimisticFinalizedResponse {

@@ -29,7 +29,7 @@ use types::{
     Checkpoint, DataColumnSidecar, DataColumnSubnetId, EthSpec, ExecPayload, ForkName,
     ForkVersionDecode, Hash256, PartialDataColumn, PartialDataColumnFulu, PartialDataColumnGloas,
     PartialDataColumnGroupId, PartialDataColumnHeader, PartialDataColumnSidecarFulu,
-    PartialDataColumnSidecarGloas, PayloadAttestationMessage, ProposerSlashing,
+    PartialDataColumnSidecarGloas, PayloadAttestationMessage, ProposerSlashingBase,
     SignedAggregateAndProof, SignedAggregateAndProofElectra, SignedAggregateAndProofGloas,
     SignedBeaconBlock, SignedBlsToExecutionChange, SignedContributionAndProof,
     SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
@@ -580,11 +580,11 @@ impl<E: EthSpec> GossipTester<E> {
         message_id: MessageId,
         peer_id: PeerId,
     ) -> Result<(), Error> {
-        let slashing: ProposerSlashing =
+        let slashing: ProposerSlashingBase =
             ssz_decode_file(&path.join(format!("{}.ssz_snappy", message_meta.message)))?;
 
         self.network_beacon_processor
-            .process_gossip_proposer_slashing(message_id, peer_id, slashing);
+            .process_gossip_proposer_slashing(message_id, peer_id, slashing.into());
         Ok(())
     }
 

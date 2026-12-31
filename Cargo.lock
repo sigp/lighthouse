@@ -7152,6 +7152,7 @@ dependencies = [
  "store",
  "superstruct",
  "tokio",
+ "tracing",
  "typenum",
  "types",
 ]
@@ -9245,6 +9246,7 @@ dependencies = [
  "tree_hash_derive",
  "typenum",
  "types",
+ "xmss",
 ]
 
 [[package]]
@@ -9449,6 +9451,7 @@ dependencies = [
  "tree_hash",
  "typenum",
  "types",
+ "xmss",
 ]
 
 [[package]]

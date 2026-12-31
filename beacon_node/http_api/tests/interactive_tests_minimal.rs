@@ -5,7 +5,7 @@ use beacon_chain::test_utils::{
 };
 use eth2::types::StateId;
 use http_api::test_utils::InteractiveTester;
-use types::{Epoch, EthSpec, ForkName, Slot, Spec};
+use types::{Epoch, EthSpec, Slot, Spec};
 
 type E = Spec;
 
@@ -14,7 +14,7 @@ type E = Spec;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn state_by_root_pruned_from_fork_choice() {
     let validator_count = 24;
-    let spec = ForkName::latest().make_genesis_spec(E::default_spec());
+    let spec = test_spec::<E>();
 
     let tester = InteractiveTester::<E>::new_with_initializer_and_mutator(
         Some(spec.clone()),

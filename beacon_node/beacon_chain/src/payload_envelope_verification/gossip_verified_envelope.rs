@@ -684,7 +684,7 @@ mod tests {
         ExecutionPayloadBid, ExecutionPayloadEnvelopeGloas, ExecutionPayloadEnvelopeHeze,
         ExecutionPayloadEnvelopeRef, ExecutionPayloadGloas, ExecutionRequestsGloas,
         ExecutionRequestsHeze, ForkName, Graffiti, Hash256, InconsistentFork, SignedBeaconBlock,
-        SignedExecutionPayloadBid, Slot, Spec, SyncAggregate, Withdrawal, WithdrawalRequest,
+        SignedExecutionPayloadBidBase, Slot, Spec, SyncAggregate, Withdrawal, WithdrawalRequest,
     };
 
     use super::verify_envelope_consistency;
@@ -733,7 +733,7 @@ mod tests {
                 sync_aggregate: SyncAggregate::empty(),
                 bls_to_execution_changes: ProgressiveVariableList::empty(),
                 parent_execution_requests: ExecutionRequestsGloas::default(),
-                signed_execution_payload_bid: SignedExecutionPayloadBid::empty(),
+                signed_execution_payload_bid: SignedExecutionPayloadBidBase::empty(),
                 payload_attestations: ProgressiveVariableList::empty(),
                 _phantom: PhantomData,
             },

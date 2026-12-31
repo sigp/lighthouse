@@ -1248,7 +1248,7 @@ impl TestRig {
         let mut block = (*range_sync_block.block_cloned()).clone();
         let blobs = range_sync_block.block_data().blobs();
         let columns = range_sync_block.data_columns();
-        *block.signature_mut() = self.valid_signature();
+        *block.signature_bls_mut().unwrap() = self.valid_signature();
         self.re_insert_block(Arc::new(block), blobs, columns);
     }
 
@@ -1338,7 +1338,7 @@ impl TestRig {
                         AvailableEnvelope::new(
                             envelope,
                             columns.unwrap_or_default(),
-                            &bid.message,
+                            bid.message(),
                             &self.harness.chain.custody_context,
                         )
                     })

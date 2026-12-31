@@ -85,8 +85,8 @@ impl<E: EthSpec> Slasher<E> {
     }
 
     /// Accept a block from the network and queue it for processing.
-    pub fn accept_block_header(&self, block_header: SignedBeaconBlockHeader) {
-        self.block_queue.queue(block_header);
+    pub fn accept_block_header(&self, block_header: impl Into<SignedBeaconBlockHeader>) {
+        self.block_queue.queue(block_header.into());
     }
 
     /// Apply queued blocks and attestations to the on-disk database, and detect slashings!

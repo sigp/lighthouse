@@ -527,7 +527,8 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
                         &self.task_executor,
                     )
                     .await?;
-                Ok(SignedBeaconBlock::from_block(block, signature))
+                SignedBeaconBlock::from_block(block, signature)
+                    .map_err(|e| Error::Middleware(format!("Cannot sign block: {e:?}")))
             }
             Ok(Safe::SameData) => {
                 warn!("Skipping signing of previously signed block");
@@ -737,7 +738,8 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         let signing_context = self.signing_context(Domain::AggregateAndProof, signing_epoch);
 
         let message =
-            AggregateAndProof::from_attestation(aggregator_index, aggregate, selection_proof);
+            AggregateAndProof::from_attestation(aggregator_index, aggregate, selection_proof)
+                .map_err(|e| Error::Middleware(format!("Cannot aggregate: {e:?}")))?;
 
         let signing_method = self.doppelganger_checked_signing_method(validator_pubkey)?;
         let signature = signing_method
@@ -1513,9 +1515,8 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
             .await
             .map_err(Error::SpecificError)?;
 
-        Ok(SignedExecutionPayloadEnvelope::from_envelope(
-            envelope, signature,
-        ))
+        SignedExecutionPayloadEnvelope::from_envelope(envelope, signature)
+            .map_err(|e| Error::Middleware(format!("Cannot sign payload envelope: {e:?}")))
     }
 
     async fn sign_proposer_preferences(

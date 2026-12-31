@@ -376,6 +376,22 @@ impl<T, E> SszStaticHandler<T, E> {
         Self::for_forks(vec![ForkName::Heze])
     }
 
+    pub fn izar_only() -> Self {
+        Self::for_forks(vec![ForkName::Izar])
+    }
+
+    pub fn pre_izar() -> Self {
+        Self::for_forks(ForkName::list_all()[..9].to_vec())
+    }
+
+    pub fn gloas_through_heze() -> Self {
+        Self::for_forks(vec![ForkName::Gloas, ForkName::Heze])
+    }
+
+    pub fn electra_through_heze() -> Self {
+        Self::for_forks(ForkName::list_all()[5..9].to_vec())
+    }
+
     pub fn altair_and_later() -> Self {
         Self::for_forks(ForkName::list_all()[1..].to_vec())
     }

@@ -16,8 +16,8 @@ use types::{
     Domain, Epoch, EthSpec, ExecutionBlockHash, ExecutionPayloadBid, ExecutionPayloadEnvelope,
     ExecutionPayloadGloas, ExecutionPayloadHeader, ExecutionPayloadHeaderFulu, ExecutionRequests,
     Hash256, ProposerPreferences, SignedBeaconBlock, SignedExecutionPayloadBid,
-    SignedExecutionPayloadEnvelope, SignedProposerPreferences, SignedRoot, Slot, Spec,
-    consts::gloas::PAYLOAD_BUILDER_VERSION,
+    SignedExecutionPayloadBidBase, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
+    SignedRoot, Slot, Spec, consts::gloas::PAYLOAD_BUILDER_VERSION,
 };
 
 use proto_array::{Block as ProtoBlock, ExecutionStatus};
@@ -213,10 +213,11 @@ impl TestContext {
         );
         let message = bid.signing_root(domain);
         let signature = self.keypairs[bid.builder_index as usize].sk.sign(message);
-        Arc::new(SignedExecutionPayloadBid {
+        SignedExecutionPayloadBidBase {
             message: bid,
             signature,
-        })
+        }
+        .into()
     }
 
     fn gossip_ctx(&self) -> GossipVerificationContext<'_, T> {
@@ -259,7 +260,7 @@ impl TestContext {
         value: u64,
         parent_block_root: Hash256,
     ) -> Arc<SignedExecutionPayloadBid<E>> {
-        Arc::new(SignedExecutionPayloadBid {
+        SignedExecutionPayloadBidBase {
             message: ExecutionPayloadBid {
                 slot,
                 builder_index,
@@ -272,7 +273,8 @@ impl TestContext {
                 ..ExecutionPayloadBid::default()
             },
             signature: Signature::empty(),
-        })
+        }
+        .into()
     }
 
     fn slot_1_proto_block(
@@ -349,7 +351,7 @@ impl TestContext {
         self.store
             .put_payload_envelope(
                 &block_root,
-                &SignedExecutionPayloadEnvelope::from_envelope(envelope, Signature::empty()),
+                &SignedExecutionPayloadEnvelope::with_empty_signature(envelope),
             )
             .expect("should store payload envelope");
     }
@@ -675,7 +677,7 @@ fn block_hash_equals_parent_block_hash() {
     seed_preferences(&ctx, slot, Address::ZERO, 30_000_000);
 
     let parent_block_hash = ctx.execution_parent_hash();
-    let bid = Arc::new(SignedExecutionPayloadBid {
+    let bid = SignedExecutionPayloadBidBase {
         message: ExecutionPayloadBid {
             slot,
             gas_limit: 30_000_000,
@@ -686,7 +688,8 @@ fn block_hash_equals_parent_block_hash() {
             ..ExecutionPayloadBid::default()
         },
         signature: Signature::empty(),
-    });
+    }
+    .into();
     let result = GossipVerifiedPayloadBid::new(bid, &gossip);
     assert!(matches!(
         result,
@@ -836,7 +839,7 @@ fn execution_payment_nonzero() {
     let slot = Slot::new(1);
     seed_preferences(&ctx, slot, Address::ZERO, 30_000_000);
 
-    let bid = Arc::new(SignedExecutionPayloadBid {
+    let bid = SignedExecutionPayloadBidBase {
         message: ExecutionPayloadBid {
             slot,
             gas_limit: 30_000_000,
@@ -847,7 +850,8 @@ fn execution_payment_nonzero() {
             ..ExecutionPayloadBid::default()
         },
         signature: Signature::empty(),
-    });
+    }
+    .into();
     let result = GossipVerifiedPayloadBid::new(bid, &gossip);
     assert!(matches!(
         result,
@@ -956,7 +960,7 @@ fn bid_state_conditions_reject_uncoverable_bid() {
         100,
         ctx.genesis_block_root,
     );
-    assert!(verify_bid_state_conditions(&coverable.message, state, &ctx.spec).is_ok());
+    assert!(verify_bid_state_conditions(coverable.message(), state, &ctx.spec).is_ok());
 
     let uncoverable = ctx.make_signed_bid(
         slot,
@@ -967,7 +971,7 @@ fn bid_state_conditions_reject_uncoverable_bid() {
         ctx.genesis_block_root,
     );
     assert!(matches!(
-        verify_bid_state_conditions(&uncoverable.message, state, &ctx.spec),
+        verify_bid_state_conditions(uncoverable.message(), state, &ctx.spec),
         Err(PayloadBidError::BuilderCantCoverBid { .. })
     ));
 }
@@ -990,7 +994,7 @@ fn bid_state_conditions_reject_inactive_builder_before_coverage() {
         ctx.genesis_block_root,
     );
     assert!(matches!(
-        verify_bid_state_conditions(&bid.message, state, &ctx.spec),
+        verify_bid_state_conditions(bid.message(), state, &ctx.spec),
         Err(PayloadBidError::InvalidBuilder { .. })
     ));
 }
@@ -1025,7 +1029,7 @@ fn bid_state_conditions_reject_wrong_version_before_coverage() {
         ctx.genesis_block_root,
     );
     assert!(matches!(
-        verify_bid_state_conditions(&bid.message, &state, &ctx.spec),
+        verify_bid_state_conditions(bid.message(), &state, &ctx.spec),
         Err(PayloadBidError::InvalidBuilderVersion { .. })
     ));
 }
@@ -1125,7 +1129,7 @@ fn invalid_blob_kzg_commitments() {
         .map(|_| KzgCommitment::empty_for_testing())
         .collect();
 
-    let bid = Arc::new(SignedExecutionPayloadBid {
+    let bid = SignedExecutionPayloadBidBase {
         message: ExecutionPayloadBid {
             slot,
             builder_index: 0,
@@ -1139,7 +1143,8 @@ fn invalid_blob_kzg_commitments() {
             ..ExecutionPayloadBid::default()
         },
         signature: Signature::empty(),
-    });
+    }
+    .into();
     let result = GossipVerifiedPayloadBid::new(bid, &gossip);
     assert!(matches!(
         result,
@@ -1166,7 +1171,7 @@ fn bad_signature() {
         0,
         ctx.genesis_block_root,
     );
-    let bid_parent = BidParent::from_bid(&bid.message);
+    let bid_parent = BidParent::from_bid(bid.message());
     let result = GossipVerifiedPayloadBid::new(bid, &gossip);
     assert!(matches!(result, Err(PayloadBidError::BadSignature)));
     assert_eq!(ctx.bid_cache.builder_bid_count(&slot, bid_parent, 0), 0);
@@ -1299,8 +1304,8 @@ fn two_builders_coexist_in_cache() {
         .bid_cache
         .get_highest_bid(slot, bid_parent)
         .expect("should have highest bid");
-    assert_eq!(highest.message.value, 1);
-    assert_eq!(highest.message.builder_index, 1);
+    assert_eq!(highest.message().value, 1);
+    assert_eq!(highest.message().builder_index, 1);
 }
 
 #[test]

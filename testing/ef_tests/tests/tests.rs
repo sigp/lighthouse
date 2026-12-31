@@ -43,7 +43,7 @@ fn operations_exit() {
 
 #[test]
 fn operations_proposer_slashing() {
-    OperationsHandler::<Spec, ProposerSlashing>::default().run();
+    OperationsHandler::<Spec, ProposerSlashingBase>::default().run();
 }
 
 #[test]
@@ -270,7 +270,7 @@ mod ssz_static {
         BuilderPendingWithdrawal, ConsolidationRequest, DepositRequest, ExecutionPayloadBid,
         IndexedPayloadAttestation, LightClientBootstrapAltair, PayloadAttestation,
         PayloadAttestationData, PayloadAttestationMessage, PendingDeposit,
-        PendingPartialWithdrawal, SignedExecutionPayloadBid, WithdrawalRequest, *,
+        PendingPartialWithdrawal, SignedExecutionPayloadBidBase, WithdrawalRequest, *,
     };
 
     ssz_static_test!(attestation_data, AttestationData);
@@ -303,13 +303,21 @@ mod ssz_static {
     fn pending_attestation() {
         SszStaticHandler::<PendingAttestation<Spec>, Spec>::base_only().run();
     }
-    ssz_static_test!(proposer_slashing, ProposerSlashing);
+    #[test]
+    fn proposer_slashing() {
+        SszStaticHandler::<ProposerSlashingBase, Spec>::pre_izar().run();
+        SszStaticHandler::<ProposerSlashingIzar, Spec>::izar_only().run();
+    }
     ssz_static_test!(
         signed_beacon_block,
         SszStaticWithSpecHandler,
         SignedBeaconBlock<_>
     );
-    ssz_static_test!(signed_beacon_block_header, SignedBeaconBlockHeader);
+    #[test]
+    fn signed_beacon_block_header() {
+        SszStaticHandler::<SignedBeaconBlockHeaderBase, Spec>::pre_izar().run();
+        SszStaticHandler::<SignedBeaconBlockHeaderIzar, Spec>::izar_only().run();
+    }
     ssz_static_test!(signed_voluntary_exit, SignedVoluntaryExit);
     ssz_static_test!(signing_data, SigningData);
     ssz_static_test!(validator, Validator);
@@ -319,26 +327,30 @@ mod ssz_static {
     fn attestation() {
         SszStaticHandler::<AttestationBase<Spec>, Spec>::pre_electra().run();
         SszStaticHandler::<AttestationElectra<Spec>, Spec>::electra_through_fulu().run();
-        SszStaticHandler::<AttestationGloas<Spec>, Spec>::gloas_and_later().run();
+        SszStaticHandler::<AttestationGloas<Spec>, Spec>::gloas_through_heze().run();
+        SszStaticHandler::<AttestationIzar<Spec>, Spec>::izar_only().run();
     }
 
     #[test]
     fn single_attestation() {
-        SszStaticHandler::<SingleAttestation, Spec>::electra_and_later().run();
+        SszStaticHandler::<SingleAttestation, Spec>::electra_through_heze().run();
+        SszStaticHandler::<SingleAttestationIzar, Spec>::izar_only().run();
     }
 
     #[test]
     fn attester_slashing() {
         SszStaticHandler::<AttesterSlashingBase<Spec>, Spec>::pre_electra().run();
         SszStaticHandler::<AttesterSlashingElectra<Spec>, Spec>::electra_through_fulu().run();
-        SszStaticHandler::<AttesterSlashingGloas<Spec>, Spec>::gloas_and_later().run();
+        SszStaticHandler::<AttesterSlashingGloas<Spec>, Spec>::gloas_through_heze().run();
+        SszStaticHandler::<AttesterSlashingIzar<Spec>, Spec>::izar_only().run();
     }
 
     #[test]
     fn indexed_attestation() {
         SszStaticHandler::<IndexedAttestationBase<Spec>, Spec>::pre_electra().run();
         SszStaticHandler::<IndexedAttestationElectra<Spec>, Spec>::electra_through_fulu().run();
-        SszStaticHandler::<IndexedAttestationGloas<Spec>, Spec>::gloas_and_later().run();
+        SszStaticHandler::<IndexedAttestationGloas<Spec>, Spec>::gloas_through_heze().run();
+        SszStaticHandler::<IndexedAttestationIzar<Spec>, Spec>::izar_only().run();
     }
 
     #[test]
@@ -368,6 +380,7 @@ mod ssz_static {
         SszStaticHandler::<BeaconBlockBodyFulu<Spec>, Spec>::fulu_only().run();
         SszStaticHandler::<BeaconBlockBodyGloas<Spec>, Spec>::gloas_only().run();
         SszStaticHandler::<BeaconBlockBodyHeze<Spec>, Spec>::heze_only().run();
+        SszStaticHandler::<BeaconBlockBodyIzar<Spec>, Spec>::izar_only().run();
     }
 
     // Altair and later
@@ -496,7 +509,8 @@ mod ssz_static {
 
     #[test]
     fn signed_execution_payload_bid() {
-        SszStaticHandler::<SignedExecutionPayloadBid<Spec>, Spec>::gloas_and_later().run();
+        SszStaticHandler::<SignedExecutionPayloadBidBase<Spec>, Spec>::gloas_through_heze().run();
+        SszStaticHandler::<SignedExecutionPayloadBidIzar<Spec>, Spec>::izar_only().run();
     }
 
     #[test]
@@ -621,7 +635,8 @@ mod ssz_static {
 
     #[test]
     fn payload_attestation_message() {
-        SszStaticHandler::<PayloadAttestationMessage, Spec>::gloas_and_later().run();
+        SszStaticHandler::<PayloadAttestationMessage, Spec>::gloas_through_heze().run();
+        SszStaticHandler::<PayloadAttestationMessageIzar, Spec>::izar_only().run();
     }
 
     #[test]
@@ -633,12 +648,14 @@ mod ssz_static {
     fn execution_payload_envelope() {
         SszStaticHandler::<ExecutionPayloadEnvelopeGloas<Spec>, Spec>::gloas_only().run();
         SszStaticHandler::<ExecutionPayloadEnvelopeHeze<Spec>, Spec>::heze_only().run();
+        SszStaticHandler::<ExecutionPayloadEnvelopeIzar<Spec>, Spec>::izar_only().run();
     }
 
     #[test]
     fn signed_execution_payload_envelope() {
         SszStaticHandler::<SignedExecutionPayloadEnvelopeGloas<Spec>, Spec>::gloas_only().run();
         SszStaticHandler::<SignedExecutionPayloadEnvelopeHeze<Spec>, Spec>::heze_only().run();
+        SszStaticHandler::<SignedExecutionPayloadEnvelopeIzar<Spec>, Spec>::izar_only().run();
     }
 
     #[test]
@@ -648,7 +665,8 @@ mod ssz_static {
 
     #[test]
     fn signed_proposer_preferences() {
-        SszStaticHandler::<SignedProposerPreferences, Spec>::gloas_and_later().run();
+        SszStaticHandler::<SignedProposerPreferences, Spec>::gloas_through_heze().run();
+        SszStaticHandler::<SignedProposerPreferencesIzar, Spec>::izar_only().run();
     }
 
     // Heze and later

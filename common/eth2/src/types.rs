@@ -642,16 +642,10 @@ pub struct HeadersQuery {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BlockHeaderAndSignature {
-    pub message: BeaconBlockHeader,
-    pub signature: SignatureBytes,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BlockHeaderData {
     pub root: Hash256,
     pub canonical: bool,
-    pub header: BlockHeaderAndSignature,
+    pub header: SignedBeaconBlockHeader,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

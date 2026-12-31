@@ -2,3 +2,18 @@
 # The access audit reports each available handler omitted here as pending.
 ssz_static/AttestationData
 ssz_static/ExecutionRequests
+ssz_static/Attestation
+ssz_static/AttesterSlashing
+ssz_static/BeaconBlock
+ssz_static/BeaconBlockBody
+ssz_static/ExecutionPayloadBid
+ssz_static/ExecutionPayloadEnvelope
+ssz_static/IndexedAttestation
+ssz_static/PayloadAttestationMessage
+ssz_static/ProposerSlashing
+ssz_static/SignedBeaconBlock
+ssz_static/SignedBeaconBlockHeader
+ssz_static/SignedExecutionPayloadBid
+ssz_static/SignedExecutionPayloadEnvelope
+ssz_static/SignedProposerPreferences
+ssz_static/SingleAttestation

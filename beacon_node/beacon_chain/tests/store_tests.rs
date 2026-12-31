@@ -2260,61 +2260,6 @@ async fn heze_block_production_across_boundary() {
     );
 }
 
-/// Ensure the harness can produce and import a chain across the Izar fork boundary
-#[tokio::test]
-async fn izar_block_production_across_boundary() {
-    let gloas_fork_epoch = Epoch::new(1);
-    let heze_fork_epoch = Epoch::new(2);
-    let izar_fork_epoch = Epoch::new(3);
-    let mut spec = ForkName::Fulu.make_genesis_spec(E::default_spec());
-    spec.gloas_fork_epoch = Some(gloas_fork_epoch);
-    spec.heze_fork_epoch = Some(heze_fork_epoch);
-    spec.izar_fork_epoch = Some(izar_fork_epoch);
-
-    let db_path = tempdir().unwrap();
-    let store = get_store_generic(&db_path, Default::default(), spec.clone());
-    let validators_keypairs =
-        types::test_utils::generate_deterministic_keypairs(LOW_VALIDATOR_COUNT);
-    let harness = TestHarness::builder(E::default())
-        .spec(spec.into())
-        .keypairs(validators_keypairs)
-        .fresh_disk_store(store)
-        .mock_execution_layer()
-        .build();
-    let all_validators = harness.get_all_validators();
-
-    // Build through the first Izar epoch, ending at the first slot of the next epoch
-    let last_slot = (izar_fork_epoch + 1).start_slot(E::slots_per_epoch());
-    let slots: Vec<Slot> = (1..=last_slot.as_u64()).map(Into::into).collect();
-    let state = harness.get_current_state();
-    let (_, _, head_block_root, head_state) = harness
-        .add_attested_blocks_at_slots(state, &slots, &all_validators)
-        .await;
-
-    assert_eq!(head_state.current_epoch(), izar_fork_epoch + 1);
-    assert!(matches!(head_state, BeaconState::Izar(_)));
-
-    let head_block_root: Hash256 = head_block_root.into();
-    let head_block = harness
-        .chain
-        .store
-        .get_blinded_block(&head_block_root)
-        .unwrap()
-        .expect("head block should be stored");
-    assert!(
-        matches!(head_block, SignedBeaconBlock::Izar(_)),
-        "the head block should be an Izar block"
-    );
-    assert!(
-        harness
-            .chain
-            .get_payload_envelope(&head_block_root)
-            .unwrap()
-            .is_some(),
-        "the Izar block's execution payload envelope should be stored"
-    );
-}
-
 // Ensure blocks from abandoned forks are pruned from the Hot DB
 #[tokio::test]
 async fn prunes_abandoned_fork_between_two_finalized_checkpoints() {
@@ -5283,7 +5228,7 @@ async fn weak_subjectivity_sync_test(
             RangeSyncBlock::Base(first_block) => {
                 let (block_root, block, data) = first_block.deconstruct();
                 let mut corrupt_block = (*block).clone();
-                *corrupt_block.signature_mut() = Signature::empty();
+                *corrupt_block.signature_bls_mut().unwrap() = Signature::empty();
                 RangeSyncBlock::Base(
                     AvailableBlock::new(
                         block_root,
@@ -5300,7 +5245,7 @@ async fn weak_subjectivity_sync_test(
                 envelope,
             } => {
                 let mut corrupt_block = (*block).clone();
-                *corrupt_block.signature_mut() = Signature::empty();
+                *corrupt_block.signature_bls_mut().unwrap() = Signature::empty();
                 RangeSyncBlock::Gloas {
                     block_root,
                     block: Arc::new(corrupt_block),

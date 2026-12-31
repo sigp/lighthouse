@@ -1402,10 +1402,11 @@ where
             state.genesis_validators_root(),
         );
         let signature = keypair.sk.sign(bid.signing_root(domain));
-        SignedExecutionPayloadBid {
+        SignedExecutionPayloadBidBase {
             message: bid,
             signature,
         }
+        .into()
     }
 
     /// Build the builder-signed envelope answering the bid committed by `block`, consistent with
@@ -1471,6 +1472,7 @@ where
         );
         let signature = keypair.sk.sign(envelope.signing_root(domain));
         SignedExecutionPayloadEnvelope::from_envelope(envelope, signature)
+            .expect("signature type matches the test envelope")
     }
 
     /// Insert a gossip bid from `builder_index` into the chain's bid cache and produce a block
@@ -1650,7 +1652,9 @@ where
                     Arc::unwrap_or_clone(envelope),
                     signature,
                 )
-            });
+            })
+            .transpose()
+            .map_err(BlockProductionError::BeaconStateError)?;
 
         let block_contents: SignedBlockContentsTuple<E> = (signed_block, None);
         Ok((block_contents, signed_envelope, post_block_state))
@@ -1768,10 +1772,11 @@ where
             .sk
             .sign(bid.signing_root(domain));
 
-        Arc::new(SignedExecutionPayloadBid {
+        SignedExecutionPayloadBidBase {
             message: bid,
             signature,
-        })
+        }
+        .into()
     }
 
     /// Sign a beacon block using the proposer's key.
@@ -1942,6 +1947,9 @@ where
                     .set(aggregation_bit_index, true)
                     .unwrap();
                 Attestation::Base(attn)
+            }
+            Attestation::Izar(_) => {
+                return Err(BeaconStateError::MissingForIzar("test XMSS keys").into());
             }
         };
 
@@ -2271,7 +2279,7 @@ where
 
                         attestation.set_aggregation_bit(i, true).unwrap();
 
-                        *attestation.signature_mut() = {
+                        *attestation.signature_bls_mut().unwrap() = {
                             let domain = self.spec.get_domain(
                                 attestation.data().target.epoch,
                                 Domain::BeaconAttester,
@@ -2559,7 +2567,8 @@ where
                             &fork,
                             state.genesis_validators_root(),
                             &self.spec,
-                        );
+                        )
+                        .unwrap();
 
                         Some(signed_aggregate)
                     } else {
@@ -2905,7 +2914,8 @@ where
 
             for i in attestation.attesting_indices_to_vec() {
                 let sk = &self.validator_keypairs[i as usize].sk;
-                attestation.signature_mut().add_assign(&sk.sign(message));
+                let signature = attestation.signature_bls_mut().unwrap();
+                signature.add_assign(&sk.sign(message));
             }
         }
 
@@ -3015,7 +3025,8 @@ where
 
             for i in attestation.attesting_indices_to_vec() {
                 let sk = &self.validator_keypairs[i as usize].sk;
-                attestation.signature_mut().add_assign(&sk.sign(message));
+                let signature = attestation.signature_bls_mut().unwrap();
+                signature.add_assign(&sk.sign(message));
             }
         }
 
@@ -3037,7 +3048,7 @@ where
         }
     }
 
-    pub fn make_proposer_slashing(&self, validator_index: u64) -> ProposerSlashing {
+    pub fn make_proposer_slashing(&self, validator_index: u64) -> ProposerSlashingBase {
         self.make_proposer_slashing_at_slot(validator_index, None)
     }
 
@@ -3045,7 +3056,7 @@ where
         &self,
         validator_index: u64,
         slot_override: Option<Slot>,
-    ) -> ProposerSlashing {
+    ) -> ProposerSlashingBase {
         let mut block_header_1 = self.chain.head_beacon_block().message().block_header();
         block_header_1.proposer_index = validator_index;
         if let Some(slot) = slot_override {
@@ -3066,7 +3077,7 @@ where
             })
             .collect::<Vec<_>>();
 
-        ProposerSlashing {
+        ProposerSlashingBase {
             signed_header_2: signed_block_headers.remove(1),
             signed_header_1: signed_block_headers.remove(0),
         }
@@ -4473,9 +4484,7 @@ pub fn generate_rand_block_and_blobs<E: EthSpec>(
     num_blobs: NumBlobs,
     u: &mut arbitrary::Unstructured,
 ) -> arbitrary::Result<(SignedBeaconBlock<E, FullPayload<E>>, Vec<BlobSidecar<E>>)> {
-    let inner = map_fork_name!(fork_name, BeaconBlock, <_>::arbitrary(&mut *u)?);
-
-    let mut block = SignedBeaconBlock::from_block(inner, Signature::arbitrary(&mut *u)?);
+    let mut block = map_fork_name!(fork_name, SignedBeaconBlock, <_>::arbitrary(&mut *u)?);
     let mut blob_sidecars = vec![];
 
     let bundle = match block {
@@ -4526,7 +4535,7 @@ pub fn generate_rand_block_and_blobs<E: EthSpec>(
             blob: blob.clone(),
             kzg_commitment,
             kzg_proof,
-            signed_block_header: block.signed_block_header(),
+            signed_block_header: block.signed_block_header().as_base().unwrap().clone(),
             kzg_commitment_inclusion_proof: block
                 .message()
                 .body()
@@ -4571,7 +4580,7 @@ pub fn generate_data_column_sidecars_from_block<E: EthSpec>(
             return vec![];
         }
         let num_blobs = kzg_commitments.len();
-        let signed_block_header = block.signed_block_header();
+        let signed_block_header = block.signed_block_header().as_base().unwrap().clone();
         let template_data_columns =
             RuntimeVariableList::<DataColumnSidecarGloas<E>>::from_ssz_bytes(
                 TEST_DATA_COLUMN_SIDECARS_GLOAS_SSZ,
@@ -4614,7 +4623,7 @@ pub fn generate_data_column_sidecars_from_block<E: EthSpec>(
             .body()
             .kzg_commitments_merkle_proof()
             .unwrap();
-        let signed_block_header = block.signed_block_header();
+        let signed_block_header = block.signed_block_header().as_base().unwrap().clone();
 
         // load the precomputed column sidecar to avoid computing them for every block in the tests.
         let template_data_columns =

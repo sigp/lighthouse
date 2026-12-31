@@ -235,7 +235,6 @@ where
             .message()
             .body()
             .proposer_slashings()
-            .iter()
             .try_for_each(|proposer_slashing| {
                 let (set_1, set_2) = proposer_slashing_signature_set(
                     self.state,
@@ -347,12 +346,12 @@ where
     ) -> Result<()> {
         self.sets
             .sets
-            .reserve(block.message().body().voluntary_exits().len());
+            .reserve(block.message().body().voluntary_exits()?.len());
 
         block
             .message()
             .body()
-            .voluntary_exits()
+            .voluntary_exits()?
             .iter()
             .try_for_each(|exit| {
                 let exit =

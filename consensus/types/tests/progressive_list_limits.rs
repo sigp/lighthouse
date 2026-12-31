@@ -61,6 +61,16 @@ fn check_limits<E: EthSpec>() {
         E::MaxBlobCommitmentsPerBlock
     );
 
+    let spec = ForkName::Izar.make_genesis_spec(E::default_spec());
+    let block = BeaconBlockIzar::<E>::empty(&spec);
+    check!(block, body.proposer_slashings, E::MaxProposerSlashings);
+    check!(
+        block,
+        body.attester_slashings,
+        E::MaxAttesterSlashingsElectra
+    );
+    check!(block, body.attestations, E::MaxAttestationsIzar);
+
     let envelope = ExecutionPayloadEnvelopeGloas::<E>::empty();
     check!(envelope, payload.withdrawals, E::MaxWithdrawalsPerPayload);
     check!(
@@ -112,7 +122,7 @@ fn progressive_list_limits() {
 #[test]
 fn progressive_block_body_errors_propagate() {
     type E = Spec;
-    for fork in [ForkName::Gloas, ForkName::Heze, ForkName::Izar] {
+    for fork in [ForkName::Gloas, ForkName::Heze] {
         let spec = fork.make_genesis_spec(E::default_spec());
         let mut block = BeaconBlock::<E>::empty(&spec);
         let mut body = block.body_mut();
@@ -140,11 +150,11 @@ fn progressive_block_body_errors_propagate() {
         }
 
         for _ in 0..<E as EthSpec>::MaxProposerSlashings::to_usize() {
-            body.proposer_slashings_push(test_arbitrary_instance())
+            body.proposer_slashings_push(test_arbitrary_instance::<ProposerSlashingBase>().into())
                 .unwrap();
         }
         assert!(matches!(
-            body.proposer_slashings_push(test_arbitrary_instance()),
+            body.proposer_slashings_push(test_arbitrary_instance::<ProposerSlashingBase>().into()),
             Err(BeaconStateError::SszTypesError(_))
         ));
 

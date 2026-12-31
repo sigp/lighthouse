@@ -1,6 +1,6 @@
 use crate::{
-    Address, BeaconState, BeaconStateError, BlockAccessList, ChainSpec, Domain, Epoch, EthSpec,
-    ExecutionBlockHash, ExecutionPayloadEnvelope, ExecutionPayloadEnvelopeGloas,
+    Address, BeaconState, BeaconStateError, BlockAccessList, BlockSignature, ChainSpec, Domain,
+    Epoch, EthSpec, ExecutionBlockHash, ExecutionPayloadEnvelope, ExecutionPayloadEnvelopeGloas,
     ExecutionPayloadEnvelopeHeze, ExecutionPayloadEnvelopeIzar, ExecutionPayloadEnvelopeRef,
     ExecutionPayloadEnvelopeRefMut, ExecutionPayloadGloas, ExecutionRequestsGloas,
     ExecutionRequestsHeze, ExecutionRequestsIzar, ExecutionRequestsRef, Fork, ForkName,
@@ -14,8 +14,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 use ssz::{Decode, Encode, read_offset};
 use ssz_derive::{Decode, Encode};
 use ssz_types::{FixedVector, VariableList};
+use std::sync::Arc;
 use superstruct::superstruct;
 use tree_hash_derive::TreeHash;
+use xmss::XmssSignature;
 
 #[superstruct(
     variants(Gloas, Heze, Izar),
@@ -44,40 +46,78 @@ use tree_hash_derive::TreeHash;
 pub struct SignedExecutionPayloadEnvelope<E: EthSpec> {
     #[superstruct(flatten)]
     pub message: ExecutionPayloadEnvelope<E>,
+    #[superstruct(only(Gloas, Heze), partial_getter(rename = "signature_bls"))]
     pub signature: Signature,
+    #[superstruct(only(Izar), partial_getter(rename = "signature_izar"))]
+    pub signature: Arc<XmssSignature>,
 }
 
 impl<E: EthSpec> SignedExecutionPayloadEnvelope<E> {
-    /// Create a new `SignedExecutionPayloadEnvelope` from an `ExecutionPayloadEnvelope` and
-    /// `Signature`.
-    pub fn from_envelope(envelope: ExecutionPayloadEnvelope<E>, signature: Signature) -> Self {
+    /// Create a signed envelope, requiring the signature used by the envelope's fork.
+    pub fn from_envelope(
+        envelope: ExecutionPayloadEnvelope<E>,
+        signature: impl Into<BlockSignature>,
+    ) -> Result<Self, BeaconStateError> {
+        match (envelope, signature.into()) {
+            (ExecutionPayloadEnvelope::Gloas(message), BlockSignature::Bls(signature)) => {
+                Ok(Self::Gloas(SignedExecutionPayloadEnvelopeGloas {
+                    message,
+                    signature,
+                }))
+            }
+            (ExecutionPayloadEnvelope::Heze(message), BlockSignature::Bls(signature)) => {
+                Ok(Self::Heze(SignedExecutionPayloadEnvelopeHeze {
+                    message,
+                    signature,
+                }))
+            }
+            (ExecutionPayloadEnvelope::Izar(message), BlockSignature::Xmss(signature)) => {
+                Ok(Self::Izar(SignedExecutionPayloadEnvelopeIzar {
+                    message,
+                    signature,
+                }))
+            }
+            _ => Err(BeaconStateError::IncorrectStateVariant),
+        }
+    }
+
+    pub fn with_empty_signature(envelope: ExecutionPayloadEnvelope<E>) -> Self {
         match envelope {
             ExecutionPayloadEnvelope::Gloas(message) => {
-                Self::Gloas(SignedExecutionPayloadEnvelopeGloas { message, signature })
+                Self::Gloas(SignedExecutionPayloadEnvelopeGloas {
+                    message,
+                    signature: Signature::empty(),
+                })
             }
             ExecutionPayloadEnvelope::Heze(message) => {
-                Self::Heze(SignedExecutionPayloadEnvelopeHeze { message, signature })
+                Self::Heze(SignedExecutionPayloadEnvelopeHeze {
+                    message,
+                    signature: Signature::empty(),
+                })
             }
             ExecutionPayloadEnvelope::Izar(message) => {
-                Self::Izar(SignedExecutionPayloadEnvelopeIzar { message, signature })
+                Self::Izar(SignedExecutionPayloadEnvelopeIzar {
+                    message,
+                    signature: Arc::new(XmssSignature::empty()),
+                })
             }
         }
     }
 
-    /// Destructure into the `ExecutionPayloadEnvelope` and `Signature`.
-    pub fn deconstruct(self) -> (ExecutionPayloadEnvelope<E>, Signature) {
+    /// Destructure into the `ExecutionPayloadEnvelope` and its signature.
+    pub fn deconstruct(self) -> (ExecutionPayloadEnvelope<E>, BlockSignature) {
         match self {
             Self::Gloas(inner) => (
                 ExecutionPayloadEnvelope::Gloas(inner.message),
-                inner.signature,
+                inner.signature.into(),
             ),
             Self::Heze(inner) => (
                 ExecutionPayloadEnvelope::Heze(inner.message),
-                inner.signature,
+                inner.signature.into(),
             ),
             Self::Izar(inner) => (
                 ExecutionPayloadEnvelope::Izar(inner.message),
-                inner.signature,
+                inner.signature.into(),
             ),
         }
     }
@@ -170,7 +210,8 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelope<E> {
 
         let message = self.message().signing_root(domain);
 
-        self.signature().verify(pubkey, message)
+        self.signature_bls()
+            .is_ok_and(|signature| signature.verify(pubkey, message))
     }
 
     /// Verify `self.signature` using keys drawn from the beacon state.
@@ -385,7 +426,10 @@ pub struct SignedExecutionPayloadEnvelopeSummary<E: EthSpec> {
     pub beacon_block_root: Hash256,
     #[superstruct(getter(copy))]
     pub parent_beacon_block_root: Hash256,
+    #[superstruct(only(Gloas, Heze), partial_getter(rename = "signature_bls"))]
     pub signature: Signature,
+    #[superstruct(only(Izar), partial_getter(rename = "signature_izar"))]
+    pub signature: Arc<XmssSignature>,
 }
 
 impl<E: EthSpec> From<&SignedExecutionPayloadEnvelope<E>>
@@ -591,8 +635,7 @@ mod summary_tests {
             let root = Hash256::ZERO;
             let envelope =
                 ExecutionPayloadEnvelope::new(fork, payload, requests, 0, root, root).unwrap();
-            let envelope =
-                SignedExecutionPayloadEnvelope::<E>::from_envelope(envelope, Signature::empty());
+            let envelope = SignedExecutionPayloadEnvelope::<E>::with_empty_signature(envelope);
             let summary = SignedExecutionPayloadEnvelopeSummary::from(&envelope);
             assert_eq!(
                 SignedExecutionPayloadEnvelopeSummary::from_ssz_bytes(

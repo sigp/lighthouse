@@ -120,7 +120,7 @@ async fn produce_block_with_bad_signature_ops(
     {
         let mut signature = AggregateSignature::infinity();
         signature.add_assign(&bad_signature);
-        *attestation.signature_mut() = signature;
+        *attestation.signature_bls_mut().unwrap() = signature;
         let attesting_indices =
             get_attesting_indices_from_state(&head.beacon_state, attestation.to_ref()).unwrap();
         harness
@@ -297,6 +297,7 @@ async fn gloas_block_production_filters_exits_with_parent_partial_withdrawals() 
     );
     let included_exits: Vec<_> = body
         .voluntary_exits()
+        .unwrap()
         .iter()
         .map(|exit| exit.message.validator_index)
         .collect();
@@ -491,12 +492,11 @@ async fn gloas_block_production_without_an_execution_layer_uses_a_builder_bid() 
         .expect("a bid is all an execution-layer-less proposer needs");
 
     assert_eq!(
-        &block
+        block
             .body()
             .signed_execution_payload_bid()
-            .expect("a Gloas block carries a bid")
-            .clone(),
-        bid.as_ref(),
+            .expect("a Gloas block carries a bid"),
+        bid.to_ref(),
         "the proposal must carry the builder's bid, not a local build"
     );
 }

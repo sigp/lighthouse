@@ -335,6 +335,7 @@ impl<E: EthSpec> OperationPool<E> {
         validity_filter: impl FnMut(&CompactAttestationRef<'a, E>) -> bool + Send,
         spec: &'a ChainSpec,
     ) -> impl Iterator<Item = AttMaxCover<'a, E>> + Send {
+        let is_izar = state.fork_name_unchecked().izar_enabled();
         all_attestations
             .get_attestations(checkpoint_key)
             .filter(|att| {
@@ -342,7 +343,11 @@ impl<E: EthSpec> OperationPool<E> {
                     && state.slot() <= att.data.slot + E::slots_per_epoch()
             })
             .filter(validity_filter)
-            .filter(|att| !att.indexed.signature().is_infinity())
+            // A block can only include attestations with the signature type of its fork.
+            .filter(move |att| match att.indexed.signature_bls() {
+                Ok(signature) => !is_izar && !signature.is_infinity(),
+                Err(_) => is_izar,
+            })
             .filter_map(move |att| {
                 AttMaxCover::new(att, state, reward_cache, total_active_balance, spec)
             })
@@ -422,7 +427,9 @@ impl<E: EthSpec> OperationPool<E> {
             )
             .inspect(|_| num_curr_valid += 1);
 
-        let curr_epoch_limit = if fork_name.electra_enabled() {
+        let curr_epoch_limit = if fork_name.izar_enabled() {
+            E::MaxAttestationsIzar::to_usize()
+        } else if fork_name.electra_enabled() {
             E::MaxAttestationsElectra::to_usize()
         } else {
             E::MaxAttestations::to_usize()
@@ -510,10 +517,13 @@ impl<E: EthSpec> OperationPool<E> {
         let proposer_slashings = filter_limit_operations(
             self.proposer_slashings.read().values(),
             |slashing| {
+                // A block can only include slashings with the signature type of its fork.
                 slashing.signature_is_still_valid(&state.fork())
+                    && slashing.as_inner().as_izar().is_ok()
+                        == state.fork_name_unchecked().izar_enabled()
                     && state
                         .validators()
-                        .get(slashing.as_inner().signed_header_1.message.proposer_index as usize)
+                        .get(slashing.as_inner().proposer_index() as usize)
                         .is_some_and(|validator| validator.is_slashable_at(state.current_epoch()))
             },
             |slashing| slashing.as_inner().clone(),
@@ -553,14 +563,20 @@ impl<E: EthSpec> OperationPool<E> {
         let reader = self.attester_slashings.read();
 
         let relevant_attester_slashings = reader.iter().flat_map(|slashing| {
-            if slashing.signature_is_still_valid(&state.fork()) {
+            // A block can only include slashings with the signature type of its fork.
+            if slashing.signature_is_still_valid(&state.fork())
+                && slashing.as_inner().as_izar().is_ok()
+                    == state.fork_name_unchecked().izar_enabled()
+            {
                 AttesterSlashingMaxCover::new(slashing.as_inner().to_ref(), to_be_slashed, state)
             } else {
                 None
             }
         });
 
-        let max_attester_slashings = if state.fork_name_unchecked().electra_enabled() {
+        let max_attester_slashings = if state.fork_name_unchecked().izar_enabled() {
+            E::MaxAttesterSlashingsElectra::to_usize()
+        } else if state.fork_name_unchecked().electra_enabled() {
             E::max_attester_slashings_electra()
         } else {
             E::MaxAttesterSlashings::to_usize()
@@ -1553,10 +1569,12 @@ mod release_tests {
         let proposer_index = 0;
         let slashing1 = harness.make_proposer_slashing(proposer_index);
 
-        let slashing2 = ProposerSlashing {
+        let slashing2 = ProposerSlashingBase {
             signed_header_1: slashing1.signed_header_2.clone(),
             signed_header_2: slashing1.signed_header_1.clone(),
         };
+        let (slashing1, slashing2): (ProposerSlashing, ProposerSlashing) =
+            (slashing1.into(), slashing2.into());
 
         // Both slashings should be valid and accepted by the pool.
         op_pool
@@ -1585,7 +1603,8 @@ mod release_tests {
         validator.exit_epoch = current_epoch;
         validator.withdrawable_epoch = withdrawable_epoch;
 
-        let slashing = harness.make_proposer_slashing(proposer_index as u64);
+        let slashing: ProposerSlashing =
+            harness.make_proposer_slashing(proposer_index as u64).into();
         op_pool.insert_proposer_slashing(slashing.clone().validate(&state, &harness.spec).unwrap());
 
         *state.slot_mut() = withdrawable_epoch.start_slot(Spec::slots_per_epoch());
@@ -1605,7 +1624,7 @@ mod release_tests {
         let state = harness.get_current_state();
         let op_pool = OperationPool::<Spec>::new();
 
-        let slashing = harness.make_proposer_slashing(0);
+        let slashing: ProposerSlashing = harness.make_proposer_slashing(0).into();
         op_pool.insert_proposer_slashing(slashing.clone().validate(&state, &harness.spec).unwrap());
         op_pool.prune_proposer_slashings(&state);
         assert_eq!(
@@ -1689,7 +1708,7 @@ mod release_tests {
         let state = harness.get_current_state();
         let op_pool = OperationPool::<Spec>::new();
 
-        let p_slashing = harness.make_proposer_slashing(1);
+        let p_slashing: ProposerSlashing = harness.make_proposer_slashing(1).into();
         let a_slashing_1 = harness.make_attester_slashing(vec![1, 2, 3, 4]);
         let a_slashing_2 = harness.make_attester_slashing(vec![1, 3, 4]);
         let a_slashing_3 = harness.make_attester_slashing(vec![5, 6]);
@@ -2060,7 +2079,9 @@ mod release_tests {
         let op_pool = OperationPool::<Spec>::new();
 
         // Sign a proposer slashing in Capella with a Capella slot.
-        let slashing1 = harness.make_proposer_slashing_at_slot(0, Some(Slot::new(1)));
+        let slashing1: ProposerSlashing = harness
+            .make_proposer_slashing_at_slot(0, Some(Slot::new(1)))
+            .into();
 
         // Advance to Deneb.
         harness
@@ -2084,7 +2105,9 @@ mod release_tests {
         // Sign a proposer slashing with a Electra slot using the Deneb fork domain.
         //
         // This slashing is valid only before the Electra fork epoch.
-        let slashing2 = harness.make_proposer_slashing_at_slot(1, Some(electra_fork_slot));
+        let slashing2: ProposerSlashing = harness
+            .make_proposer_slashing_at_slot(1, Some(electra_fork_slot))
+            .into();
         let verified_slashing2 = slashing2
             .clone()
             .validate(&deneb_head.beacon_state, &harness.chain.spec)
@@ -2107,7 +2130,9 @@ mod release_tests {
         // Sign a proposer slashing with the Deneb domain and a Capella slot. This is a weird type
         // of slashing that is only valid after the Electra fork because we'll use the Deneb fork
         // domain to verify all prior epochs.
-        let slashing3 = harness.make_proposer_slashing_at_slot(2, Some(Slot::new(1)));
+        let slashing3: ProposerSlashing = harness
+            .make_proposer_slashing_at_slot(2, Some(Slot::new(1)))
+            .into();
         let verified_slashing3 = slashing3
             .clone()
             .validate(&electra_head.beacon_state, &harness.chain.spec)
