@@ -54,6 +54,8 @@ pub const DEFAULT_WEB3SIGNER_KEEP_ALIVE: Option<Duration> = Some(Duration::from_
 // The configuration for initialised validators.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
+    #[serde(default)]
+    pub allow_devnet_pruning: bool,
     pub web3_signer_keep_alive_timeout: Option<Duration>,
     pub web3_signer_max_idle_connections: Option<usize>,
 }
@@ -61,6 +63,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            allow_devnet_pruning: false,
             web3_signer_keep_alive_timeout: DEFAULT_WEB3SIGNER_KEEP_ALIVE,
             web3_signer_max_idle_connections: None,
         }
@@ -151,7 +154,7 @@ pub enum Error {
     UnsupportedTreeCacheLevel {
         path: PathBuf,
         level: u8,
-        supported: &'static [u8],
+        supported: Vec<u8>,
     },
     XmssPublicParameterMismatch,
     XmssKeyGeneration(xmss::Error),
@@ -312,8 +315,15 @@ impl InitializedValidator {
             } if let ValidatorPubkey::Xmss(public_key) = def.voting_public_key => {
                 let path = voting_keystore_path.clone();
                 let definition = def.signing_definition.clone();
+                let allow_devnet_pruning = config.allow_devnet_pruning;
                 let (key, vrf_key, lockfile) = tokio::task::spawn_blocking(move || {
-                    pq_keystore::open(public_key, &path, &definition, deposit_chain_id)
+                    pq_keystore::open(
+                        public_key,
+                        &path,
+                        &definition,
+                        deposit_chain_id,
+                        allow_devnet_pruning,
+                    )
                 })
                 .await
                 .map_err(Error::TokioJoin)??;

@@ -18,7 +18,7 @@ pbkdf2 = { version = "0.12.0", default-features = false }
 rand = { workspace = true }
 scrypt = { version = "0.11.0", default-features = false }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 serde_repr = { workspace = true }
 sha2 = { workspace = true }
 unicode-normalization = "0.1.16"

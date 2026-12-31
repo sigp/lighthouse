@@ -1,4 +1,4 @@
-//! Test cases taken from ERC-8519 at ethereum/ERCs commit 64effface217.
+//! Test cases taken from ERC-8519 at ethereum/ERCs commit 6604c3ba0df3.
 
 #![cfg(test)]
 #![cfg(not(debug_assertions))]
@@ -6,9 +6,9 @@
 use eth2_keystore::{Error, PqAccountSeed, PqKeystore, PqRole};
 
 const PASSWORD: &[u8] = "𝔱𝔢𝔰𝔱𝔭𝔞𝔰𝔰𝔴𝔬𝔯𝔡🔑".as_bytes();
-const ACCOUNT_SEED: &str = "78897286a417216b2c8fed7023496767bff03e25ce194c3c8123ab1a93feaed1";
+const ACCOUNT_SEED: &str = "ee1d40066f53bd0d20a88ab57c1280de92664310e9d761cbbdaeca74a4f423ee";
 const PUBKEY: &str =
-    "a981d7cfc5f9ca875237a6beb0db78ecc00eb892783b39ff49d3bd750b317fb11a4c1b5d14cf2666";
+    "a0269a5e0a6e89aa7d01e5b71fa2d2b1796734a007d57ef201f937965ddd48441e9ab761923d6b4f";
 
 const SCRYPT_VECTOR: &str = include_str!("erc8519/validator-scrypt.json");
 const PBKDF2_VECTOR: &str = include_str!("erc8519/validator-pbkdf2.json");
@@ -23,11 +23,11 @@ fn erc8519_vectors() {
         assert_eq!(hex::encode(account_seed.as_bytes()), ACCOUNT_SEED);
         assert_eq!(
             hex::encode(*account_seed.vrf_seed()),
-            "e5048c4e07939596458c5b78ce63143c8ba44d228254ab5d8e8325349d740b42"
+            "e1519a65ee50baa9d450c011348cc35676a172de941b5f38b627e104001ede12"
         );
         assert_eq!(
             hex::encode(*account_seed.xmss_seed()),
-            "aa81fb7ad2abaadad451a643181480e0c96b3edbfd71a09aea5fe5032072227e"
+            "ba3b36677abd2e43ea745ce0e5edb213f30ed7d9e57d12af13108bfca66f4143"
         );
         assert_eq!(
             keystore
@@ -48,7 +48,7 @@ fn builder_vector() {
     let seed = ks.decrypt(PASSWORD, 1, PqRole::Builder).unwrap();
     assert_eq!(
         hex::encode(seed.as_bytes()),
-        "c7e588290de2bacb01c12a2fdab2e5cb7d92d3eaa0ca7dd4964cc5dadc0004c6"
+        "470b58a1f4c83393bb23a1624580572e97498ee71db90638020242ba5e32dfb8"
     );
     assert!(ks.vrf_root().is_none());
     assert!(!ks.to_json_string().unwrap().contains("vrf_root"));
@@ -94,11 +94,12 @@ fn authenticated_fields() {
 fn context_and_path() {
     let original: serde_json::Value = serde_json::from_str(PBKDF2_VECTOR).unwrap();
     for path in [
-        "m/5326/3600/2/0/0",
-        "m/5326/3600/1/1/0",
-        "m/5326/3600/1/0/2147483648",
-        "m/5326/3600/1/0/+1",
-        "m/5326/3600/1/0/0/0",
+        "m/5326/3600/2/0/0/0",
+        "m/5326/3600/1/1/0/0",
+        "m/5326/3600/1/0/2147483648/0",
+        "m/5326/3600/1/0/0/2147483648",
+        "m/5326/3600/1/0/+1/0",
+        "m/5326/3600/1/0/0",
     ] {
         let mut json = original.clone();
         json["path"] = path.into();
@@ -147,10 +148,10 @@ fn malformed_keystores() {
         ("\"version\": 5", "\"version\": 4"),
         ("leanxmss", "leansphincs"),
         ("aes-256-ctr", "aes-128-ctr"),
-        ("264daa3f303d7259501c93d997d84fe6", "264daa3f303d7259"),
-        ("8e4864769eed6c16", "8e4864769eed"),
-        ("a981d7cfc5f9", "0xa981d7cfc5f9"),
-        ("a981d7cfc5f9", "a981d7cfc5"),
+        ("9e52c11a7896584fcb7adced787c1b07", "264daa3f303d7259"),
+        ("1351dd9ec0b3b384", "8e4864769eed"),
+        ("a0269a5e0a6e", "0xa0269a5e0a6e"),
+        ("a0269a5e0a6e", "a981d7cfc5"),
     ] {
         assert!(PBKDF2_VECTOR.contains(from));
         match PqKeystore::from_json_str(&PBKDF2_VECTOR.replacen(from, to, 1)) {
@@ -182,7 +183,7 @@ fn malformed_keystores() {
 #[test]
 fn encrypt_round_trip() {
     let account_seed = PqAccountSeed::from_bytes([1; 32]);
-    let path = "m/5326/3600/1/0/63";
+    let path = "m/5326/3600/1/0/63/0";
     let encrypt = |password| {
         PqKeystore::encrypt(
             &account_seed,
@@ -217,4 +218,98 @@ fn encrypt_round_trip() {
     for random in ["/crypto/kdf/params/salt", "/crypto/cipher/params/iv"] {
         assert_ne!(first.pointer(random), second.pointer(random));
     }
+}
+
+#[test]
+fn effective_lifetimes_use_exact_json_integers() {
+    for field in ["xmss_log_lifetime", "vrf_log_lifetime"] {
+        for literal in ["32", "32.0", "3.2e1", "32000e-3"] {
+            let json = PBKDF2_VECTOR.replacen('{', &format!("{{\"{field}\":{literal},"), 1);
+            let key = PqKeystore::from_json_str(&json).unwrap();
+            assert!(
+                key.decrypt(PASSWORD, 1, PqRole::Validator).is_ok(),
+                "{literal}"
+            );
+        }
+        for literal in [
+            "31.9999999999999999",
+            "-1",
+            "33",
+            "1e9999",
+            "null",
+            "true",
+            "\"32\"",
+        ] {
+            let json = PBKDF2_VECTOR.replacen('{', &format!("{{\"{field}\":{literal},"), 1);
+            assert!(PqKeystore::from_json_str(&json).is_err(), "{literal}");
+        }
+    }
+    let json = BUILDER_VECTOR.replacen('{', "{\"vrf_log_lifetime\":32,", 1);
+    assert!(PqKeystore::from_json_str(&json).is_err());
+}
+
+#[test]
+fn published_pruned_keystores_require_opt_in() {
+    for (json, role, seed, lifetime) in [
+        (
+            include_str!("erc8519/validator-pruned.json"),
+            PqRole::Validator,
+            0x11,
+            2,
+        ),
+        (
+            include_str!("erc8519/builder-pruned.json"),
+            PqRole::Builder,
+            0x22,
+            0,
+        ),
+    ] {
+        let key = PqKeystore::from_json_str(json).unwrap();
+        assert_eq!(
+            key.decrypt(PASSWORD, 12345, role).err(),
+            Some(Error::PrunedKeyDisabled)
+        );
+        assert_eq!(
+            key.decrypt_with_pruning(PASSWORD, 12345, role, true)
+                .unwrap()
+                .as_bytes(),
+            &[seed; 32]
+        );
+        assert_eq!(key.xmss_log_lifetime(), lifetime);
+        let mut modified: serde_json::Value = serde_json::from_str(json).unwrap();
+        modified
+            .as_object_mut()
+            .unwrap()
+            .remove("xmss_log_lifetime");
+        let modified = PqKeystore::from_json_str(&modified.to_string()).unwrap();
+        assert_eq!(
+            modified.decrypt(PASSWORD, 12345, role).err(),
+            Some(Error::InvalidPasswordOrModifiedKeystore)
+        );
+    }
+}
+
+#[test]
+fn independent_vrf_only_pruning() {
+    let mut json: serde_json::Value = serde_json::from_str(PBKDF2_VECTOR).unwrap();
+    json["chain_id"] = 12345.into();
+    json["path"] = "".into();
+    json["vrf_log_lifetime"] = 0.into();
+    json["vrf_root"] =
+        "382188edb4f959de81718ddfd64528126d5283799071f4ea6ed4f7bab0c5593969cc997906c03978".into();
+    json["crypto"]["checksum"]["message"] =
+        "b861fe008358583660b41aea10c51285759e6b6149ff4a5a7cb7be8f8f61ab1e".into();
+    let key = PqKeystore::from_json_str(&json.to_string()).unwrap();
+    assert_eq!(
+        (key.xmss_log_lifetime(), key.vrf_log_lifetime()),
+        (32, Some(0))
+    );
+    assert_eq!(
+        key.decrypt(PASSWORD, 12345, PqRole::Validator).err(),
+        Some(Error::PrunedKeyDisabled)
+    );
+    assert!(
+        key.decrypt_with_pruning(PASSWORD, 12345, PqRole::Validator, true)
+            .is_ok()
+    );
 }

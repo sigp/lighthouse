@@ -1,0 +1,37 @@
+{
+    "crypto": {
+        "kdf": {
+            "function": "pbkdf2",
+            "params": {
+                "dklen": 64,
+                "c": 262144,
+                "prf": "hmac-sha256",
+                "salt": "1212121212121212121212121212121212121212121212121212121212121212"
+            },
+            "message": ""
+        },
+        "checksum": {
+            "function": "sha256",
+            "params": {},
+            "message": "68769b65992a311387fa0bc46feba4349910523be351662223691c6e280974b1"
+        },
+        "cipher": {
+            "function": "aes-256-ctr",
+            "params": {
+                "iv": "13131313131313131313131313131313"
+            },
+            "message": "07bd9f1d5e28ee0b3bc1ec6865b5ef2e6320361067cfdeab6e332c20cdf03ff2"
+        }
+    },
+    "description": "This is a test keystore that uses PBKDF2 to secure the secret.",
+    "scheme": "leanxmss",
+    "chain_id": 12345,
+    "role": 0,
+    "pubkey": "e286c0b665d14c236e86e5bb44eecb2d059c40fb31264802dba2ecbe51cb73385e36bc95a8d91b54",
+    "vrf_root": "365fafdde7525be731d78ac0bfdafb8cb593515d31a6052319eda46c5613efdb41fd9cb5c8cf4654",
+    "path": "",
+    "uuid": "3e1f7a92-6c4d-4b8e-b5a1-9d2c0f6e7b34",
+    "version": 5,
+    "xmss_log_lifetime": 2,
+    "vrf_log_lifetime": 3
+}

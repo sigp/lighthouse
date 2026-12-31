@@ -71,6 +71,7 @@ pub enum Error {
     InvalidSecretKeyBytes(bls::Error),
     PublicKeyMismatch,
     PqNetworkOrRoleMismatch,
+    PrunedKeyDisabled,
     InvalidPqPath,
     EmptyPassword,
     UnableToSerialize(String),

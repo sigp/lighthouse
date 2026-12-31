@@ -122,20 +122,12 @@ impl Tree {
     }
 
     /// The tree over the bytes of [`Self::cached`]. `None` if the node count is wrong.
-    pub(crate) fn load(pp: &PublicParam, seed: &SecretKey, b: u32, cached: &[u8]) -> Option<Self> {
+    pub(crate) fn load(pp: &PublicParam, seed: &SecretKey, b: u32, level: usize, cached: &[u8]) -> Option<Self> {
         let (cached, []) = cached.as_chunks::<N>() else {
             return None;
         };
-        let level = if cached.len() == cached_nodes(b) {
-            CACHED_LEVEL
-        } else if b as usize == LOG_LIFETIME {
-            [13, 16]
-                .into_iter()
-                .find(|&level| cached.len() == 1 << (LOG_LIFETIME - level))?
-        } else {
-            return None;
-        };
-        Some(Self::over(pp, seed, b, level, cached.to_vec()))
+        (cached.len() == 1 << (b as usize).saturating_sub(level))
+            .then(|| Self::over(pp, seed, b, level, cached.to_vec()))
     }
 
     /// The nodes at the loaded or generated cache level.

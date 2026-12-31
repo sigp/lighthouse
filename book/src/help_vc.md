@@ -7,6 +7,9 @@ When connected to a beacon node, performs the duties of a staked validator
 Usage: lighthouse validator_client [OPTIONS]
 
 Options:
+      --allow-devnet-pruning
+          Allow ERC-8519 keystores with pruned XMSS or VRF trees on a development
+          network configured with --testnet-dir.
       --beacon-nodes <NETWORK_ADDRESSES>
           Comma-separated addresses to one or more beacon node HTTP APIs.
           Default is http://localhost:5052.

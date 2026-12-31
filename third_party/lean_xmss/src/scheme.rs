@@ -168,13 +168,13 @@ pub fn sign(sk: &LeanXmssExpandedSecretKey, message: &Message, leaf_index: LeafI
 impl LeanXmssExpandedSecretKey {
     /// The key of `key_seed` pruned at `b`. Its tree is built, or loaded from `cached` (a public key and the cached
     /// level's bytes). `None` if `b > 32` or `cached` doesn't match.
-    fn new(key_seed: &SecretKey, b: u32, cached: Option<(&LeanXmssPublicKey, &[u8])>) -> Option<Self> {
+    fn new(key_seed: &SecretKey, b: u32, cached: Option<(&LeanXmssPublicKey, usize, &[u8])>) -> Option<Self> {
         let (public_param, mut sk_prf) = key_values(key_seed, &pruned_leaves(b)?);
         let tree = match cached {
             None => Some(Tree::build(&public_param, key_seed, b)),
             // Cheap check first: a wrong seed or `b` gives a wrong public parameter.
-            Some((public_key, _)) if public_key.public_param != public_param => None,
-            Some((_, cached)) => Tree::load(&public_param, key_seed, b, cached),
+            Some((public_key, _, _)) if public_key.public_param != public_param => None,
+            Some((_, level, cached)) => Tree::load(&public_param, key_seed, b, level, cached),
         };
         let key = tree.map(|tree| Self {
             key_seed: *key_seed,
@@ -210,6 +210,23 @@ impl LeanXmssExpandedSecretKey {
     /// `public_key` must come from a trusted place, not from next to the cache: nothing ties its root to the seed, so
     /// a forged root and cache could make the key reuse a one-time key.
     pub fn from_cache_bytes(key_seed: &SecretKey, public_key: &LeanXmssPublicKey, bytes: &[u8]) -> Option<Self> {
+        // The native encoding omits the height. Small pruned ranges can have one
+        // node at several heights, so the authenticated root disambiguates them.
+        [CACHED_LEVEL, 13, 16]
+            .into_iter()
+            .find_map(|level| Self::from_cache_bytes_at_level(key_seed, public_key, level, bytes))
+    }
+
+    /// Restore nodes at the height explicitly recorded by an ERC-8519 cache.
+    pub fn from_cache_bytes_at_level(
+        key_seed: &SecretKey,
+        public_key: &LeanXmssPublicKey,
+        level: usize,
+        bytes: &[u8],
+    ) -> Option<Self> {
+        if ![CACHED_LEVEL, 13, 16].contains(&level) {
+            return None;
+        }
         let (first, rest) = bytes.split_first_chunk()?;
         let (last, cached) = rest.split_first_chunk()?;
         let leaves = LeafIndex::from_le_bytes(*first)..=LeafIndex::from_le_bytes(*last);
@@ -218,7 +235,7 @@ impl LeanXmssExpandedSecretKey {
         if pruned_leaves(b) != Some(leaves) {
             return None;
         }
-        Self::new(key_seed, b, Some((public_key, cached))).filter(|sk| sk.public_key == *public_key)
+        Self::new(key_seed, b, Some((public_key, level, cached))).filter(|sk| sk.public_key == *public_key)
     }
 
     pub fn public_key(&self) -> LeanXmssPublicKey {
@@ -351,7 +368,7 @@ mod tests {
         )
         .unwrap();
         level[above(e, CACHED_LEVEL) as usize] = tree_fold(pp, e, leaf, &signature.path[..CACHED_LEVEL]);
-        let cached = Some((&pk, level.as_flattened()));
+        let cached = Some((&pk, CACHED_LEVEL, level.as_flattened()));
         let sk = LeanXmssExpandedSecretKey::new(&key_seed, LOG_LIFETIME as u32, cached).unwrap();
         let signed = sign(&sk, &message, e);
         assert!(verify(&sk.public_key, &message, &signed));
@@ -406,7 +423,7 @@ mod tests {
         let mut level = made_up_level();
         let b = LOG_LIFETIME as u32;
         level[above(e, CACHED_LEVEL) as usize] = subtree(&pp, &seed, b, e)[CACHED_LEVEL][0];
-        let tree = Tree::load(&pp, &seed, b, level.as_flattened()).unwrap();
+        let tree = Tree::load(&pp, &seed, b, CACHED_LEVEL, level.as_flattened()).unwrap();
         let pk = LeanXmssPublicKey {
             merkle_root: tree.root(),
             public_param: pp,

@@ -7,30 +7,30 @@
                 "n": 262144,
                 "p": 1,
                 "r": 8,
-                "salt": "d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"
+                "salt": "cf891b609508bcbb105fd9147f881d9c9e195e1bbd5817b7185be614015de811"
             },
             "message": ""
         },
         "checksum": {
             "function": "sha256",
             "params": {},
-            "message": "6ad64b52ca76455f15abdc6cbcb57e3fe370f68506a943afb982d75ecdff5d60"
+            "message": "65b3997a19b966955ccbcbc6ceacb60c8cd0aaddb85d3bc9b19de0d5f4c74bbb"
         },
         "cipher": {
             "function": "aes-256-ctr",
             "params": {
-                "iv": "264daa3f303d7259501c93d997d84fe6"
+                "iv": "757fb40f98a9654c92ac2497f32d3e46"
             },
-            "message": "418939abcc4966a0a8e8a9963704429ba647c66579fe594b08964fa5dbce5fb2"
+            "message": "1eff6e1449779c95f5d2c99d3eb9d6a9a741fdbb8b0cb5a8cec360a4ebf343e1"
         }
     },
     "description": "This is a test keystore that uses scrypt to secure the secret.",
     "scheme": "leanxmss",
     "chain_id": 1,
     "role": 0,
-    "pubkey": "a981d7cfc5f9ca875237a6beb0db78ecc00eb892783b39ff49d3bd750b317fb11a4c1b5d14cf2666",
-    "vrf_root": "e22c4092384937850e5376b7976d1455e58a0cd8d7c11f6cdd175c6576fc4149cb2332a32d9582eb",
-    "path": "m/5326/3600/1/0/0",
+    "pubkey": "a0269a5e0a6e89aa7d01e5b71fa2d2b1796734a007d57ef201f937965ddd48441e9ab761923d6b4f",
+    "vrf_root": "52ab4f181f3a989d155dbe786814ad2be2f74e5321ce908cc2ab1c5df996f3f2dc01c333f8dffd3f",
+    "path": "m/5326/3600/1/0/0/0",
     "uuid": "8c5b9f4a-2f0e-4b6d-9a3c-1e7d5f2b8a60",
     "version": 5
 }

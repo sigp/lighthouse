@@ -101,6 +101,46 @@ mod optional_root {
     }
 }
 
+/// Parse the original JSON number without rounding e.g. 31.9999999999999999 to 32.
+/// Serde has already validated the JSON syntax. Only numbers can start with a digit or '-'.
+fn deserialize_lifetime<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
+    let raw = Box::<serde_json::value::RawValue>::deserialize(d)?;
+    exact_lifetime(raw.get())
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("expected an integer from 0 through 32"))
+}
+
+fn exact_lifetime(raw: &str) -> Option<u8> {
+    let unsigned = raw.strip_prefix('-').unwrap_or(raw);
+    if !unsigned.as_bytes().first()?.is_ascii_digit() {
+        return None;
+    }
+    let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = [whole, fraction].concat();
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some(0);
+    }
+    if raw.starts_with('-') {
+        return None;
+    }
+    let significant = digits.trim_end_matches('0');
+    let trailing = i64::try_from(digits.len() - significant.len()).ok()?;
+    let scale = exponent
+        .parse::<i64>()
+        .ok()?
+        .checked_sub(i64::try_from(fraction.len()).ok()?)?
+        .checked_add(trailing)?;
+    // Any nonzero integer <= 32 has at most two digits.
+    let value = significant.parse::<u8>().ok()?;
+    match scale {
+        0 if value <= 32 => Some(value),
+        1 if value <= 3 => Some(value * 10),
+        _ => None,
+    }
+}
+
 /// The public fields bound to the encrypted seed by the checksum.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct PqIdentity {
@@ -132,6 +172,8 @@ impl PqIdentity {
         key: &DerivedKey<DKLEN>,
         iv: &[u8; IV_SIZE],
         message: &[u8; 32],
+        xmss_lifetime: u8,
+        vrf_lifetime: u8,
     ) -> [u8; HASH_SIZE] {
         let mut hasher = Sha256::new();
         hasher.update(&key.as_bytes()[32..]);
@@ -143,6 +185,10 @@ impl PqIdentity {
         }
         hasher.update(self.chain_id.to_be_bytes());
         hasher.update((self.role as u32).to_be_bytes());
+        hasher.update(u32::from(xmss_lifetime).to_be_bytes());
+        if self.role == PqRole::Validator {
+            hasher.update(u32::from(vrf_lifetime).to_be_bytes());
+        }
         hasher.finalize().into()
     }
 }
@@ -160,6 +206,18 @@ struct PqKeystoreJson {
     scheme: Scheme,
     #[serde(flatten)]
     identity: PqIdentity,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lifetime",
+        skip_serializing_if = "Option::is_none"
+    )]
+    xmss_log_lifetime: Option<u8>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lifetime",
+        skip_serializing_if = "Option::is_none"
+    )]
+    vrf_log_lifetime: Option<u8>,
     path: String,
     uuid: Uuid,
     version: Version,
@@ -169,6 +227,9 @@ impl TryFrom<PqKeystoreJson> for PqKeystore {
     type Error = &'static str;
     fn try_from(json: PqKeystoreJson) -> Result<Self, Self::Error> {
         json.identity.validate()?;
+        if json.identity.role == PqRole::Builder && json.vrf_log_lifetime.is_some() {
+            return Err("vrf_log_lifetime is forbidden for builders");
+        }
         Ok(Self(json))
     }
 }
@@ -190,6 +251,7 @@ fn valid_path(path: &str, chain_id: u32, role: PqRole) -> bool {
     parts.next() == Some(Some(chain_id))
         && parts.next() == Some(Some(role as u32))
         && matches!(parts.next(), Some(Some(index)) if index < 1 << 31)
+        && matches!(parts.next(), Some(Some(generation)) if generation < 1 << 31)
         && parts.next().is_none()
 }
 
@@ -242,7 +304,10 @@ impl PqKeystore {
                 checksum: ChecksumModule {
                     function: Sha256Checksum::function(),
                     params: EmptyMap,
-                    message: identity.checksum(&key, &iv, &message).to_vec().into(),
+                    message: identity
+                        .checksum(&key, &iv, &message, 32, 32)
+                        .to_vec()
+                        .into(),
                 },
                 cipher: CipherModule {
                     function: CipherFunction::Aes256Ctr,
@@ -253,6 +318,8 @@ impl PqKeystore {
             description: String::new(),
             scheme: Scheme::LeanXmss,
             identity,
+            xmss_log_lifetime: None,
+            vrf_log_lifetime: None,
             path,
             uuid: Uuid::new_v4(),
             version: Version::V5,
@@ -267,6 +334,17 @@ impl PqKeystore {
         expected_chain_id: u64,
         expected_role: PqRole,
     ) -> Result<PqAccountSeed, Error> {
+        self.decrypt_with_pruning(password, expected_chain_id, expected_role, false)
+    }
+
+    /// Set `allow_devnet_pruning` only when the operator has configured a development network.
+    pub fn decrypt_with_pruning(
+        &self,
+        password: &[u8],
+        expected_chain_id: u64,
+        expected_role: PqRole,
+        allow_devnet_pruning: bool,
+    ) -> Result<PqAccountSeed, Error> {
         let json = &self.0;
         let Crypto { kdf, cipher, .. } = &json.crypto;
         if kdf.function != kdf.params.function() {
@@ -274,7 +352,13 @@ impl PqKeystore {
         }
         let key = decryption_key(password, &kdf.params)?;
         let identity = &json.identity;
-        if identity.checksum(&key, &cipher.params.iv, &cipher.message)[..]
+        if identity.checksum(
+            &key,
+            &cipher.params.iv,
+            &cipher.message,
+            self.xmss_log_lifetime(),
+            self.vrf_log_lifetime().unwrap_or(32),
+        )[..]
             != *json.crypto.checksum.message.as_bytes()
         {
             return Err(Error::InvalidPasswordOrModifiedKeystore);
@@ -285,6 +369,11 @@ impl PqKeystore {
         if !valid_path(&json.path, identity.chain_id, identity.role) {
             return Err(Error::InvalidPqPath);
         }
+        if !allow_devnet_pruning
+            && (self.xmss_log_lifetime() < 32 || self.vrf_log_lifetime().is_some_and(|b| b < 32))
+        {
+            return Err(Error::PrunedKeyDisabled);
+        }
         let mut account_seed = PqAccountSeed::from_bytes(cipher.message);
         apply_aes_256_ctr(&key, &cipher.params.iv, account_seed.as_mut_bytes());
         Ok(account_seed)
@@ -292,6 +381,14 @@ impl PqKeystore {
 
     pub fn pubkey(&self) -> &[u8; PUBKEY_LEN] {
         &self.0.identity.pubkey
+    }
+
+    pub fn xmss_log_lifetime(&self) -> u8 {
+        self.0.xmss_log_lifetime.unwrap_or(32)
+    }
+
+    pub fn vrf_log_lifetime(&self) -> Option<u8> {
+        (self.0.identity.role == PqRole::Validator).then(|| self.0.vrf_log_lifetime.unwrap_or(32))
     }
 
     pub fn vrf_root(&self) -> Option<&[u8; 40]> {

@@ -164,6 +164,9 @@ impl Config {
         cli_args: &ArgMatches,
         validator_client_config: &ValidatorClient,
     ) -> Result<Config, String> {
+        if validator_client_config.allow_devnet_pruning && !cli_args.contains_id("testnet-dir") {
+            return Err("--allow-devnet-pruning requires a development network configured with --testnet-dir".into());
+        }
         let mut config = Config::default();
 
         let default_root_dir = dirs::home_dir()
@@ -267,6 +270,8 @@ impl Config {
             config.beacon_nodes_tls_certs = Some(tls_certs.iter().map(PathBuf::from).collect());
         }
 
+        config.initialized_validators.allow_devnet_pruning =
+            validator_client_config.allow_devnet_pruning;
         config.distributed = validator_client_config.distributed;
         config.stateless_block_production = validator_client_config.stateless_block_production;
 

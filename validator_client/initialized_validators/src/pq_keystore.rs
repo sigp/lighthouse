@@ -11,13 +11,14 @@ use std::path::Path;
 use types::ValidatorPubkey;
 use xmss::{XmssPublicKey, XmssSecretKey};
 
-/// Read a full-range cache into the leanVM representation (inclusive leaf range, then nodes).
-/// Check the two header bytes and the file size before allocating the node buffer.
+/// Read a cache into the leanVM representation (inclusive leaf range, then nodes).
+/// Check the header and the file size before allocating the node buffer.
 fn read_cache(
     path: &Path,
-    levels: &'static [u8],
+    lifetime: u8,
+    levels: &[u8],
     node_size: usize,
-) -> Result<Option<Vec<u8>>, Error> {
+) -> Result<Option<(u8, Vec<u8>)>, Error> {
     let io_error = |e| Error::UnableToReadTreeCache(path.to_owned(), e);
     let invalid = || Error::InvalidTreeCache(path.to_owned());
     let mut file = match File::open(path) {
@@ -25,14 +26,15 @@ fn read_cache(
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io_error(e)),
     };
-    let mut header = [0; 2];
-    file.read_exact(&mut header).map_err(|e| {
+    let header_error = |e: io::Error| {
         if e.kind() == io::ErrorKind::UnexpectedEof {
             invalid()
         } else {
             io_error(e)
         }
-    })?;
+    };
+    let mut header = [0; 2];
+    file.read_exact(&mut header).map_err(header_error)?;
     let [version, level] = header;
     if version != 1 {
         return Err(Error::UnsupportedTreeCacheVersion {
@@ -45,20 +47,31 @@ fn read_cache(
         return Err(Error::UnsupportedTreeCacheLevel {
             path: path.into(),
             level,
-            supported: levels,
+            supported: levels.to_vec(),
         });
     }
-    let node_bytes = node_size << (32 - level);
-    if file.metadata().map_err(io_error)?.len() != (2 + node_bytes) as u64 {
+    let mut endpoints = [0; 8];
+    file.read_exact(&mut endpoints).map_err(header_error)?;
+    let last = last_index(lifetime);
+    if endpoints[..4] != [0; 4] || endpoints[4..] != last.to_le_bytes() {
+        return Err(invalid());
+    }
+    let node_bytes = node_size << lifetime.saturating_sub(level);
+    if file.metadata().map_err(io_error)?.len() != (10 + node_bytes) as u64 {
         return Err(invalid());
     }
     let mut bytes = vec![0; 8 + node_bytes];
-    bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+    bytes[..8].copy_from_slice(&endpoints);
     file.read_exact(&mut bytes[8..]).map_err(io_error)?;
     if file.read(&mut [0]).map_err(io_error)? != 0 {
         return Err(invalid());
     }
-    Ok(Some(bytes))
+    Ok(Some((level, bytes)))
+}
+
+// The decoder admits lifetimes 0 through 32, including the singleton and full range.
+fn last_index(lifetime: u8) -> u32 {
+    ((1u64 << lifetime) - 1) as u32
 }
 
 pub(super) fn open(
@@ -66,6 +79,7 @@ pub(super) fn open(
     path: &Path,
     definition: &SigningDefinition,
     deposit_chain_id: u64,
+    allow_devnet_pruning: bool,
 ) -> Result<(XmssSecretKey, VrfKey, Lockfile), Error> {
     let lock_path =
         get_lockfile_path(path).ok_or_else(|| Error::BadVotingKeystorePath(path.into()))?;
@@ -78,7 +92,12 @@ pub(super) fn open(
             Error::UnableToReadValidatorPassword("the XMSS keystore has no password".into())
         })?;
     let account = keystore
-        .decrypt(password.as_bytes(), deposit_chain_id, PqRole::Validator)
+        .decrypt_with_pruning(
+            password.as_bytes(),
+            deposit_chain_id,
+            PqRole::Validator,
+            allow_devnet_pruning,
+        )
         .map_err(Error::UnableToDecryptKeystore)?;
     if keystore.pubkey() != public_key.as_bytes() {
         return Err(Error::VotingPublicKeyMismatch {
@@ -86,20 +105,24 @@ pub(super) fn open(
             keystore: Box::new(ValidatorPubkey::Xmss((*keystore.pubkey()).into())),
         });
     }
+    let xmss_lifetime = keystore.xmss_log_lifetime();
+    let vrf_lifetime = keystore.vrf_log_lifetime().ok_or(Error::VrfRootMismatch)?;
     let seed = account.xmss_seed();
-    if !XmssSecretKey::matches_full_key_parameter(&seed, public_key) {
+    if !XmssSecretKey::matches_key_parameter(&seed, public_key, last_index(xmss_lifetime)) {
         return Err(Error::XmssPublicParameterMismatch);
     }
     let vrf_root = keystore.vrf_root().ok_or(Error::VrfRootMismatch)?;
     let xmss_path = path.with_extension("xmsscache");
     let vrf_path = path.with_extension("vrfcache");
-    let key = match read_cache(&xmss_path, &[10, 13, 16], 20)? {
-        Some(bytes) => XmssSecretKey::from_cache_bytes(&seed, public_key, &bytes)
-            .ok_or_else(|| Error::InvalidTreeCache(xmss_path.clone()))?,
+    let key = match read_cache(&xmss_path, xmss_lifetime, &[10, 13, 16], 20)? {
+        Some((level, bytes)) => {
+            XmssSecretKey::from_cache_bytes_at_level(&seed, public_key, level, &bytes)
+                .ok_or_else(|| Error::InvalidTreeCache(xmss_path.clone()))?
+        }
         None => {
-            tracing::info!(path = ?xmss_path, "Generating full XMSS tree from seed");
-            let key =
-                XmssSecretKey::from_seed_pruned(&seed, 32).map_err(Error::XmssKeyGeneration)?;
+            tracing::info!(path = ?xmss_path, "Generating XMSS tree from seed");
+            let key = XmssSecretKey::from_seed_pruned(&seed, xmss_lifetime.into())
+                .map_err(Error::XmssKeyGeneration)?;
             if key.public_key() != public_key {
                 return Err(Error::XmssRootMismatch);
             }
@@ -107,12 +130,19 @@ pub(super) fn open(
         }
     };
     let vrf_seed = account.vrf_seed();
-    let vrf_key = match read_cache(&vrf_path, &[16], VRF_VALUE_LEN)? {
-        Some(bytes) => VrfKey::from_cache_bytes(*vrf_seed, vrf_root, &bytes)
+    let vrf_key = match read_cache(
+        &vrf_path,
+        vrf_lifetime,
+        &[vrf_lifetime.div_ceil(2)],
+        VRF_VALUE_LEN,
+    )? {
+        // leanVRF verifies the root and opens both range endpoints with the derived seed.
+        Some((_, bytes)) => VrfKey::from_cache_bytes(*vrf_seed, vrf_root, &bytes)
             .ok_or(Error::InvalidTreeCache(vrf_path))?,
         None => {
-            tracing::info!(path = ?vrf_path, "Generating full VRF tree from seed");
-            let key = VrfKey::new(*vrf_seed);
+            tracing::info!(path = ?vrf_path, "Generating VRF tree from seed");
+            let key = VrfKey::pruned(*vrf_seed, 0..=last_index(vrf_lifetime))
+                .ok_or(Error::VrfRootMismatch)?;
             if key.root() != *vrf_root {
                 return Err(Error::VrfRootMismatch);
             }

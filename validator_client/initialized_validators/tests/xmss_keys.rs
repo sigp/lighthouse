@@ -33,16 +33,18 @@ const VRF_LAST: [u8; 40] = [
 ];
 
 fn tree_cache() -> Vec<u8> {
-    let mut cache = vec![0; 2 + (20 << 19)];
+    let mut cache = vec![0; 10 + (20 << 19)];
     cache[..2].copy_from_slice(&[1, 13]);
-    cache[2..22].copy_from_slice(&XMSS_FIRST);
+    cache[6..10].copy_from_slice(&u32::MAX.to_le_bytes());
+    cache[10..30].copy_from_slice(&XMSS_FIRST);
     cache
 }
 
 fn vrf_cache() -> Vec<u8> {
-    let mut cache = vec![0; 2 + (40 << 16)];
+    let mut cache = vec![0; 10 + (40 << 16)];
     cache[..2].copy_from_slice(&[1, 16]);
-    cache[2..42].copy_from_slice(&VRF_FIRST);
+    cache[6..10].copy_from_slice(&u32::MAX.to_le_bytes());
+    cache[10..50].copy_from_slice(&VRF_FIRST);
     *cache.last_chunk_mut().unwrap() = VRF_LAST;
     cache
 }
@@ -157,7 +159,7 @@ async fn disables_entries_of_both_kinds() {
 #[tokio::test]
 async fn refuses_a_wrong_tree_cache() {
     let mut other_node = tree_cache();
-    other_node[2] ^= 1;
+    other_node[10] ^= 1;
     for (tree_cache, expected) in [
         (&[2, 10][..], "version: 2, supported: 1"),
         (&[1, 11][..], "level: 11, supported: [10, 13, 16]"),
@@ -197,7 +199,7 @@ async fn refuses_wrong_vrf_caches() {
     let dir = dir_with_validators(&Keypair::random(), &tree_cache());
     let path = dir.path().join("xmss.vrfcache");
     let mut corrupt = vrf_cache();
-    corrupt[2] ^= 1;
+    corrupt[10] ^= 1;
     for (bytes, expected) in [
         (&[1, 13][..], "UnsupportedTreeCacheLevel"),
         (&[1, 16, 0][..], "InvalidTreeCache"),
@@ -242,7 +244,7 @@ async fn rejects_wrong_network_and_public_parameter_before_reading_caches() {
     let mut json: serde_json::Value = serde_json::from_str(XMSS_KEYSTORE).unwrap();
     json["pubkey"] = wrong_key[2..].into();
     json["crypto"]["checksum"]["message"] =
-        "9c5a2facbe29c121f54685277cae37637667dc8903b120cc380b599e4c467f5f".into();
+        "7f1cd7ba25576e9d785649d7e4298299f15e8a6d1d73e51c9c7e2d90198a847f".into();
     fs::write(dir.path().join("xmss.json"), json.to_string()).unwrap();
     assert!(
         load(&dir)
@@ -251,4 +253,82 @@ async fn rejects_wrong_network_and_public_parameter_before_reading_caches() {
             .unwrap()
             .contains("XmssPublicParameterMismatch")
     );
+}
+
+#[tokio::test]
+async fn published_pruned_validator_with_and_without_caches() {
+    const KEYSTORE: &str =
+        include_str!("../../../crypto/eth2_keystore/tests/erc8519/validator-pruned.json");
+    const XMSS_CACHE: &[u8] = include_bytes!("erc8519/pruned.xmsscache");
+    const VRF_CACHE: &[u8] = include_bytes!("erc8519/pruned.vrfcache");
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("validator.json");
+    fs::write(&path, KEYSTORE).unwrap();
+    let key = eth2_keystore::PqKeystore::from_json_str(KEYSTORE).unwrap();
+    let public_key = xmss::XmssPublicKey::from(*key.pubkey());
+    fs::write(dir.path().join(CONFIG_FILENAME), format!(
+        "- enabled: true\n  voting_public_key: \"{public_key}\"\n  type: local_keystore\n  voting_keystore_path: {}\n  voting_keystore_password: \"𝔱𝔢𝔰𝔱𝔭𝔞𝔰𝔰𝔴𝔬𝔯𝔡🔑\"\n",path.display()
+    )).unwrap();
+    let load = |allow_devnet_pruning| {
+        InitializedValidators::from_definitions(
+            ValidatorDefinitions::open(dir.path()).unwrap(),
+            dir.path().into(),
+            initialized_validators::Config {
+                allow_devnet_pruning,
+                ..Default::default()
+            },
+            12345,
+        )
+    };
+    assert!(matches!(
+        load(false).await.err(),
+        Some(initialized_validators::Error::UnableToDecryptKeystore(
+            eth2_keystore::Error::PrunedKeyDisabled
+        ))
+    ));
+    for cached in [false, true] {
+        if cached {
+            fs::write(path.with_extension("xmsscache"), XMSS_CACHE).unwrap();
+            fs::write(path.with_extension("vrfcache"), VRF_CACHE).unwrap();
+        }
+        let validators = load(true).await.unwrap();
+        let (_, method) = validators.iter_xmss_signing_methods().next().unwrap();
+        let XmssSigningMethod::LocalKeystore {
+            key: signer,
+            vrf_key,
+            ..
+        } = method.as_ref()
+        else {
+            panic!("expected a local signer")
+        };
+        assert_eq!(signer.leaf_indices(), 0..=3);
+        let message = [42; 40];
+        assert!(xmss::verify(
+            &public_key,
+            &message,
+            &signer.sign(&message, 3).unwrap()
+        ));
+        assert!(signer.sign(&message, 4).is_err());
+        for slot in [0, 7] {
+            assert!(lean_vrf::verify_vrf_proof(
+                key.vrf_root().unwrap(),
+                slot.into(),
+                &vrf_key.proof(slot).unwrap()
+            ));
+        }
+        assert!(vrf_key.proof(8).is_none());
+    }
+    for (ext, cache, offset, value) in [
+        ("xmsscache", XMSS_CACHE, 2, 1),
+        ("xmsscache", XMSS_CACHE, 6, 7),
+        ("vrfcache", VRF_CACHE, 6, 3),
+    ] {
+        let mut wrong = cache.to_vec();
+        wrong[offset] = value;
+        fs::write(path.with_extension(ext), wrong).unwrap();
+        assert!(
+            matches!(load(true).await.err(), Some(initialized_validators::Error::InvalidTreeCache(p)) if p == path.with_extension(ext))
+        );
+        fs::write(path.with_extension(ext), cache).unwrap();
+    }
 }

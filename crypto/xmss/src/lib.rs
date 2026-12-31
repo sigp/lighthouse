@@ -197,8 +197,13 @@ impl XmssSecretKey {
 
     /// Checks the public parameter of a full-range key before processing any cache nodes.
     pub fn matches_full_key_parameter(seed: &[u8; 32], public_key: XmssPublicKey) -> bool {
+        Self::matches_key_parameter(seed, public_key, u32::MAX)
+    }
+
+    /// Checks the public parameter for leaves zero through `last`, inclusive.
+    pub fn matches_key_parameter(seed: &[u8; 32], public_key: XmssPublicKey, last: u32) -> bool {
         use zeroize::Zeroize;
-        let (parameter, mut sk_prf) = lean_xmss::internals::key_values(seed, &(0..=u32::MAX));
+        let (parameter, mut sk_prf) = lean_xmss::internals::key_values(seed, &(0..=last));
         sk_prf.zeroize();
         public_key.as_bytes().starts_with(&parameter)
     }
@@ -214,6 +219,22 @@ impl XmssSecretKey {
     ) -> Option<Self> {
         let public_key = LeanXmssPublicKey::from_bytes(public_key.as_bytes());
         LeanXmssExpandedSecretKey::from_cache_bytes(seed, &public_key, bytes).map(Self)
+    }
+
+    /// Restore a range-checked ERC-8519 cache at the height recorded in its header.
+    pub fn from_cache_bytes_at_level(
+        seed: &[u8; 32],
+        public_key: XmssPublicKey,
+        level: u8,
+        bytes: &[u8],
+    ) -> Option<Self> {
+        LeanXmssExpandedSecretKey::from_cache_bytes_at_level(
+            seed,
+            &LeanXmssPublicKey::from_bytes(public_key.as_bytes()),
+            level.into(),
+            bytes,
+        )
+        .map(Self)
     }
 
     /// The public leaf range and cached tree nodes. This contains no signing history.

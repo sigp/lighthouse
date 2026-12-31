@@ -575,6 +575,12 @@ pub struct ValidatorClient {
     /*  Experimental/development options */
     #[clap(
         long,
+        help = "Allow ERC-8519 keystores with pruned XMSS or VRF trees on a development network configured with --testnet-dir."
+    )]
+    pub allow_devnet_pruning: bool,
+
+    #[clap(
+        long,
         value_name = "MILLIS",
         default_value_t = 20000,
         help = "Keep-alive timeout for each web3signer connection. Set to '0' to never \
