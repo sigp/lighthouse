@@ -191,7 +191,7 @@ pub fn verify_operation_list_lengths<E: EthSpec, Payload: AbstractExecPayload<E>
 /// Check Izar attestation signature counts before doing shuffle or signature work.
 pub fn validate_izar_attestation_counts<E: EthSpec, Payload: AbstractExecPayload<E>>(
     body: BeaconBlockBodyRef<'_, E, Payload>,
-) -> Result<(), BlockProcessingError> {
+) -> Result<usize, BlockProcessingError> {
     let mut count = 0;
     for (index, attestation) in body.attestations().enumerate() {
         let participants = attestation.num_set_aggregation_bits();
@@ -219,7 +219,7 @@ pub fn validate_izar_attestation_counts<E: EthSpec, Payload: AbstractExecPayload
             max,
         }
     );
-    Ok(())
+    Ok(count)
 }
 
 pub mod base {

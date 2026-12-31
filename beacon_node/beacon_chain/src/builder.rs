@@ -988,24 +988,11 @@ where
             self.chain_config.telemetry_cl,
             self.chain_config.telemetry_bandwidth,
             self.chain_config.telemetry_orbit.then(|| {
-                let spec = &self.spec;
-                let epoch = spec
-                    .izar_fork_epoch
-                    .unwrap_or_else(|| spec.genesis_slot.epoch(E::slots_per_epoch()));
-                eth_telemetry::orbit::Context {
-                    fork_digest: format!(
-                        "0x{:08x}",
-                        u32::from_be_bytes(
-                            spec.compute_fork_digest(genesis_validators_root, epoch)
-                        )
-                    ),
-                    total_limit: spec.max_attestation_signatures_per_block,
-                    orbit_limit: spec.max_orbit_attestation_signatures_per_block,
-                    slashing_limit: spec.max_attester_slashing_signatures_per_block,
-                    signature_bytes: types::consts::pq::XMSS_SIGNATURE_SIZE,
-                    validator: false,
-                    izar_scheduled: spec.is_izar_scheduled(),
-                }
+                eth_telemetry::orbit::Context::for_izar::<E>(
+                    &self.spec,
+                    genesis_validators_root,
+                    false,
+                )
             }),
             self.chain_config.telemetry_votes,
         )?;

@@ -175,13 +175,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         builder_config: BuilderConfig,
     ) -> Result<BlockProductionResult<T::EthSpec>, BlockProductionError> {
         let chain = self.clone();
-        let BlockProductionState {
-            mut state,
-            state_root,
-            parent_root,
-            parent_payload_status,
-            parent_envelope,
-        } = self
+        let loaded = self
             .task_executor
             .spawn_blocking_handle(
                 move || chain.load_state_for_block_production(slot),
@@ -190,6 +184,41 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .ok_or(BlockProductionError::ShuttingDown)?
             .await
             .map_err(BlockProductionError::TokioJoin)??;
+        let guard = eth_telemetry::orbit::ProposalGuard(eth_telemetry::orbit::Proposal::start(
+            slot.as_u64(),
+            || format!("{:#x}", loaded.parent_root),
+        ));
+        let result = self
+            .build_izar_block(
+                slot,
+                randao_reveal,
+                graffiti_settings,
+                builder_config,
+                loaded,
+                guard.0.clone(),
+            )
+            .await;
+        guard.finish(result.is_ok());
+        result
+    }
+
+    async fn build_izar_block(
+        self: &Arc<Self>,
+        slot: Slot,
+        randao_reveal: VrfProof,
+        graffiti_settings: GraffitiSettings,
+        builder_config: BuilderConfig,
+        loaded: BlockProductionState<T::EthSpec>,
+        observation: Option<Arc<eth_telemetry::orbit::Proposal>>,
+    ) -> Result<BlockProductionResult<T::EthSpec>, BlockProductionError> {
+        use typenum::Unsigned;
+        let BlockProductionState {
+            mut state,
+            state_root,
+            parent_root,
+            parent_payload_status,
+            parent_envelope,
+        } = loaded;
         let should_build_on_full = self
             .canonical_head
             .fork_choice_read_lock()
@@ -382,9 +411,14 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                             .filter_map(|slashing| slashing.as_izar().ok().cloned()),
                     )
                     .map_err(BlockProductionError::SszTypesError)?;
+                    if let Some(observation) = &observation {
+                        let _ = observation.proposer.set(proposer_index);
+                        let selected: usize = attester_slashings.iter().map(|s: &types::AttesterSlashingIzar<T::EthSpec>| s.attestation_1.signature.len() + s.attestation_2.signature.len()).sum();
+                        let _ = observation.packing.budget.set((selected, <<T::EthSpec as EthSpec>::MaxAttestationSignaturesPerBlock as Unsigned>::to_usize()));
+                    }
                     let attestations = chain
                         .op_pool
-                        .get_izar_attestations(&ops_state, &chain.spec)?
+                        .get_izar_attestations_observed(&ops_state, &chain.spec, observation.as_deref())?
                         .try_into()
                         .map_err(BlockProductionError::SszTypesError)?;
                     let block = BeaconBlock::Izar(BeaconBlockIzar {
@@ -403,14 +437,18 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                             _phantom: PhantomData,
                         },
                     });
-                    chain.complete_gloas_block(
+                    let result = chain.complete_gloas_block(
                         block,
                         state,
                         ProduceBlockVerification::VerifyRandao,
                         payload_data,
                         payload_value,
                         builder_url,
-                    )
+                    )?;
+                    if let (Some(observation), Some((envelope, _, _))) = (&observation, &result.4) {
+                        let _ = observation.candidate.set(format!("{:#x}", envelope.beacon_block_root()));
+                    }
+                    Ok(result)
                 },
                 "complete_izar_block",
             )

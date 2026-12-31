@@ -7,6 +7,7 @@ use crate::per_block_processing::errors::{
 use crate::{ConsensusContext, ContextError, VerifySignatures};
 use bls::{PublicKey, PublicKeyBytes, SignatureSet, verify_signature_sets};
 use std::borrow::Cow;
+use std::time::{Instant, SystemTime};
 use types::{
     AbstractExecPayload, BeaconState, BeaconStateError, ChainSpec, EthSpec, Hash256,
     SignedBeaconBlock,
@@ -93,6 +94,26 @@ where
     sets: ParallelSignatureSets<'a>,
 }
 
+/// Native evidence for one block within the existing short-circuiting XMSS batch.
+#[derive(Default)]
+pub struct OrdinaryXmssStats {
+    pub input: Option<usize>,
+    pub started: Option<(SystemTime, Instant)>,
+    pub finished: Option<(SystemTime, Instant)>,
+    pub comparable: bool,
+    pub(super) fresh: usize,
+    pub(super) failed: bool,
+}
+
+impl OrdinaryXmssStats {
+    pub fn fresh(&self) -> usize {
+        self.fresh
+    }
+    pub fn invalid(&self) -> bool {
+        self.failed
+    }
+}
+
 #[derive(Default)]
 pub struct ParallelSignatureSets<'a> {
     sets: Vec<SignatureSet<'a>>,
@@ -153,12 +174,21 @@ where
         block: &'a SignedBeaconBlock<E, Payload>,
         ctxt: &mut ConsensusContext<E>,
     ) -> Result<()> {
+        self.include_all_signatures_observed(block, ctxt, None)
+    }
+
+    pub fn include_all_signatures_observed<Payload: AbstractExecPayload<E>>(
+        &mut self,
+        block: &'a SignedBeaconBlock<E, Payload>,
+        ctxt: &mut ConsensusContext<E>,
+        ordinary: Option<&mut OrdinaryXmssStats>,
+    ) -> Result<()> {
         let block_root = Some(ctxt.get_current_block_root(block)?);
         let verified_proposer_index =
             Some(ctxt.get_proposer_index_from_epoch_state(self.state, self.spec)?);
 
         self.include_block_proposal(block, block_root, verified_proposer_index)?;
-        self.include_all_signatures_except_proposal(block, ctxt)?;
+        self.include_all_signatures_except_proposal_observed(block, ctxt, ordinary)?;
 
         Ok(())
     }
@@ -170,11 +200,20 @@ where
         block: &'a SignedBeaconBlock<E, Payload>,
         ctxt: &mut ConsensusContext<E>,
     ) -> Result<()> {
+        self.include_all_signatures_except_proposal_observed(block, ctxt, None)
+    }
+
+    pub fn include_all_signatures_except_proposal_observed<Payload: AbstractExecPayload<E>>(
+        &mut self,
+        block: &'a SignedBeaconBlock<E, Payload>,
+        ctxt: &mut ConsensusContext<E>,
+        ordinary: Option<&mut OrdinaryXmssStats>,
+    ) -> Result<()> {
         let verified_proposer_index =
             Some(ctxt.get_proposer_index_from_epoch_state(self.state, self.spec)?);
         if block.fork_name_unchecked().izar_enabled() {
             let proposer = verified_proposer_index.ok_or(Error::SignatureInvalid)?;
-            return self.verify_izar_body_signatures(block, proposer as usize, ctxt);
+            return self.verify_izar_body_signatures(block, proposer as usize, ctxt, ordinary);
         }
         self.include_randao_reveal(block, verified_proposer_index)?;
         self.include_proposer_slashings(block)?;
@@ -195,9 +234,10 @@ where
         block: &'a SignedBeaconBlock<E, Payload>,
         proposer: usize,
         ctxt: &mut ConsensusContext<E>,
+        mut ordinary: Option<&mut OrdinaryXmssStats>,
     ) -> Result<()> {
         let body = block.message().body();
-        super::process_operations::validate_izar_attestation_counts(body)
+        let input_count = super::process_operations::validate_izar_attestation_counts(body)
             .map_err(|_| Error::SignatureInvalid)?;
         super::verify_izar_vrf(
             self.state,
@@ -224,15 +264,24 @@ where
             )
             .map_err(|_| Error::SignatureInvalid)?;
         }
+        if let Some(stats) = ordinary.as_deref_mut() {
+            stats.input = Some(input_count);
+            stats.started = Some((SystemTime::now(), Instant::now()));
+        }
         for attestation in body.attestations() {
             let indexed = ctxt.get_indexed_attestation(self.state, attestation)?;
-            super::is_valid_indexed_attestation(
+            super::is_valid_indexed_attestation::verify_with_observation(
                 self.state,
                 indexed,
                 VerifySignatures::True,
                 self.spec,
+                ordinary.as_deref_mut(),
             )
             .map_err(|_| Error::SignatureInvalid)?;
+        }
+        if let Some(stats) = ordinary {
+            stats.finished = Some((SystemTime::now(), Instant::now()));
+            stats.comparable = true;
         }
         super::verify_izar_bid_signature(
             self.state,

@@ -52,6 +52,34 @@ pub struct Context {
     pub izar_scheduled: bool,
 }
 
+impl Context {
+    pub fn for_izar<E: types::EthSpec>(
+        spec: &types::ChainSpec,
+        genesis_validators_root: types::Hash256,
+        validator: bool,
+    ) -> Self {
+        use typenum::Unsigned;
+        let epoch = spec.izar_fork_epoch.unwrap_or_else(E::genesis_epoch);
+        let slashing_limit = if epoch >= spec.attester_slashings_disabled_epoch {
+            0
+        } else {
+            2 * E::MaxAttesterSlashingsElectra::to_u64() * E::MaxValidatorsPerSlot::to_u64()
+        };
+        Self {
+            fork_digest: format!(
+                "0x{:08x}",
+                u32::from_be_bytes(spec.compute_fork_digest(genesis_validators_root, epoch))
+            ),
+            total_limit: E::MaxAttestationSignaturesPerBlock::to_u64(),
+            orbit_limit: E::MaxOrbitAttestationSignaturesPerBlock::to_u64(),
+            slashing_limit,
+            signature_bytes: xmss::XMSS_SIGNATURE_BYTES_LEN,
+            validator,
+            izar_scheduled: spec.is_izar_scheduled(),
+        }
+    }
+}
+
 pub fn context(
     genesis_root: &str,
     genesis_time: u64,
@@ -237,6 +265,7 @@ pub enum DutyOutcome {
 
 #[derive(Default)]
 pub struct PackingCounts {
+    pub slashing_reservation: Option<usize>,
     pub eligible_core: usize,
     pub eligible_orbit: usize,
     pub selected_core: usize,
@@ -312,7 +341,7 @@ impl Packing {
             "outcome": outcome,
             "eligible": {"scope":scope, "core":core, "orbit":orbit},
             "selected": {"core":selected_core, "orbit":selected_orbit},
-            "attester_slashing": {"selected":slashing, "reserved":slashing},
+            "attester_slashing": {"selected":slashing, "reserved":counts.and_then(|c| c.slashing_reservation).map_or_else(|| missing(if self.budget.get().is_some() {"not_applicable"} else {"not_reached"}), |v| json!(v))},
             "ordinary_limit": limit
         })
     }

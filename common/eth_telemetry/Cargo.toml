@@ -9,6 +9,9 @@ edition = { workspace = true }
 gossipsub-payload-observer = []
 
 [dependencies]
+types = { workspace = true }
+typenum = { workspace = true }
+xmss = { workspace = true }
 metrics = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry-otlp = { workspace = true }

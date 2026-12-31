@@ -413,25 +413,8 @@ impl<E: EthSpec> ProductionValidatorClient<E> {
 
         if config.telemetry_orbit {
             let spec = &context.eth2_config.spec;
-            let orbit = {
-                let epoch = spec
-                    .izar_fork_epoch
-                    .unwrap_or_else(|| spec.genesis_slot.epoch(E::slots_per_epoch()));
-                eth_telemetry::orbit::Context {
-                    fork_digest: format!(
-                        "0x{:08x}",
-                        u32::from_be_bytes(
-                            spec.compute_fork_digest(genesis_validators_root, epoch)
-                        )
-                    ),
-                    total_limit: spec.max_attestation_signatures_per_block,
-                    orbit_limit: spec.max_orbit_attestation_signatures_per_block,
-                    slashing_limit: spec.max_attester_slashing_signatures_per_block,
-                    signature_bytes: types::consts::pq::XMSS_SIGNATURE_SIZE,
-                    validator: true,
-                    izar_scheduled: spec.is_izar_scheduled(),
-                }
-            };
+            let orbit =
+                eth_telemetry::orbit::Context::for_izar::<E>(spec, genesis_validators_root, true);
             eth_telemetry::client::start_validator_orbit(
                 &format!("{genesis_validators_root:#x}"),
                 genesis_time,

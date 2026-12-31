@@ -18,6 +18,16 @@ pub fn is_valid_indexed_attestation<E: EthSpec>(
     verify_signatures: VerifySignatures,
     spec: &ChainSpec,
 ) -> Result<()> {
+    verify_with_observation(state, indexed_attestation, verify_signatures, spec, None)
+}
+
+pub(super) fn verify_with_observation<E: EthSpec>(
+    state: &BeaconState<E>,
+    indexed_attestation: IndexedAttestationRef<E>,
+    verify_signatures: VerifySignatures,
+    spec: &ChainSpec,
+    mut ordinary: Option<&mut super::block_signature_verifier::OrdinaryXmssStats>,
+) -> Result<()> {
     let indices = indexed_attestation.attesting_indices_to_vec();
 
     // Verify that indices aren't empty
@@ -69,10 +79,17 @@ pub fn is_valid_indexed_attestation<E: EthSpec>(
             let message = types::xmss_ext::xmss_message(data.signing_root(domain));
             for (&index, signature) in indices.iter().zip(signatures.iter()) {
                 let validator = state.get_validator_record(index as usize)?;
-                verify!(
-                    xmss::verify(validator.pubkey_xmss()?, &message, signature),
-                    Invalid::BadSignature
-                );
+                let valid = xmss::verify(validator.pubkey_xmss()?, &message, signature);
+                if let Some(stats) = ordinary.as_deref_mut() {
+                    stats.fresh += 1;
+                    if !valid {
+                        stats.failed = true;
+                        stats.finished =
+                            Some((std::time::SystemTime::now(), std::time::Instant::now()));
+                        stats.comparable = true;
+                    }
+                }
+                verify!(valid, Invalid::BadSignature);
             }
         }
         return Ok(());

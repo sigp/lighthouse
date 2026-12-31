@@ -3747,8 +3747,11 @@ dependencies = [
  "tokio-stream",
  "tonic 0.13.1",
  "tracing",
+ "typenum",
+ "types",
  "url",
  "uuid",
+ "xmss",
 ]
 
 [[package]]
@@ -7175,6 +7178,7 @@ dependencies = [
  "bitvec",
  "bls",
  "educe",
+ "eth_telemetry",
  "ethereum_ssz",
  "ethereum_ssz_derive",
  "fixed_bytes",

@@ -45,7 +45,44 @@ impl<E: EthSpec> OperationPool<E> {
         state: &BeaconState<E>,
         spec: &ChainSpec,
     ) -> Result<Vec<AttestationIzar<E>>, BeaconStateError> {
+        self.get_izar_attestations_observed(state, spec, None)
+    }
+
+    pub fn get_izar_attestations_observed(
+        &self,
+        state: &BeaconState<E>,
+        spec: &ChainSpec,
+        proposal: Option<&eth_telemetry::orbit::Proposal>,
+    ) -> Result<Vec<AttestationIzar<E>>, BeaconStateError> {
+        if let Some(proposal) = proposal {
+            let _ = proposal.packing.started.set(proposal.recorder.point());
+        }
         let pool = self.izar_attestations.read();
+        if let Some(proposal) = proposal {
+            let _ = proposal.packing.cut.set(proposal.recorder.point());
+        }
+        let mut counts = proposal.map(|_| eth_telemetry::orbit::PackingCounts::default());
+        let outcome = Self::pack_izar_singles(&pool, state, spec, counts.as_mut());
+        drop(pool);
+        if let (Some(proposal), Some(counts)) = (proposal, counts) {
+            let _ =
+                proposal
+                    .packing
+                    .finished
+                    .set((proposal.recorder.point(), outcome.is_ok(), counts));
+        }
+        outcome
+    }
+
+    fn pack_izar_singles(
+        pool: &IzarAttestationPool,
+        state: &BeaconState<E>,
+        spec: &ChainSpec,
+        mut counts: Option<&mut eth_telemetry::orbit::PackingCounts>,
+    ) -> Result<Vec<AttestationIzar<E>>, BeaconStateError> {
+        if let Some(counts) = counts.as_deref_mut() {
+            counts.eligibility_reached = true;
+        }
         let mut groups = Vec::<Vec<&SingleAttestationIzar>>::new();
         let mut group_indices = HashMap::<&AttestationData, usize>::new();
         let mut participants = HashSet::new();
@@ -54,6 +91,9 @@ impl<E: EthSpec> OperationPool<E> {
 
         for single in pool.iter() {
             if signatures == E::MaxAttestationSignaturesPerBlock::to_usize() {
+                if let Some(counts) = counts.as_deref_mut() {
+                    counts.examined_subset = true;
+                }
                 break;
             }
             let data = &single.data;
@@ -71,6 +111,9 @@ impl<E: EthSpec> OperationPool<E> {
             if groups.len() == E::MaxAttestationsIzar::to_usize()
                 && !group_indices.contains_key(data)
             {
+                if let Some(counts) = counts.as_deref_mut() {
+                    counts.examined_subset = true;
+                }
                 continue;
             }
 
@@ -81,6 +124,9 @@ impl<E: EthSpec> OperationPool<E> {
             let is_orbit = set.orbit.contains(&single.attester_index);
             if is_orbit && orbit_signatures == E::MaxOrbitAttestationSignaturesPerBlock::to_usize()
             {
+                if let Some(counts) = counts.as_deref_mut() {
+                    counts.examined_subset = true;
+                }
                 continue;
             }
             let Ok(candidate) = pack_group(state, std::iter::once(single)) else {
@@ -109,6 +155,14 @@ impl<E: EthSpec> OperationPool<E> {
             groups[group].push(single);
             orbit_signatures += usize::from(is_orbit);
             signatures += 1;
+        }
+
+        if let Some(counts) = counts {
+            counts.eligibility_finished = true;
+            counts.eligible_orbit = orbit_signatures;
+            counts.selected_orbit = orbit_signatures;
+            counts.eligible_core = signatures - orbit_signatures;
+            counts.selected_core = counts.eligible_core;
         }
 
         groups
