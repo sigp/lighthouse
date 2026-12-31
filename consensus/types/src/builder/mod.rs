@@ -11,7 +11,9 @@ pub use builder_bid::{
     BuilderBid, BuilderBidBellatrix, BuilderBidCapella, BuilderBidDeneb, BuilderBidElectra,
     BuilderBidFulu, SignedBuilderBid,
 };
-pub use builder_deposit_request::BuilderDepositRequest;
+pub use builder_deposit_request::{
+    BuilderDepositRequest, BuilderDepositRequestIzar, LegacyBuilderDepositRequest,
+};
 pub use builder_exit_request::BuilderExitRequest;
 pub use builder_pending_payment::BuilderPendingPayment;
 pub use builder_pending_withdrawal::BuilderPendingWithdrawal;

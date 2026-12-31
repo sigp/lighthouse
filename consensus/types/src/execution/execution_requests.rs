@@ -10,10 +10,13 @@ use superstruct::superstruct;
 use tree_hash_derive::TreeHash;
 
 use crate::{
-    builder::{BuilderDepositRequest, BuilderExitRequest},
+    builder::{
+        BuilderDepositRequest, BuilderDepositRequestIzar, BuilderExitRequest,
+        LegacyBuilderDepositRequest,
+    },
     consolidation::ConsolidationRequest,
     core::{EthSpec, Hash256},
-    deposit::DepositRequest,
+    deposit::{DepositRequest, ValidatorDepositRequest},
     fork::{ForkName, ForkVersionDecode, InconsistentFork},
     pq_registration::{BuilderPqRegistrationRequest, ValidatorPqRegistrationRequest},
     state::BeaconStateError,
@@ -71,7 +74,7 @@ pub type BuilderExitRequests<E> =
         )),
         Izar(tree_hash(
             struct_behaviour = "progressive_container",
-            active_fields(1, 1, 1, 1, 1, 1, 1)
+            active_fields(1, 1, 1, 1, 1, 1, 1, 1, 1)
         ))
     ),
     ref_attributes(
@@ -115,9 +118,17 @@ pub struct ExecutionRequests<E: EthSpec> {
     pub consolidations:
         ProgressiveVariableList<ConsolidationRequest, E::MaxConsolidationRequestsPerPayload>,
     // [New in Gloas:EIP8282] The builder request lists are not present on the Electra variant.
-    #[superstruct(only(Gloas, Heze, Izar))]
+    #[superstruct(
+        only(Gloas, Heze),
+        partial_getter(rename = "legacy_builder_deposits_pre_izar")
+    )]
     pub builder_deposits:
         ProgressiveVariableList<BuilderDepositRequest, E::MaxBuilderDepositRequestsPerPayload>,
+    #[superstruct(only(Izar))]
+    pub legacy_builder_deposits: ProgressiveVariableList<
+        LegacyBuilderDepositRequest,
+        E::MaxLegacyBuilderDepositRequestsPerPayload,
+    >,
     #[superstruct(only(Gloas, Heze, Izar))]
     pub builder_exits:
         ProgressiveVariableList<BuilderExitRequest, E::MaxBuilderExitRequestsPerPayload>,
@@ -133,6 +144,12 @@ pub struct ExecutionRequests<E: EthSpec> {
         BuilderPqRegistrationRequest,
         E::MaxBuilderPqRegistrationRequestsPerPayload,
     >,
+    #[superstruct(only(Izar))]
+    pub validator_deposits:
+        ProgressiveVariableList<ValidatorDepositRequest, E::MaxValidatorDepositRequestsPerPayload>,
+    #[superstruct(only(Izar), partial_getter(rename = "builder_deposits_izar"))]
+    pub builder_deposits:
+        ProgressiveVariableList<BuilderDepositRequestIzar, E::MaxBuilderDepositRequestsPerPayload>,
 }
 
 impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for ExecutionRequests<E> {
@@ -332,7 +349,7 @@ impl<E: EthSpec> ExecutionRequestsGloas<E> {
             ),
             // [New in Gloas:EIP8282]
             (
-                RequestType::BuilderDeposit,
+                RequestType::LegacyBuilderDeposit,
                 self.builder_deposits.is_empty(),
                 self.builder_deposits.as_ssz_bytes(),
             ),
@@ -366,7 +383,7 @@ impl<E: EthSpec> ExecutionRequestsHeze<E> {
                 self.consolidations.as_ssz_bytes(),
             ),
             (
-                RequestType::BuilderDeposit,
+                RequestType::LegacyBuilderDeposit,
                 self.builder_deposits.is_empty(),
                 self.builder_deposits.as_ssz_bytes(),
             ),
@@ -411,9 +428,9 @@ impl<E: EthSpec> ExecutionRequestsIzar<E> {
                 self.consolidations.as_ssz_bytes(),
             ),
             (
-                RequestType::BuilderDeposit,
-                self.builder_deposits.is_empty(),
-                self.builder_deposits.as_ssz_bytes(),
+                RequestType::LegacyBuilderDeposit,
+                self.legacy_builder_deposits.is_empty(),
+                self.legacy_builder_deposits.as_ssz_bytes(),
             ),
             (
                 RequestType::BuilderExit,
@@ -429,6 +446,16 @@ impl<E: EthSpec> ExecutionRequestsIzar<E> {
                 RequestType::BuilderPqRegistration,
                 self.builder_pq_registrations.is_empty(),
                 self.builder_pq_registrations.as_ssz_bytes(),
+            ),
+            (
+                RequestType::ValidatorDeposit,
+                self.validator_deposits.is_empty(),
+                self.validator_deposits.as_ssz_bytes(),
+            ),
+            (
+                RequestType::BuilderDeposit,
+                self.builder_deposits.is_empty(),
+                self.builder_deposits.as_ssz_bytes(),
             ),
         ])
     }
@@ -466,18 +493,24 @@ impl<E: EthSpec> From<ExecutionRequestsGloas<E>> for ExecutionRequestsHeze<E> {
     }
 }
 
-impl<E: EthSpec> From<ExecutionRequestsHeze<E>> for ExecutionRequestsIzar<E> {
+impl<E: EthSpec> TryFrom<ExecutionRequestsHeze<E>> for ExecutionRequestsIzar<E> {
+    type Error = ssz_types::Error;
+
     /// Re-type the Heze requests as the Izar variant.
-    fn from(requests: ExecutionRequestsHeze<E>) -> Self {
-        Self {
+    fn try_from(requests: ExecutionRequestsHeze<E>) -> Result<Self, Self::Error> {
+        Ok(Self {
             deposits: requests.deposits,
             withdrawals: requests.withdrawals,
             consolidations: requests.consolidations,
-            builder_deposits: requests.builder_deposits,
+            legacy_builder_deposits: ProgressiveVariableList::new(
+                requests.builder_deposits.to_vec(),
+            )?,
             builder_exits: requests.builder_exits,
             validator_pq_registrations: requests.validator_pq_registrations,
             builder_pq_registrations: requests.builder_pq_registrations,
-        }
+            validator_deposits: ProgressiveVariableList::default(),
+            builder_deposits: ProgressiveVariableList::default(),
+        })
     }
 }
 
@@ -487,10 +520,12 @@ pub enum RequestType {
     Deposit,
     Withdrawal,
     Consolidation,
-    BuilderDeposit,
+    LegacyBuilderDeposit,
     BuilderExit,
     ValidatorPqRegistration,
     BuilderPqRegistration,
+    ValidatorDeposit,
+    BuilderDeposit,
 }
 
 impl RequestType {
@@ -499,10 +534,12 @@ impl RequestType {
             0 => Some(Self::Deposit),
             1 => Some(Self::Withdrawal),
             2 => Some(Self::Consolidation),
-            3 => Some(Self::BuilderDeposit),
+            3 => Some(Self::LegacyBuilderDeposit),
             4 => Some(Self::BuilderExit),
             5 => Some(Self::ValidatorPqRegistration),
             6 => Some(Self::BuilderPqRegistration),
+            7 => Some(Self::ValidatorDeposit),
+            8 => Some(Self::BuilderDeposit),
             _ => None,
         }
     }
@@ -511,10 +548,12 @@ impl RequestType {
             Self::Deposit => 0,
             Self::Withdrawal => 1,
             Self::Consolidation => 2,
-            Self::BuilderDeposit => 3,
+            Self::LegacyBuilderDeposit => 3,
             Self::BuilderExit => 4,
             Self::ValidatorPqRegistration => 5,
             Self::BuilderPqRegistration => 6,
+            Self::ValidatorDeposit => 7,
+            Self::BuilderDeposit => 8,
         }
     }
 }

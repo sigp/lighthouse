@@ -579,6 +579,8 @@ mod ssz_static {
         SszStaticHandler::<ExecutionRequestsElectra<Spec>, Spec>::fulu_only().run();
         SszStaticHandler::<ExecutionRequestsGloas<Spec>, Spec>::gloas_only().run();
         SszStaticHandler::<ExecutionRequestsHeze<Spec>, Spec>::heze_only().run();
+        SszStaticHandler::<ExecutionRequestsIzar<Spec>, Spec>::for_forks(vec![ForkName::Izar])
+            .run();
     }
 
     // Gloas and later

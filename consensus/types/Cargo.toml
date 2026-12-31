@@ -25,6 +25,7 @@ arbitrary = [
     "milhouse/arbitrary",
     "ssz_types/arbitrary",
     "swap_or_not_shuffle/arbitrary",
+    "xmss/arbitrary",
 ]
 portable = ["bls/supranational-portable"]
 

@@ -689,11 +689,11 @@ pub fn apply_parent_execution_payload<E: EthSpec>(
         requests.consolidations_gloas()?,
         spec,
     )?;
-    process_operations::process_builder_deposit_requests(
-        state,
-        requests.builder_deposits()?,
-        spec,
-    )?;
+    let legacy_builder_deposits = match requests {
+        ExecutionRequestsRef::Izar(requests) => &requests.legacy_builder_deposits[..],
+        _ => &requests.legacy_builder_deposits_pre_izar()?[..],
+    };
+    process_operations::process_builder_deposit_requests(state, legacy_builder_deposits, spec)?;
     process_operations::process_builder_exit_requests(state, requests.builder_exits()?, spec)?;
     // [New in Heze:EIP8483] [Removed in Izar:EIP8530]
     if let (ForkName::Heze, ExecutionRequestsRef::Heze(requests)) = (state_fork, requests) {
@@ -752,16 +752,36 @@ pub fn request_list_over_limit<E: EthSpec>(
             E::MaxConsolidationRequestsPerPayload::to_usize(),
         ),
         (
-            "builder_deposit_requests",
-            requests.builder_deposits()?.len(),
-            E::MaxBuilderDepositRequestsPerPayload::to_usize(),
-        ),
-        (
             "builder_exit_requests",
             requests.builder_exits()?.len(),
             E::MaxBuilderExitRequestsPerPayload::to_usize(),
         ),
     ];
+    if let ExecutionRequestsRef::Izar(requests) = requests {
+        checks.extend([
+            (
+                "legacy_builder_deposit_requests",
+                requests.legacy_builder_deposits.len(),
+                E::MaxLegacyBuilderDepositRequestsPerPayload::to_usize(),
+            ),
+            (
+                "validator_deposit_requests",
+                requests.validator_deposits.len(),
+                E::MaxValidatorDepositRequestsPerPayload::to_usize(),
+            ),
+            (
+                "builder_deposit_requests",
+                requests.builder_deposits.len(),
+                E::MaxBuilderDepositRequestsPerPayload::to_usize(),
+            ),
+        ]);
+    } else {
+        checks.push((
+            "builder_deposit_requests",
+            requests.legacy_builder_deposits_pre_izar()?.len(),
+            E::MaxBuilderDepositRequestsPerPayload::to_usize(),
+        ));
+    }
     // [New in Heze:EIP8483]
     match requests {
         ExecutionRequestsRef::Electra(_) | ExecutionRequestsRef::Gloas(_) => {}

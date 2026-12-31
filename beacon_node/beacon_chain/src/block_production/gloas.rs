@@ -826,7 +826,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     )
                     .map_err(BlockProductionError::SszTypesError)?,
                     parent_execution_requests: match parent_execution_requests {
-                        ExecutionRequests::Heze(requests) => requests.into(),
+                        ExecutionRequests::Heze(requests) => requests
+                            .try_into()
+                            .map_err(BlockProductionError::SszTypesError)?,
                         ExecutionRequests::Izar(requests) => requests,
                         ExecutionRequests::Electra(_) | ExecutionRequests::Gloas(_) => {
                             return Err(BlockProductionError::InvalidBlockVariant(

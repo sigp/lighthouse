@@ -4,8 +4,16 @@ use serde::{Deserialize, Serialize};
 use ssz::Encode;
 use ssz_derive::{Decode, Encode};
 use tree_hash_derive::TreeHash;
+use xmss::XmssPublicKey;
 
-use crate::{ChainSpec, DepositMessage, Domain, SignedRoot, core::Hash256, fork::ForkName};
+use crate::{
+    ChainSpec, DepositMessage, Domain, SignedRoot,
+    core::{Address, Hash256},
+    fork::ForkName,
+};
+
+/// The legacy request preserves its pre-Izar wire layout under request type `0x03`.
+pub type LegacyBuilderDepositRequest = BuilderDepositRequest;
 
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[derive(Debug, PartialEq, Hash, Clone, Serialize, Deserialize, Encode, Decode, TreeHash)]
@@ -16,6 +24,17 @@ pub struct BuilderDepositRequest {
     #[serde(with = "serde_utils::quoted_u64")]
     pub amount: u64,
     pub signature: SignatureBytes,
+}
+
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+#[derive(Debug, PartialEq, Hash, Clone, Serialize, Deserialize, Encode, Decode, TreeHash)]
+#[context_deserialize(ForkName)]
+pub struct BuilderDepositRequestIzar {
+    pub pubkey: XmssPublicKey,
+    #[serde(with = "serde_utils::address_hex")]
+    pub execution_address: Address,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub amount: u64,
 }
 
 impl BuilderDepositRequest {

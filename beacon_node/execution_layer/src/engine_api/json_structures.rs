@@ -701,10 +701,12 @@ fn parse_execution_requests<E: EthSpec>(
                 RequestType::Consolidation => {
                     requests.consolidations = decode(request_bytes, current_prefix)?;
                 }
-                RequestType::BuilderDeposit
+                RequestType::LegacyBuilderDeposit
                 | RequestType::BuilderExit
                 | RequestType::ValidatorPqRegistration
-                | RequestType::BuilderPqRegistration => {
+                | RequestType::BuilderPqRegistration
+                | RequestType::ValidatorDeposit
+                | RequestType::BuilderDeposit => {
                     return Err(RequestsError::VariantMismatch);
                 }
             },
@@ -718,13 +720,16 @@ fn parse_execution_requests<E: EthSpec>(
                 RequestType::Consolidation => {
                     requests.consolidations = decode(request_bytes, current_prefix)?;
                 }
-                RequestType::BuilderDeposit => {
+                RequestType::LegacyBuilderDeposit => {
                     requests.builder_deposits = decode(request_bytes, current_prefix)?;
                 }
                 RequestType::BuilderExit => {
                     requests.builder_exits = decode(request_bytes, current_prefix)?;
                 }
-                RequestType::ValidatorPqRegistration | RequestType::BuilderPqRegistration => {
+                RequestType::ValidatorPqRegistration
+                | RequestType::BuilderPqRegistration
+                | RequestType::ValidatorDeposit
+                | RequestType::BuilderDeposit => {
                     return Err(RequestsError::VariantMismatch);
                 }
             },
@@ -738,7 +743,7 @@ fn parse_execution_requests<E: EthSpec>(
                 RequestType::Consolidation => {
                     requests.consolidations = decode(request_bytes, current_prefix)?;
                 }
-                RequestType::BuilderDeposit => {
+                RequestType::LegacyBuilderDeposit => {
                     requests.builder_deposits = decode(request_bytes, current_prefix)?;
                 }
                 RequestType::BuilderExit => {
@@ -749,6 +754,9 @@ fn parse_execution_requests<E: EthSpec>(
                 }
                 RequestType::BuilderPqRegistration => {
                     requests.builder_pq_registrations = decode(request_bytes, current_prefix)?;
+                }
+                RequestType::ValidatorDeposit | RequestType::BuilderDeposit => {
+                    return Err(RequestsError::VariantMismatch);
                 }
             },
             ExecutionRequests::Izar(requests) => match current_prefix {
@@ -761,8 +769,8 @@ fn parse_execution_requests<E: EthSpec>(
                 RequestType::Consolidation => {
                     requests.consolidations = decode(request_bytes, current_prefix)?;
                 }
-                RequestType::BuilderDeposit => {
-                    requests.builder_deposits = decode(request_bytes, current_prefix)?;
+                RequestType::LegacyBuilderDeposit => {
+                    requests.legacy_builder_deposits = decode(request_bytes, current_prefix)?;
                 }
                 RequestType::BuilderExit => {
                     requests.builder_exits = decode(request_bytes, current_prefix)?;
@@ -772,6 +780,12 @@ fn parse_execution_requests<E: EthSpec>(
                 }
                 RequestType::BuilderPqRegistration => {
                     requests.builder_pq_registrations = decode(request_bytes, current_prefix)?;
+                }
+                RequestType::ValidatorDeposit => {
+                    requests.validator_deposits = decode(request_bytes, current_prefix)?;
+                }
+                RequestType::BuilderDeposit => {
+                    requests.builder_deposits = decode(request_bytes, current_prefix)?;
                 }
             },
         }
@@ -815,6 +829,19 @@ impl<E: EthSpec> TryFrom<JsonExecutionRequests> for ExecutionRequestsHeze<E> {
             ExecutionRequests::Electra(_)
             | ExecutionRequests::Gloas(_)
             | ExecutionRequests::Izar(_) => Err(RequestsError::VariantMismatch),
+        }
+    }
+}
+
+impl<E: EthSpec> TryFrom<JsonExecutionRequests> for ExecutionRequestsIzar<E> {
+    type Error = RequestsError;
+
+    fn try_from(value: JsonExecutionRequests) -> Result<Self, Self::Error> {
+        match parse_execution_requests::<E>(value, ForkName::Izar)? {
+            ExecutionRequests::Izar(requests) => Ok(requests),
+            ExecutionRequests::Electra(_)
+            | ExecutionRequests::Gloas(_)
+            | ExecutionRequests::Heze(_) => Err(RequestsError::VariantMismatch),
         }
     }
 }
@@ -1807,7 +1834,7 @@ mod tests {
         assert!(matches!(
             ExecutionRequestsElectra::<Spec>::try_from(JsonExecutionRequests(vec![
                 create_request_string(
-                    RequestType::BuilderDeposit.to_u8(),
+                    RequestType::LegacyBuilderDeposit.to_u8(),
                     &builder_deposit_request
                 ),
             ]))
@@ -1876,7 +1903,7 @@ mod tests {
             Spec::max_consolidation_requests_per_payload(),
         );
         check_limit(
-            RequestType::BuilderDeposit,
+            RequestType::LegacyBuilderDeposit,
             builder_deposit_request.clone(),
             Spec::max_builder_deposit_requests_per_payload(),
         );
@@ -1893,7 +1920,7 @@ mod tests {
                 create_request_string(RequestType::Withdrawal.to_u8(), &withdrawal_request),
                 create_request_string(RequestType::Consolidation.to_u8(), &consolidation_request),
                 create_request_string(
-                    RequestType::BuilderDeposit.to_u8(),
+                    RequestType::LegacyBuilderDeposit.to_u8(),
                     &builder_deposit_request
                 ),
                 create_request_string(RequestType::BuilderExit.to_u8(), &builder_exit_request),
@@ -1927,7 +1954,7 @@ mod tests {
         assert_eq!(
             ExecutionRequestsGloas::<Spec>::try_from(JsonExecutionRequests(vec![
                 create_request_string(
-                    RequestType::BuilderDeposit.to_u8(),
+                    RequestType::LegacyBuilderDeposit.to_u8(),
                     &builder_deposit_request
                 ),
                 create_request_string(RequestType::BuilderExit.to_u8(), &builder_exit_request),
@@ -1947,7 +1974,7 @@ mod tests {
             ExecutionRequestsGloas::<Spec>::try_from(JsonExecutionRequests(vec![
                 create_request_string(RequestType::BuilderExit.to_u8(), &builder_exit_request),
                 create_request_string(
-                    RequestType::BuilderDeposit.to_u8(),
+                    RequestType::LegacyBuilderDeposit.to_u8(),
                     &builder_deposit_request
                 ),
             ]))
@@ -1959,11 +1986,11 @@ mod tests {
         assert!(matches!(
             ExecutionRequestsGloas::<Spec>::try_from(JsonExecutionRequests(vec![
                 create_request_string(
-                    RequestType::BuilderDeposit.to_u8(),
+                    RequestType::LegacyBuilderDeposit.to_u8(),
                     &builder_deposit_request
                 ),
                 create_request_string(
-                    RequestType::BuilderDeposit.to_u8(),
+                    RequestType::LegacyBuilderDeposit.to_u8(),
                     &builder_deposit_request
                 ),
             ]))
@@ -1975,7 +2002,7 @@ mod tests {
         assert!(matches!(
             ExecutionRequestsGloas::<Spec>::try_from(JsonExecutionRequests(vec![
                 create_request_string(
-                    RequestType::BuilderDeposit.to_u8(),
+                    RequestType::LegacyBuilderDeposit.to_u8(),
                     &Vec::<BuilderDepositRequest>::new()
                 ),
             ]))
@@ -2093,6 +2120,135 @@ mod tests {
                 RequestsError::VariantMismatch
             ));
         }
+    }
+
+    #[test]
+    fn test_izar_execution_requests() {
+        use tree_hash::TreeHash;
+        use types::{ForkVersionDecode, MainnetEthSpec, MinimalEthSpec};
+
+        fn check<E: EthSpec>() {
+            let amount = 32_000_000_000_u64.to_le_bytes();
+            let maximum = 512_000_000_000_u64.to_le_bytes();
+            let mut legacy_record = vec![0_u8; 184];
+            legacy_record[80..88].copy_from_slice(&amount);
+            let mut validator_record = vec![0x11; 40];
+            validator_record.extend([0x22; 40]);
+            validator_record.extend([0x33; 20]);
+            validator_record.extend(maximum);
+            validator_record.extend(amount);
+            let mut builder_record = vec![0x11; 40];
+            builder_record.extend([0x33; 20]);
+            builder_record.extend(amount);
+
+            let mixed = JsonExecutionRequests(vec![
+                format!("0x03{}", hex::encode(&legacy_record)),
+                format!("0x07{}", hex::encode(validator_record.repeat(2))),
+                format!("0x08{}", hex::encode(&builder_record)),
+            ]);
+            let decoded = ExecutionRequestsIzar::<E>::try_from(mixed.clone()).unwrap();
+            assert_eq!(decoded.legacy_builder_deposits.len(), 1);
+            assert_eq!(decoded.validator_deposits.len(), 2);
+            assert_eq!(decoded.builder_deposits.len(), 1);
+            assert_eq!(decoded.validator_deposits[0].pubkey.as_bytes(), &[0x11; 40]);
+            assert_eq!(
+                decoded.validator_deposits[0].vrf_root,
+                Bytes40::repeat_byte(0x22)
+            );
+            assert_eq!(
+                decoded.validator_deposits[0].max_effective_balance,
+                u64::from_le_bytes(maximum)
+            );
+            assert_eq!(
+                decoded.builder_deposits[0].execution_address,
+                Address::repeat_byte(0x33)
+            );
+            assert_eq!(
+                hex::encode(decoded.tree_hash_root()),
+                "51e27d4283a5339c4f86ce71639587515bb43d2e4f142fc618042fdf4366d1eb"
+            );
+            let decoded = ExecutionRequests::Izar(decoded);
+            let expected_ssz = [36_u32, 36, 36, 36, 220, 220, 220, 220, 452]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .chain(legacy_record)
+                .chain(validator_record.repeat(2))
+                .chain(builder_record)
+                .collect::<Vec<_>>();
+            assert_eq!(decoded.as_ssz_bytes(), expected_ssz);
+            assert_eq!(
+                ExecutionRequests::<E>::from_ssz_bytes_by_fork(&expected_ssz, ForkName::Izar)
+                    .unwrap(),
+                decoded
+            );
+            assert_eq!(JsonExecutionRequests::from(decoded), mixed);
+
+            let empty = JsonExecutionRequests::default();
+            let empty_izar = ExecutionRequestsIzar::<E>::try_from(empty.clone()).unwrap();
+            assert_eq!(
+                hex::encode(empty_izar.tree_hash_root()),
+                "ab2025c5114a8062982fcb771df57ebd27ff240d14acaf543e6e5f356d1053c1"
+            );
+            assert_eq!(
+                JsonExecutionRequests::from(ExecutionRequests::Izar(empty_izar)),
+                empty
+            );
+            let empty_heze = ExecutionRequestsHeze::<E>::try_from(empty).unwrap();
+            assert_eq!(
+                hex::encode(empty_heze.tree_hash_root()),
+                "0b80410cfa53bcf5287d3c0fe0a5aed81982300c242b365a7bb2ee5af2a5c661"
+            );
+            assert!(matches!(
+                ExecutionRequestsHeze::<E>::try_from(mixed.clone()),
+                Err(RequestsError::VariantMismatch)
+            ));
+
+            let mut reversed = mixed.clone();
+            reversed.0.reverse();
+            for malformed in [reversed, JsonExecutionRequests(vec![mixed.0[1].clone(); 2])] {
+                assert!(matches!(
+                    ExecutionRequestsIzar::<E>::try_from(malformed),
+                    Err(RequestsError::InvalidOrdering)
+                ));
+            }
+            assert!(matches!(
+                ExecutionRequestsIzar::<E>::try_from(JsonExecutionRequests(vec![
+                    "0x08".to_owned()
+                ])),
+                Err(RequestsError::EmptyRequest(0))
+            ));
+            assert!(matches!(
+                ExecutionRequestsIzar::<E>::try_from(JsonExecutionRequests(vec![
+                    "0x0900".to_owned()
+                ])),
+                Err(RequestsError::InvalidPrefix(9))
+            ));
+
+            for (prefix, size, limit) in [
+                (
+                    3,
+                    184,
+                    E::MaxLegacyBuilderDepositRequestsPerPayload::to_usize(),
+                ),
+                (7, 116, E::MaxValidatorDepositRequestsPerPayload::to_usize()),
+                (8, 68, E::MaxBuilderDepositRequestsPerPayload::to_usize()),
+            ] {
+                let requests = |count| {
+                    JsonExecutionRequests(vec![format!(
+                        "0x{prefix:02x}{}",
+                        "00".repeat(size * count)
+                    )])
+                };
+                assert!(ExecutionRequestsIzar::<E>::try_from(requests(limit)).is_ok());
+                assert!(matches!(
+                    ExecutionRequestsIzar::<E>::try_from(requests(limit + 1)),
+                    Err(RequestsError::DecodeError(_))
+                ));
+            }
+        }
+
+        check::<MainnetEthSpec>();
+        check::<MinimalEthSpec>();
     }
 
     #[test]
