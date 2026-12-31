@@ -140,6 +140,9 @@ for root, dirs, files in os.walk(tests_dir_filename, followlinks=True):
             continue
         parts = name.split('/')
         if len(parts) >= 8 and parts[0] == 'tests' and parts[2] == 'izar':
+            if name not in passed and any(re.match(pattern, name) for pattern in excluded_paths):
+                excluded_files += 1
+                continue
             handler = '/'.join(parts[3:5])
             handler_path = '/'.join(parts[:5])
             case_path = '/'.join(parts[:7])

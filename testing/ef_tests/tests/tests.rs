@@ -291,6 +291,12 @@ mod ssz_static {
     }
     ssz_static_test!(beacon_block, SszStaticWithSpecHandler, BeaconBlock<_>);
     ssz_static_test!(beacon_block_header, BeaconBlockHeader);
+    #[test]
+    fn legacy_builder_deposit_request() {
+        SszStaticHandler::<LegacyBuilderDepositRequest, Spec>::izar_only()
+            .with_fixture_name("LegacyBuilderDepositRequest")
+            .run();
+    }
     ssz_static_test!(beacon_state, SszStaticTHCHandler, BeaconState<_>);
     ssz_static_test!(checkpoint, Checkpoint);
     // `Deposit` and `Eth1Data` were removed in Heze (EIP-8015).
@@ -510,6 +516,7 @@ mod ssz_static {
         SszStaticHandler::<ExecutionPayloadFulu<Spec>, Spec>::fulu_only().run();
         SszStaticHandler::<ExecutionPayloadGloas<Spec>, Spec>::gloas_only().run();
         SszStaticHandler::<ExecutionPayloadHeze<Spec>, Spec>::heze_only().run();
+        SszStaticHandler::<ExecutionPayloadIzar<Spec>, Spec>::izar_only().run();
     }
 
     #[test]
@@ -569,6 +576,7 @@ mod ssz_static {
         SszStaticHandler::<DataColumnSidecarFulu<Spec>, Spec>::fulu_only().run();
         SszStaticHandler::<DataColumnSidecarGloas<Spec>, Spec>::gloas_only().run();
         SszStaticHandler::<DataColumnSidecarGloas<Spec>, Spec>::heze_only().run();
+        SszStaticHandler::<DataColumnSidecarGloas<Spec>, Spec>::izar_only().run();
     }
 
     #[test]
@@ -766,6 +774,13 @@ mod ssz_static {
             >::new("AttesterSlashings")
             .for_forks(vec![ForkName::Izar])
             .run();
+        }
+
+        #[test]
+        fn attesting_set_indices() {
+            SszLimitHandler::<AttestingSetIndices<Spec>, Spec>::new("AttestingSetIndices")
+                .for_forks(vec![ForkName::Izar])
+                .run();
         }
 
         #[test]

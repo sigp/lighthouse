@@ -314,6 +314,7 @@ bls_eth_handler!(
 
 /// Handler for SSZ types.
 pub struct SszStaticHandler<T, E> {
+    fixture_name: Option<&'static str>,
     supported_forks: Vec<ForkName>,
     _phantom: PhantomData<(T, E)>,
 }
@@ -327,9 +328,15 @@ impl<T, E> Default for SszStaticHandler<T, E> {
 impl<T, E> SszStaticHandler<T, E> {
     pub fn for_forks(supported_forks: Vec<ForkName>) -> Self {
         SszStaticHandler {
+            fixture_name: None,
             supported_forks,
             _phantom: PhantomData,
         }
+    }
+
+    pub fn with_fixture_name(mut self, name: &'static str) -> Self {
+        self.fixture_name = Some(name);
+        self
     }
 
     pub fn base_only() -> Self {
@@ -483,7 +490,7 @@ where
     }
 
     fn handler_name(&self) -> String {
-        T::name().into()
+        self.fixture_name.unwrap_or_else(T::name).into()
     }
 
     fn is_enabled_for_fork(&self, fork_name: ForkName) -> bool {

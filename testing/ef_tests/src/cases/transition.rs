@@ -1,4 +1,5 @@
 use super::*;
+use crate::bls_setting::BlsSetting;
 use crate::case_result::compare_beacon_state_results_without_caches;
 use crate::decode::{ssz_decode_file_with, ssz_decode_state, yaml_decode_file};
 use serde::Deserialize;
@@ -15,6 +16,7 @@ pub struct Metadata {
     pub fork_epoch: Epoch,
     pub fork_block: Option<usize>,
     pub blocks_count: usize,
+    pub bls_setting: Option<BlsSetting>,
 }
 
 #[derive(Debug)]
@@ -134,10 +136,19 @@ impl<E: EthSpec> Case for TransitionTest<E> {
     fn is_enabled_for_fork(fork_name: ForkName) -> bool {
         // Upgrades exist targeting all forks except phase0/base.
         // Transition tests also need BLS.
-        cfg!(not(feature = "fake_crypto")) && fork_name != ForkName::Base
+        fork_name.izar_enabled()
+            || (cfg!(not(feature = "fake_crypto")) && fork_name != ForkName::Base)
     }
 
-    fn result(&self, _case_index: usize, _fork_name: ForkName) -> Result<(), Error> {
+    fn result(&self, _case_index: usize, fork_name: ForkName) -> Result<(), Error> {
+        let bls_setting = self.metadata.bls_setting.unwrap_or_default();
+        bls_setting.check()?;
+        let strategy = if fork_name.izar_enabled() && matches!(bls_setting, BlsSetting::Ignored) {
+            BlockSignatureStrategy::VerifyRandao
+        } else {
+            BlockSignatureStrategy::VerifyBulk
+        };
+
         let mut state = self.pre.clone();
         let mut expected = self.post.clone();
         let spec = &self.spec;
@@ -158,7 +169,7 @@ impl<E: EthSpec> Case for TransitionTest<E> {
                 per_block_processing(
                     &mut state,
                     block,
-                    BlockSignatureStrategy::VerifyBulk,
+                    strategy,
                     VerifyBlockRoot::True,
                     &mut ctxt,
                     spec,
