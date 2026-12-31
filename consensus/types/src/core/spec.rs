@@ -77,10 +77,10 @@ macro_rules! all_spec_consts {
             MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD = 1024,
             PTC_SIZE_IZAR = 64,
             ATTESTING_SET_EPOCHS = 3,
-            ATTESTING_SET_LIMIT = 16384,
+            ATTESTING_SET_LIMIT = 32768,
             MAX_EFFECTIVE_BALANCE_IZAR = 8_192_000_000_000,
             MAX_ATTESTATIONS_IZAR = 16,
-            MAX_ATTESTATION_SIGNATURES_PER_BLOCK = 576,
+            MAX_ATTESTATION_SIGNATURES_PER_BLOCK = 1600,
             MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK = 96,
             MAX_LEGACY_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD = 64,
             MAX_VALIDATOR_DEPOSIT_REQUESTS_PER_PAYLOAD = 64,
@@ -142,6 +142,7 @@ define_spec!(MinimalEthSpec, {
     BUILDER_PENDING_PAYMENTS_LIMIT = 16,
     PTC_SIZE = 16,
     PTC_SIZE_IZAR = 8,
+    ATTESTING_SET_LIMIT = 16384,
     MAX_ATTESTATION_SIGNATURES_PER_BLOCK = 128,
     MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK = 16,
     PTC_WINDOW_LENGTH = 24,
@@ -157,6 +158,8 @@ define_spec!(GnosisEthSpec, {
     PROPOSER_LOOKAHEAD_SLOTS = 32,
     MAX_PAYLOAD_ATTESTATIONS = 2,
     PTC_WINDOW_LENGTH = 48,
+    ATTESTING_SET_LIMIT = 16384,
+    MAX_ATTESTATION_SIGNATURES_PER_BLOCK = 576,
 });
 
 #[cfg(all(feature = "spec-minimal", feature = "spec-gnosis"))]
@@ -181,6 +184,7 @@ pub type Spec = GnosisEthSpec;
 mod test {
     use super::Spec;
     use crate::{EthSpec, EthSpecId, GnosisEthSpec, MainnetEthSpec, MinimalEthSpec};
+    use typenum::Unsigned;
 
     /// `Spec` must follow the preset feature this build was compiled with.
     #[test]
@@ -232,6 +236,10 @@ mod test {
                             * $spec::MAX_BLOB_COMMITMENTS_PER_BLOCK
                 );
                 assert!($spec::BUILDER_PENDING_PAYMENTS_LIMIT == 2 * $spec::SLOTS_PER_EPOCH);
+                assert!(
+                    <$spec as EthSpec>::MaxAttestationSignaturesPerBlock::USIZE
+                        == $spec::MAX_ATTESTATION_SIGNATURES_PER_BLOCK
+                );
             }
 
             assert_eq!(

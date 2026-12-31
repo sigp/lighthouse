@@ -295,6 +295,11 @@ pub struct ChainSpec {
     pub unregistered_validator_withdrawability_delay: Epoch,
     pub activation_churn_limit_quotient_izar: u64,
     pub core_size: u64,
+    pub core_size_max: u64,
+    /// Number of core-size levels in a sweep. A single level uses the fixed core and churn.
+    pub core_size_cycle_epochs: u64,
+    /// Number of epochs for which each level retains its core membership.
+    pub core_size_hold_epochs: u64,
     pub orbit_size: u64,
     pub core_entry_churn_limit_quotient: u64,
     pub attestation_subnet_count_izar: u64,
@@ -303,7 +308,7 @@ pub struct ChainSpec {
     /*
      * EIP-8560
      */
-    /// The first epoch at which attester slashings are disabled, until Izar. `u64::MAX` means never.
+    /// The first epoch at which attester slashings are disabled. `u64::MAX` means never.
     pub attester_slashings_disabled_epoch: Epoch,
 
     /*
@@ -762,6 +767,30 @@ impl ChainSpec {
         );
 
         Hash256::from(domain)
+    }
+
+    /// Return the target core size at `epoch`, rounding each level down to a whole vote per slot.
+    pub fn core_size_at_epoch<E: EthSpec>(&self, epoch: Epoch) -> Result<u64, ArithError> {
+        if self.core_size_cycle_epochs == 1 {
+            return Ok(self.core_size);
+        }
+        let phase = epoch
+            .as_u64()
+            .safe_div(self.core_size_hold_epochs)?
+            .safe_rem(self.core_size_cycle_epochs)?;
+        let slots_per_epoch = E::slots_per_epoch();
+        let span_per_slot = self
+            .core_size_max
+            .safe_sub(self.core_size)?
+            .safe_div(slots_per_epoch)?;
+        let extra_per_slot = u128::from(span_per_slot)
+            .checked_mul(u128::from(phase))
+            .ok_or(ArithError::Overflow)?
+            .checked_div(u128::from(self.core_size_cycle_epochs.safe_sub(1)?))
+            .ok_or(ArithError::DivisionByZero)?;
+        let extra_per_slot = u64::try_from(extra_per_slot).map_err(|_| ArithError::Overflow)?;
+        self.core_size
+            .safe_add(extra_per_slot.safe_mul(slots_per_epoch)?)
     }
 
     /// Compute the epoch used for activations prior to Deneb, and for exits under all forks.
@@ -1525,6 +1554,9 @@ impl ChainSpec {
             unregistered_validator_withdrawability_delay: Epoch::new(2048),
             activation_churn_limit_quotient_izar: 2048,
             core_size: 5120,
+            core_size_max: 5120,
+            core_size_cycle_epochs: 1,
+            core_size_hold_epochs: 2,
             orbit_size: 1024,
             core_entry_churn_limit_quotient: 32768,
             attestation_subnet_count_izar: 1,
@@ -1693,6 +1725,9 @@ impl ChainSpec {
             unregistered_validator_withdrawability_delay: Epoch::new(2048),
             activation_churn_limit_quotient_izar: 8,
             core_size: 224,
+            core_size_max: 224,
+            core_size_cycle_epochs: 1,
+            core_size_hold_epochs: 2,
             orbit_size: 32,
             core_entry_churn_limit_quotient: 16,
             attestation_subnet_count_izar: 1,
@@ -2006,6 +2041,9 @@ impl ChainSpec {
             unregistered_validator_withdrawability_delay: Epoch::new(2048),
             activation_churn_limit_quotient_izar: 2048,
             core_size: 5120,
+            core_size_max: 5120,
+            core_size_cycle_epochs: 1,
+            core_size_hold_epochs: 2,
             orbit_size: 1024,
             core_entry_churn_limit_quotient: 32768,
             attestation_subnet_count_izar: 1,
@@ -2358,6 +2396,12 @@ pub struct Config {
     activation_churn_limit_quotient_izar: Option<MaybeQuoted<u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     core_size: Option<MaybeQuoted<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    core_size_max: Option<MaybeQuoted<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    core_size_cycle_epochs: Option<MaybeQuoted<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    core_size_hold_epochs: Option<MaybeQuoted<u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     orbit_size: Option<MaybeQuoted<u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3067,6 +3111,15 @@ impl Config {
             core_size: Some(MaybeQuoted {
                 value: spec.core_size,
             }),
+            core_size_max: Some(MaybeQuoted {
+                value: spec.core_size_max,
+            }),
+            core_size_cycle_epochs: Some(MaybeQuoted {
+                value: spec.core_size_cycle_epochs,
+            }),
+            core_size_hold_epochs: Some(MaybeQuoted {
+                value: spec.core_size_hold_epochs,
+            }),
             orbit_size: Some(MaybeQuoted {
                 value: spec.orbit_size,
             }),
@@ -3215,6 +3268,9 @@ impl Config {
             unregistered_validator_withdrawability_delay,
             activation_churn_limit_quotient_izar,
             core_size,
+            core_size_max,
+            core_size_cycle_epochs,
+            core_size_hold_epochs,
             orbit_size,
             core_entry_churn_limit_quotient,
             attestation_subnet_count_izar,
@@ -3333,6 +3389,14 @@ impl Config {
             return None;
         }
 
+        let core_size = core_size.map(|q| q.value).unwrap_or(chain_spec.core_size);
+        let core_size_max = core_size_max.map(|q| q.value).unwrap_or_else(|| {
+            if chain_spec.core_size_cycle_epochs == 1 {
+                core_size
+            } else {
+                chain_spec.core_size_max
+            }
+        });
         let spec = ChainSpec {
             config_name: config_name.clone(),
             min_genesis_active_validator_count,
@@ -3364,7 +3428,14 @@ impl Config {
             activation_churn_limit_quotient_izar: activation_churn_limit_quotient_izar
                 .map(|q| q.value)
                 .unwrap_or(chain_spec.activation_churn_limit_quotient_izar),
-            core_size: core_size.map(|q| q.value).unwrap_or(chain_spec.core_size),
+            core_size,
+            core_size_max,
+            core_size_cycle_epochs: core_size_cycle_epochs
+                .map(|q| q.value)
+                .unwrap_or(chain_spec.core_size_cycle_epochs),
+            core_size_hold_epochs: core_size_hold_epochs
+                .map(|q| q.value)
+                .unwrap_or(chain_spec.core_size_hold_epochs),
             orbit_size: orbit_size.map(|q| q.value).unwrap_or(chain_spec.orbit_size),
             core_entry_churn_limit_quotient: core_entry_churn_limit_quotient
                 .map(|q| q.value)
@@ -3465,8 +3536,36 @@ impl Config {
 
             ..chain_spec.clone()
         };
-        if spec.core_size.saturating_add(spec.orbit_size) > E::AttestingSetLimit::to_u64() {
-            error!("CORE_SIZE + ORBIT_SIZE exceeds ATTESTING_SET_LIMIT");
+        if spec.core_size_cycle_epochs == 0 || spec.core_size_hold_epochs == 0 {
+            error!("CORE_SIZE_CYCLE_EPOCHS and CORE_SIZE_HOLD_EPOCHS must be nonzero");
+            return None;
+        }
+        let sweeping = spec.core_size_cycle_epochs > 1;
+        let peak_core_size = if sweeping {
+            let slots = E::slots_per_epoch();
+            if spec.core_size > spec.core_size_max
+                || !spec.core_size.is_multiple_of(slots)
+                || !spec.core_size_max.is_multiple_of(slots)
+            {
+                error!(
+                    "A core size sweep requires CORE_SIZE <= CORE_SIZE_MAX and both to be multiples of SLOTS_PER_EPOCH"
+                );
+                return None;
+            }
+            spec.core_size_max
+        } else {
+            spec.core_size
+        };
+        let peak_attesters = peak_core_size.saturating_add(spec.orbit_size);
+        if peak_attesters > E::AttestingSetLimit::to_u64() {
+            error!("Peak core size plus ORBIT_SIZE exceeds ATTESTING_SET_LIMIT");
+            return None;
+        }
+        if sweeping
+            && peak_attesters.saturating_mul(2) / E::slots_per_epoch()
+                > E::MaxAttestationSignaturesPerBlock::to_u64()
+        {
+            error!("MAX_ATTESTATION_SIGNATURES_PER_BLOCK must cover two slots at peak core size");
             return None;
         }
         if spec.activation_churn_limit_quotient_izar == 0
@@ -4332,6 +4431,74 @@ mod yaml_tests {
 
         check::<MainnetEthSpec>(ChainSpec::mainnet(), (5120, 1024, 2048, 32768));
         check::<MinimalEthSpec>(ChainSpec::minimal(), (224, 32, 8, 16));
+    }
+
+    #[test]
+    fn orb_devnet_2_core_schedule() {
+        let base = ForkName::Izar.make_genesis_spec(ChainSpec::mainnet());
+        let mut config = Config::from_chain_spec::<MainnetEthSpec>(&base);
+        config.core_size = Some(MaybeQuoted { value: 4096 });
+        config.core_size_max = Some(MaybeQuoted { value: 19456 });
+        config.core_size_cycle_epochs = Some(MaybeQuoted { value: 16 });
+        config.core_size_hold_epochs = Some(MaybeQuoted { value: 2 });
+        config.attester_slashings_disabled_epoch = Epoch::new(0);
+
+        let yaml = yaml_serde::to_string(&config).unwrap();
+        let config = yaml_serde::from_str::<Config>(&yaml).unwrap();
+        let spec = ChainSpec::from_config::<MainnetEthSpec>(&config).unwrap();
+        assert_eq!(spec.fork_name_at_epoch(Epoch::new(0)), ForkName::Izar);
+        assert_eq!(spec.gloas_fork_epoch, Some(Epoch::new(0)));
+        assert_eq!(spec.heze_fork_epoch, Some(Epoch::new(0)));
+        assert_eq!(spec.attester_slashings_disabled_epoch, Epoch::new(0));
+        assert_eq!(spec.orbit_size, 1024);
+
+        for (epoch, expected) in [
+            (0, 4096),
+            (1, 4096),
+            (2, 5120),
+            (6, 7168),
+            (7, 7168),
+            (30, 19456),
+            (31, 19456),
+            (32, 4096),
+            (33, 4096),
+            (34, 5120),
+        ] {
+            assert_eq!(
+                spec.core_size_at_epoch::<MainnetEthSpec>(Epoch::new(epoch)),
+                Ok(expected),
+            );
+        }
+
+        // Loading an older config that omits the new fields preserves its fixed core.
+        let legacy_yaml = yaml
+            .lines()
+            .filter(|line| !line.starts_with("CORE_SIZE_"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let legacy_config = yaml_serde::from_str::<Config>(&legacy_yaml).unwrap();
+        let legacy = ChainSpec::from_config::<MainnetEthSpec>(&legacy_config).unwrap();
+        assert_eq!(legacy.core_size_max, 4096);
+        assert_eq!(legacy.core_size_cycle_epochs, 1);
+        assert_eq!(
+            legacy.core_size_at_epoch::<MainnetEthSpec>(Epoch::new(31)),
+            Ok(4096),
+        );
+
+        for (cycle, hold, max_core) in [
+            (0, 2, 19456),
+            (16, 0, 19456),
+            (16, 2, 4032),
+            (16, 2, 19455),
+            (16, 2, 26624),
+            (16, 2, 32768),
+        ] {
+            let mut invalid = config.clone();
+            invalid.core_size_cycle_epochs = Some(MaybeQuoted { value: cycle });
+            invalid.core_size_hold_epochs = Some(MaybeQuoted { value: hold });
+            invalid.core_size_max = Some(MaybeQuoted { value: max_core });
+            assert!(ChainSpec::from_config::<MainnetEthSpec>(&invalid).is_none());
+        }
     }
 
     #[test]

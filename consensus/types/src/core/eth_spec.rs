@@ -578,7 +578,6 @@ macro_rules! preset_types {
         type AttestingSetEpochs = U<{ $spec::ATTESTING_SET_EPOCHS }>;
         type AttestingSetLimit = U<{ $spec::ATTESTING_SET_LIMIT }>;
         type MaxAttestationsIzar = U<{ $spec::MAX_ATTESTATIONS_IZAR }>;
-        type MaxAttestationSignaturesPerBlock = U<{ $spec::MAX_ATTESTATION_SIGNATURES_PER_BLOCK }>;
         type MaxOrbitAttestationSignaturesPerBlock =
             U<{ $spec::MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK }>;
         type MaxLegacyBuilderDepositRequestsPerPayload =
@@ -597,6 +596,8 @@ pub struct MainnetEthSpec;
 
 impl EthSpec for MainnetEthSpec {
     preset_types!(MainnetEthSpec);
+    // typenum's const-generic map does not include 1,600.
+    type MaxAttestationSignaturesPerBlock = typenum::Prod<U<25>, U<64>>;
 
     fn default_spec() -> ChainSpec {
         ChainSpec::mainnet()
@@ -626,6 +627,7 @@ pub struct MinimalEthSpec;
 
 impl EthSpec for MinimalEthSpec {
     preset_types!(MinimalEthSpec);
+    type MaxAttestationSignaturesPerBlock = U<{ Self::MAX_ATTESTATION_SIGNATURES_PER_BLOCK }>;
 
     fn default_spec() -> ChainSpec {
         ChainSpec::minimal()
@@ -655,6 +657,7 @@ pub struct GnosisEthSpec;
 
 impl EthSpec for GnosisEthSpec {
     preset_types!(GnosisEthSpec);
+    type MaxAttestationSignaturesPerBlock = U<{ Self::MAX_ATTESTATION_SIGNATURES_PER_BLOCK }>;
 
     fn default_spec() -> ChainSpec {
         ChainSpec::gnosis()

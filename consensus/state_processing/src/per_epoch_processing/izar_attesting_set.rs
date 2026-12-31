@@ -158,11 +158,11 @@ fn rank(
     Ok((Reverse(effective_balance), tie_breaker, index))
 }
 
-pub fn initialize_attesting_sets<E: EthSpec>(
-    state: &mut BeaconState<E>,
+fn ranked_core<E: EthSpec>(
+    state: &BeaconState<E>,
+    epoch: Epoch,
     spec: &ChainSpec,
-) -> Result<(), BeaconStateError> {
-    let epoch = state.current_epoch();
+) -> Result<Vec<u64>, BeaconStateError> {
     let seed = state.get_seed(epoch, Domain::Orbit, spec)?;
     let mut ranked = Vec::new();
     for index in state.get_attesting_candidates(epoch) {
@@ -174,10 +174,19 @@ pub fn initialize_attesting_sets<E: EthSpec>(
     ranked.sort_unstable();
     let mut core = ranked
         .into_iter()
-        .take(spec.core_size as usize)
+        .take(spec.core_size_at_epoch::<E>(epoch)? as usize)
         .map(|(_, _, index)| index)
         .collect::<Vec<_>>();
     core.sort_unstable();
+    Ok(core)
+}
+
+pub fn initialize_attesting_sets<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    spec: &ChainSpec,
+) -> Result<(), BeaconStateError> {
+    let epoch = state.current_epoch();
+    let mut core = ranked_core(state, epoch, spec)?;
 
     if epoch > E::genesis_epoch() {
         set_attesting_set(
@@ -189,11 +198,17 @@ pub fn initialize_attesting_sets<E: EthSpec>(
         )?;
     }
 
-    for epoch in [epoch, epoch.safe_add(1)?] {
-        let set = compute_attesting_set(state, epoch, core.clone(), spec)?;
-        set_attesting_set(state, set)?;
+    let set = compute_attesting_set(state, epoch, core.clone(), spec)?;
+    set_attesting_set(state, set)?;
+
+    let next_epoch = epoch.safe_add(1)?;
+    if spec.core_size_cycle_epochs > 1
+        && next_epoch.as_u64().safe_rem(spec.core_size_hold_epochs)? == 0
+    {
+        core = ranked_core(state, next_epoch, spec)?;
     }
-    Ok(())
+    let set = compute_attesting_set(state, next_epoch, core, spec)?;
+    set_attesting_set(state, set)
 }
 
 pub fn process_attesting_set_update<E: EthSpec>(
@@ -204,22 +219,32 @@ pub fn process_attesting_set_update<E: EthSpec>(
     let epoch = current_epoch
         .safe_add(spec.min_seed_lookahead)?
         .safe_add(1)?;
-    let previous_core = &state.get_attesting_set(epoch.safe_sub(1)?)?.core;
-    let seed = state.get_seed(epoch, Domain::Orbit, spec)?;
-    let limits = IzarChurnLimits::from_core_balance(state.get_total_core_balance(spec)?, spec)?;
-    let update = update_core(
-        state.validators_izar()?,
-        previous_core.as_slice(),
-        epoch,
-        seed,
-        state.core_entry_balance()?,
-        &limits,
-        state.is_in_inactivity_leak(state.previous_epoch(), spec)?,
-        spec,
-    )?;
-    let set = compute_attesting_set(state, epoch, update.indices, spec)?;
+    let (core, new_entry_balance) = if spec.core_size_cycle_epochs == 1 {
+        let previous_core = &state.get_attesting_set(epoch.safe_sub(1)?)?.core;
+        let seed = state.get_seed(epoch, Domain::Orbit, spec)?;
+        let limits = IzarChurnLimits::from_core_balance(state.get_total_core_balance(spec)?, spec)?;
+        let update = update_core(
+            state.validators_izar()?,
+            previous_core.as_slice(),
+            epoch,
+            seed,
+            state.core_entry_balance()?,
+            &limits,
+            state.is_in_inactivity_leak(state.previous_epoch(), spec)?,
+            spec,
+        )?;
+        (update.indices, Some(update.entry_balance))
+    } else if epoch.as_u64().safe_rem(spec.core_size_hold_epochs)? == 0 {
+        (ranked_core(state, epoch, spec)?, None)
+    } else {
+        let previous_core = &state.get_attesting_set(epoch.safe_sub(1)?)?.core;
+        (previous_core.as_slice().to_vec(), None)
+    };
+    let set = compute_attesting_set(state, epoch, core, spec)?;
     set_attesting_set(state, set)?;
-    *state.core_entry_balance_mut()? = update.entry_balance;
+    if let Some(entry_balance) = new_entry_balance {
+        *state.core_entry_balance_mut()? = entry_balance;
+    }
     Ok(())
 }
 
