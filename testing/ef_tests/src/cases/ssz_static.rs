@@ -3,7 +3,7 @@ use crate::case_result::compare_result;
 use crate::decode::{context_yaml_decode_file, snappy_decode_file, yaml_decode_file};
 use context_deserialize::ContextDeserialize;
 use serde::Deserialize;
-use ssz::Decode;
+use ssz::{Decode, DecodeError};
 use std::marker::PhantomData;
 use tree_hash::TreeHash;
 use types::{BeaconBlock, BeaconState, DataColumnsByRootIdentifier, Hash256, SignedBeaconBlock};
@@ -114,7 +114,7 @@ impl<T: SszStaticType + for<'de> ContextDeserialize<'de, ForkName>> LoadCase for
 pub fn check_serialization<T: SszStaticType>(
     value: &T,
     serialized: &[u8],
-    deserializer: impl FnOnce(&[u8]) -> Result<T, ssz::DecodeError>,
+    deserializer: impl FnOnce(&[u8]) -> Result<T, DecodeError>,
 ) -> Result<(), Error> {
     // Check serialization
     let serialized_result = value.as_ssz_bytes();
@@ -146,7 +146,7 @@ fn check_case<T: SszStaticType>(
     roots: &Option<SszStaticRoots>,
     serialized: &[u8],
     value: &Option<T>,
-    decode: impl Fn(&[u8]) -> Result<T, ssz::DecodeError>,
+    decode: impl Fn(&[u8]) -> Result<T, DecodeError>,
     root: impl FnOnce(&T) -> Hash256,
 ) -> Result<(), Error> {
     let Some(roots) = roots else {

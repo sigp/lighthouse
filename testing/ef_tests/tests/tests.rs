@@ -671,11 +671,13 @@ mod ssz_static {
     mod ssz_limit {
         use super::*;
         use ef_tests::SszLimitHandler;
+        use ssz::ProgressiveBitList;
         use ssz_types::ProgressiveVariableList as Limited;
+        use typenum::U0;
 
         #[test]
         fn aggregation_bits() {
-            SszLimitHandler::<ssz::ProgressiveBitList<<Spec as EthSpec>::MaxValidatorsPerSlot>, Spec>::new("AggregationBits").run();
+            SszLimitHandler::<ProgressiveBitList<<Spec as EthSpec>::MaxValidatorsPerSlot>, Spec>::new("AggregationBits").run();
         }
 
         #[test]
@@ -778,7 +780,7 @@ mod ssz_static {
 
         #[test]
         fn deposits() {
-            SszLimitHandler::<Limited<Deposit, typenum::U0>, Spec>::gloas_only("Deposits").run();
+            SszLimitHandler::<Limited<Deposit, U0>, Spec>::gloas_only("Deposits").run();
         }
 
         #[test]
