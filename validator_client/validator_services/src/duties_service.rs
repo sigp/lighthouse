@@ -311,7 +311,22 @@ type DependentRoot = Hash256;
 
 type AttesterMap = HashMap<PublicKeyBytes, HashMap<Epoch, (DependentRoot, DutyAndProof)>>;
 type ProposerMap = HashMap<Epoch, (DependentRoot, Vec<ProposerData>)>;
-type PtcMap = HashMap<Epoch, (DependentRoot, Vec<PtcDuty>)>;
+
+/// The lookahead duties of locally-managed validators for a single epoch.
+///
+/// Validators removed since their duties were requested may still be present, so readers must
+/// filter by the current voting pubkeys.
+pub struct LookaheadEpochDuties<D> {
+    pub dependent_root: DependentRoot,
+    /// Local validator indices whose duties have been requested under `dependent_root`.
+    ///
+    /// The BN omits validators without a duty, so `duties` alone can't tell an unassigned validator
+    /// from one that hasn't been requested yet.
+    pub requested_indices: HashSet<u64>,
+    pub duties: Vec<D>,
+}
+
+type PtcMap = HashMap<Epoch, LookaheadEpochDuties<PtcDuty>>;
 
 pub struct DutiesServiceBuilder<S, T> {
     /// Provides the canonical list of locally-managed validators.
@@ -519,11 +534,22 @@ impl<S: ValidatorStore, T: SlotClock + 'static> DutiesService<S, T> {
 
     /// Returns the total number of validators that have PTC duties in the given epoch.
     pub fn ptc_count(&self, epoch: Epoch) -> usize {
+        // Collect *all* pubkeys, even those undergoing doppelganger protection, since payload
+        // attestations are not slashable.
+        let local_pubkeys: HashSet<_> = self
+            .validator_store
+            .voting_pubkeys(DoppelgangerStatus::ignored);
+
         self.ptc_duties
             .read()
             .get(&epoch)
-            .map(|(_, duties)| duties.len())
-            .unwrap_or(0)
+            .map_or(0, |epoch_duties| {
+                epoch_duties
+                    .duties
+                    .iter()
+                    .filter(|ptc_duty| local_pubkeys.contains(&ptc_duty.pubkey))
+                    .count()
+            })
     }
 
     /// Returns the total number of validators that are in a doppelganger detection period.
@@ -595,13 +621,22 @@ impl<S: ValidatorStore, T: SlotClock + 'static> DutiesService<S, T> {
     pub fn get_ptc_duties_for_slot(&self, slot: Slot) -> Vec<PtcDuty> {
         let epoch = slot.epoch(S::E::slots_per_epoch());
 
+        // Collect *all* pubkeys, even those undergoing doppelganger protection, since payload
+        // attestations are not slashable.
+        let local_pubkeys: HashSet<_> = self
+            .validator_store
+            .voting_pubkeys(DoppelgangerStatus::ignored);
+
         self.ptc_duties
             .read()
             .get(&epoch)
-            .map(|(_, ptc_duties)| {
-                ptc_duties
+            .map(|epoch_duties| {
+                epoch_duties
+                    .duties
                     .iter()
-                    .filter(|ptc_duty| ptc_duty.slot == slot)
+                    .filter(|ptc_duty| {
+                        ptc_duty.slot == slot && local_pubkeys.contains(&ptc_duty.pubkey)
+                    })
                     .cloned()
                     .collect()
             })
@@ -1881,7 +1916,7 @@ async fn poll_lookahead_duties_for_epoch<D, F, Fut, E>(
     epoch: Epoch,
     local_indices: &[u64],
     local_pubkeys: &HashSet<PublicKeyBytes>,
-    duties_map: &RwLock<HashMap<Epoch, (DependentRoot, Vec<D>)>>,
+    duties_map: &RwLock<HashMap<Epoch, LookaheadEpochDuties<D>>>,
     fetch_duties: F,
 ) -> Result<(), E>
 where
@@ -1903,45 +1938,43 @@ where
         &[D::FETCH_METRIC],
     );
 
-    // TODO(gloas) limitation: only `dependent_root` changes are detected here, so validators
-    // added mid-epoch won't get duties until the next epoch boundary.
-    let initial_indices_to_request =
-        &local_indices[0..min(INITIAL_DUTIES_QUERY_SIZE, local_indices.len())];
+    let (cached_root, missing_indices) = {
+        let duties_map = duties_map.read();
+        let cached = duties_map.get(&epoch);
+        let missing_indices = local_indices
+            .iter()
+            .copied()
+            .filter(|index| {
+                cached.is_none_or(|epoch_duties| !epoch_duties.requested_indices.contains(index))
+            })
+            .collect::<Vec<_>>();
+        (
+            cached.map(|epoch_duties| epoch_duties.dependent_root),
+            missing_indices,
+        )
+    };
 
-    let response = fetch_duties(epoch, initial_indices_to_request.to_vec()).await?;
-    let dependent_root = response.dependent_root;
+    // Request duties for all validators which have not been requested yet. If there aren't any,
+    // only request `INITIAL_DUTIES_QUERY_SIZE` validators to check if the `dependent_root` changed,
+    // in order to save on network bandwidth.
+    let initial_indices_to_request = if !missing_indices.is_empty() {
+        missing_indices.as_slice()
+    } else {
+        &local_indices[0..min(INITIAL_DUTIES_QUERY_SIZE, local_indices.len())]
+    };
 
-    // Check if we need to update duties for this epoch.
-    // We update if we have no epoch data OR if the dependent_root changed.
-    let needs_update = duties_map.read().get(&epoch).is_none_or(|(prior_root, _)| {
-        // Update if dependent_root changed
-        *prior_root != dependent_root
-    });
+    let mut response = fetch_duties(epoch, initial_indices_to_request.to_vec()).await?;
+    let is_same_root = cached_root == Some(response.dependent_root);
 
-    if !needs_update {
-        // No validators have conflicting (epoch, dependent_root) values for this epoch.
+    if is_same_root && missing_indices.is_empty() {
         return Ok(());
     }
-    // Make a request for all indices that require updating which we have not already made a request for.
-    let indices_to_request = local_indices
-        .iter()
-        .filter(|validator_index| !initial_indices_to_request.contains(validator_index))
-        .copied()
-        .collect::<Vec<_>>();
 
-    // Filter the initial duties by their relevance so that we don't hit warnings about
-    // overwriting duties.
-    let new_initial_duties = response
-        .data
-        .into_iter()
-        .filter(|duty| local_pubkeys.contains(&duty.pubkey()));
-
-    let mut new_duties = if !indices_to_request.is_empty() {
-        fetch_duties(epoch, indices_to_request).await?.data
-    } else {
-        vec![]
-    };
-    new_duties.extend(new_initial_duties);
+    // The two responses may have different dependent roots, so replace the initial response rather
+    // than merging them.
+    if !is_same_root && initial_indices_to_request.len() < local_indices.len() {
+        response = fetch_duties(epoch, local_indices.to_vec()).await?;
+    }
 
     drop(fetch_timer);
 
@@ -1950,6 +1983,13 @@ where
         &[D::STORE_METRIC],
     );
 
+    let dependent_root = response.dependent_root;
+    let new_duties = response
+        .data
+        .into_iter()
+        .filter(|duty| local_pubkeys.contains(&duty.pubkey()))
+        .collect::<Vec<_>>();
+
     debug!(
         %dependent_root,
         duty = D::NAME,
@@ -1957,25 +1997,33 @@ where
         "Downloaded duties"
     );
 
-    // Update duties - we only reach here if dependent_root changed or epoch is missing
-    match duties_map.write().entry(epoch) {
-        hash_map::Entry::Occupied(mut entry) => {
-            // Dependent root must have changed, so we do complete replacement.
-            let (existing_root, _existing_duties) = entry.get();
-            debug!(
-                old_root = %existing_root,
-                new_root = %dependent_root,
-                duty = D::NAME,
-                "Dependent root changed, replacing all duties"
-            );
-
-            *entry.get_mut() = (dependent_root, new_duties);
+    if is_same_root {
+        if let Some(epoch_duties) = duties_map.write().get_mut(&epoch) {
+            epoch_duties.duties.extend(new_duties);
+            epoch_duties.requested_indices.extend(missing_indices);
         }
-        hash_map::Entry::Vacant(entry) => {
-            // No existing duties for this epoch
-            entry.insert((dependent_root, new_duties));
-        }
+        return Ok(());
     }
+
+    if let Some(old_root) = cached_root
+        && old_root != dependent_root
+    {
+        debug!(
+            %old_root,
+            new_root = %dependent_root,
+            duty = D::NAME,
+            "Dependent root changed, replacing all duties"
+        );
+    }
+
+    duties_map.write().insert(
+        epoch,
+        LookaheadEpochDuties {
+            dependent_root,
+            requested_indices: local_indices.iter().copied().collect(),
+            duties: new_duties,
+        },
+    );
 
     Ok(())
 }
@@ -1984,7 +2032,7 @@ where
 /// then prune duties older than `HISTORICAL_DUTIES_EPOCHS`.
 async fn poll_beacon_lookahead_duties<D, S, T, F, Fut>(
     duties_service: &Arc<DutiesService<S, T>>,
-    duties_map: &RwLock<HashMap<Epoch, (DependentRoot, Vec<D>)>>,
+    duties_map: &RwLock<HashMap<Epoch, LookaheadEpochDuties<D>>>,
     fetch_duties: F,
 ) -> Result<(), Error<S::Error>>
 where
@@ -2099,12 +2147,13 @@ async fn notify_block_production_service<S: ValidatorStore>(
 #[cfg(test)]
 mod test {
     use super::*;
+    use std::cell::RefCell;
     use std::future::{Ready, ready};
     use tokio::{sync::mpsc, time::timeout};
     use types::test_utils::generate_deterministic_keypair;
     use validator_test_rig::validator_client_harness::ValidatorClientHarness;
 
-    type PtcDutiesMap = RwLock<HashMap<Epoch, (DependentRoot, Vec<PtcDuty>)>>;
+    type PtcDutiesMap = RwLock<HashMap<Epoch, LookaheadEpochDuties<PtcDuty>>>;
     type FetchDutiesResult = Result<DutiesResponse<Vec<PtcDuty>>, ()>;
 
     #[test]
@@ -2229,10 +2278,33 @@ mod test {
         }
     }
 
+    /// Wraps `fetch_duties` so that the validator indices of each request are pushed to `requests`.
+    fn record_requests<R>(
+        requests: &RefCell<Vec<Vec<u64>>>,
+        fetch_duties: impl Fn(Epoch, Vec<u64>) -> R,
+    ) -> impl Fn(Epoch, Vec<u64>) -> R {
+        move |epoch, validator_indices| {
+            requests.borrow_mut().push(validator_indices.clone());
+            fetch_duties(epoch, validator_indices)
+        }
+    }
+
     fn sorted(duties: &[PtcDuty]) -> Vec<PtcDuty> {
         let mut duties = duties.to_vec();
         duties.sort_by_key(|duty| duty.validator_index);
         duties
+    }
+
+    fn epoch_duties(
+        dependent_root: DependentRoot,
+        requested_indices: impl IntoIterator<Item = u64>,
+        duties: Vec<PtcDuty>,
+    ) -> LookaheadEpochDuties<PtcDuty> {
+        LookaheadEpochDuties {
+            dependent_root,
+            requested_indices: requested_indices.into_iter().collect(),
+            duties,
+        }
     }
 
     #[tokio::test]
@@ -2271,7 +2343,11 @@ mod test {
 
         let expected_dependent_root = Hash256::repeat_byte(1);
         let expected_duties = ptc_duties(&pubkeys);
-        let fetch_duties = mock_fetch_duties(expected_dependent_root, expected_duties.clone());
+        let requests = RefCell::default();
+        let fetch_duties = record_requests(
+            &requests,
+            mock_fetch_duties(expected_dependent_root, expected_duties.clone()),
+        );
 
         poll_lookahead_duties_for_epoch(
             epoch,
@@ -2284,11 +2360,14 @@ mod test {
         .unwrap();
 
         let map = duties_map.read();
-        let (dependent_root, duties) = map.get(&epoch).expect("should have duties for epoch");
-        assert_eq!(*dependent_root, expected_dependent_root);
-        // the duties map stores probe + the full-fetch results concatenated,
-        // so we need to sort the stored duties before comparing
-        assert_eq!(sorted(duties), expected_duties);
+        let epoch_duties = map.get(&epoch).expect("should have duties for epoch");
+        assert_eq!(epoch_duties.dependent_root, expected_dependent_root);
+        assert_eq!(
+            epoch_duties.requested_indices,
+            local_indices.iter().copied().collect()
+        );
+        assert_eq!(sorted(&epoch_duties.duties), expected_duties);
+        assert_eq!(*requests.borrow(), [local_indices]);
     }
 
     #[tokio::test]
@@ -2302,9 +2381,10 @@ mod test {
         // The map already holds duties for the epoch and `dependent_root`
         let stored_duties = ptc_duties(&pubkeys);
         let duties_map = PtcDutiesMap::default();
-        duties_map
-            .write()
-            .insert(epoch, (dependent_root, stored_duties.clone()));
+        duties_map.write().insert(
+            epoch,
+            epoch_duties(dependent_root, local_indices.clone(), stored_duties.clone()),
+        );
 
         let newer_duties: Vec<PtcDuty> = stored_duties
             .iter()
@@ -2328,9 +2408,9 @@ mod test {
 
         // The duties corresponding to the epoch and the `dependent_root` should be unchanged
         let map = duties_map.read();
-        let (root, duties) = map.get(&epoch).expect("should have duties for epoch");
-        assert_eq!(*root, dependent_root);
-        assert_eq!(sorted(duties), stored_duties);
+        let epoch_duties = map.get(&epoch).expect("should have duties for epoch");
+        assert_eq!(epoch_duties.dependent_root, dependent_root);
+        assert_eq!(sorted(&epoch_duties.duties), stored_duties);
     }
 
     #[tokio::test]
@@ -2345,9 +2425,14 @@ mod test {
         // The map already holds duties for the epoch and `first_dependent_root`
         let stored_duties = ptc_duties(&pubkeys);
         let duties_map = PtcDutiesMap::default();
-        duties_map
-            .write()
-            .insert(epoch, (first_dependent_root, stored_duties.clone()));
+        duties_map.write().insert(
+            epoch,
+            epoch_duties(
+                first_dependent_root,
+                local_indices.clone(),
+                stored_duties.clone(),
+            ),
+        );
 
         let new_duties: Vec<PtcDuty> = stored_duties
             .iter()
@@ -2373,9 +2458,9 @@ mod test {
         // The duties corresponding to the epoch should now be changed to the ones corresponding
         // to the `second_dependent_root`
         let map = duties_map.read();
-        let (root, duties) = map.get(&epoch).expect("should have duties for epoch");
-        assert_eq!(*root, second_dependent_root);
-        assert_eq!(sorted(duties), new_duties);
+        let epoch_duties = map.get(&epoch).expect("should have duties for epoch");
+        assert_eq!(epoch_duties.dependent_root, second_dependent_root);
+        assert_eq!(sorted(&epoch_duties.duties), new_duties);
     }
 
     #[tokio::test]
@@ -2405,9 +2490,9 @@ mod test {
         .unwrap();
 
         let map = duties_map.read();
-        let (dependent_root, duties) = map.get(&epoch).expect("should have duties for epoch");
-        assert_eq!(*dependent_root, expected_dependent_root);
-        assert_eq!(sorted(duties), expected_duties);
+        let epoch_duties = map.get(&epoch).expect("should have duties for epoch");
+        assert_eq!(epoch_duties.dependent_root, expected_dependent_root);
+        assert_eq!(sorted(&epoch_duties.duties), expected_duties);
     }
     #[tokio::test]
     async fn poll_duties_for_epoch_fetch_error_leaves_map_unchanged() {
@@ -2416,11 +2501,18 @@ mod test {
         let local_pubkeys: HashSet<PublicKeyBytes> = pubkeys.iter().copied().collect();
         let dependent_root = Hash256::repeat_byte(1);
 
-        let stored_duties = ptc_duties(&pubkeys);
+        // The last validator's duties have not been requested yet
+        let requested_indices = &local_indices[..9];
+        let stored_duties = ptc_duties(&pubkeys[..9]);
         let duties_map = PtcDutiesMap::default();
-        duties_map
-            .write()
-            .insert(epoch, (dependent_root, stored_duties.clone()));
+        duties_map.write().insert(
+            epoch,
+            epoch_duties(
+                dependent_root,
+                requested_indices.to_vec(),
+                stored_duties.clone(),
+            ),
+        );
 
         let fetch_duties = async |_epoch: Epoch, _validator_indices: Vec<u64>| {
             Err::<DutiesResponse<Vec<PtcDuty>>, ()>(())
@@ -2437,9 +2529,260 @@ mod test {
         assert!(result.is_err());
 
         let map = duties_map.read();
-        let (root, duties) = map.get(&epoch).expect("should have duties for epoch");
-        assert_eq!(*root, dependent_root);
-        assert_eq!(sorted(duties), stored_duties);
+        let epoch_duties = map.get(&epoch).expect("should have duties for epoch");
+        assert_eq!(epoch_duties.dependent_root, dependent_root);
+        assert_eq!(sorted(&epoch_duties.duties), stored_duties);
+        assert_eq!(
+            epoch_duties.requested_indices,
+            requested_indices.iter().copied().collect()
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_duties_for_epoch_adds_new_validator_duties() {
+        let epoch = Epoch::new(1);
+        let (initial_indices, initial_pubkeys) = local_validators(10);
+        let (all_indices, all_pubkeys) = local_validators(11);
+        let all_pubkey_set: HashSet<PublicKeyBytes> = all_pubkeys.iter().copied().collect();
+        let dependent_root = Hash256::repeat_byte(1);
+        let initial_duties = ptc_duties(&initial_pubkeys);
+        let all_duties = ptc_duties(&all_pubkeys);
+        let duties_map = PtcDutiesMap::default();
+        duties_map.write().insert(
+            epoch,
+            epoch_duties(dependent_root, initial_indices, initial_duties),
+        );
+
+        let fetch_duties = mock_fetch_duties(dependent_root, all_duties.clone());
+        poll_lookahead_duties_for_epoch(
+            epoch,
+            &all_indices,
+            &all_pubkey_set,
+            &duties_map,
+            fetch_duties,
+        )
+        .await
+        .unwrap();
+
+        let map = duties_map.read();
+        let epoch_duties = map.get(&epoch).expect("should have duties for epoch");
+        assert_eq!(epoch_duties.dependent_root, dependent_root);
+        assert_eq!(sorted(&epoch_duties.duties), all_duties);
+        assert_eq!(
+            epoch_duties.requested_indices,
+            all_indices.iter().copied().collect()
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_duties_for_epoch_records_unassigned_new_validator() {
+        let epoch = Epoch::new(1);
+        let (initial_indices, initial_pubkeys) = local_validators(10);
+        let (all_indices, all_pubkeys) = local_validators(11);
+        let all_pubkey_set: HashSet<PublicKeyBytes> = all_pubkeys.iter().copied().collect();
+        let dependent_root = Hash256::repeat_byte(1);
+        // The new validator has no PTC duty
+        let stored_duties = ptc_duties(&initial_pubkeys);
+        let duties_map = PtcDutiesMap::default();
+        duties_map.write().insert(
+            epoch,
+            epoch_duties(dependent_root, initial_indices, stored_duties.clone()),
+        );
+
+        let requests = RefCell::default();
+        let fetch_duties = record_requests(
+            &requests,
+            mock_fetch_duties(dependent_root, stored_duties.clone()),
+        );
+
+        for _ in 0..2 {
+            poll_lookahead_duties_for_epoch(
+                epoch,
+                &all_indices,
+                &all_pubkey_set,
+                &duties_map,
+                &fetch_duties,
+            )
+            .await
+            .unwrap();
+        }
+
+        let map = duties_map.read();
+        let epoch_duties = map.get(&epoch).expect("should have duties for epoch");
+        assert_eq!(sorted(&epoch_duties.duties), stored_duties);
+        assert_eq!(
+            epoch_duties.requested_indices,
+            all_indices.iter().copied().collect()
+        );
+        // The second poll should only check the `dependent_root`
+        assert_eq!(*requests.borrow(), [vec![10], vec![0]]);
+    }
+
+    #[tokio::test]
+    async fn poll_duties_for_epoch_stores_root_of_final_response() {
+        let epoch = Epoch::new(1);
+        let (initial_indices, initial_pubkeys) = local_validators(10);
+        let (all_indices, all_pubkeys) = local_validators(11);
+        let all_pubkey_set: HashSet<PublicKeyBytes> = all_pubkeys.iter().copied().collect();
+        let cached_root = Hash256::repeat_byte(1);
+        let initial_root = Hash256::repeat_byte(2);
+        let new_duties: Vec<PtcDuty> = ptc_duties(&all_pubkeys)
+            .into_iter()
+            .map(|duty| PtcDuty {
+                slot: Slot::new(1),
+                ..duty
+            })
+            .collect();
+
+        // The second request may observe yet another root, or the cached root again
+        for final_root in [Hash256::repeat_byte(3), cached_root] {
+            let duties_map = PtcDutiesMap::default();
+            duties_map.write().insert(
+                epoch,
+                epoch_duties(
+                    cached_root,
+                    initial_indices.clone(),
+                    ptc_duties(&initial_pubkeys),
+                ),
+            );
+
+            let requests = RefCell::default();
+            let fetch_duties = record_requests(&requests, |epoch, validator_indices: Vec<u64>| {
+                let dependent_root = if validator_indices.len() == all_indices.len() {
+                    final_root
+                } else {
+                    initial_root
+                };
+                mock_fetch_duties(dependent_root, new_duties.clone())(epoch, validator_indices)
+            });
+
+            poll_lookahead_duties_for_epoch(
+                epoch,
+                &all_indices,
+                &all_pubkey_set,
+                &duties_map,
+                fetch_duties,
+            )
+            .await
+            .unwrap();
+
+            let map = duties_map.read();
+            let epoch_duties = map.get(&epoch).expect("should have duties for epoch");
+            assert_eq!(epoch_duties.dependent_root, final_root);
+            assert_eq!(sorted(&epoch_duties.duties), new_duties);
+            assert_eq!(
+                epoch_duties.requested_indices,
+                all_indices.iter().copied().collect()
+            );
+            assert_eq!(*requests.borrow(), [vec![10], all_indices.clone()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_duties_for_epoch_changed_dependent_root_single_validator_requests_once() {
+        let epoch = Epoch::new(1);
+        let (local_indices, pubkeys) = local_validators(1);
+        let local_pubkeys: HashSet<PublicKeyBytes> = pubkeys.iter().copied().collect();
+        let new_dependent_root = Hash256::repeat_byte(2);
+        let duties = ptc_duties(&pubkeys);
+        let duties_map = PtcDutiesMap::default();
+        duties_map.write().insert(
+            epoch,
+            epoch_duties(Hash256::repeat_byte(1), local_indices.clone(), vec![]),
+        );
+
+        let requests = RefCell::default();
+        let fetch_duties = record_requests(
+            &requests,
+            mock_fetch_duties(new_dependent_root, duties.clone()),
+        );
+
+        poll_lookahead_duties_for_epoch(
+            epoch,
+            &local_indices,
+            &local_pubkeys,
+            &duties_map,
+            fetch_duties,
+        )
+        .await
+        .unwrap();
+
+        let map = duties_map.read();
+        let epoch_duties = map.get(&epoch).expect("should have duties for epoch");
+        assert_eq!(epoch_duties.dependent_root, new_dependent_root);
+        assert_eq!(epoch_duties.duties, duties);
+        assert_eq!(*requests.borrow(), [local_indices]);
+    }
+
+    #[tokio::test]
+    async fn poll_duties_for_epoch_keeps_duties_of_readded_validator() {
+        let epoch = Epoch::new(1);
+        let (all_indices, all_pubkeys) = local_validators(11);
+        let (remaining_indices, remaining_pubkeys) = local_validators(10);
+        let dependent_root = Hash256::repeat_byte(1);
+        let all_duties = ptc_duties(&all_pubkeys);
+        let duties_map = PtcDutiesMap::default();
+        duties_map.write().insert(
+            epoch,
+            epoch_duties(dependent_root, all_indices.clone(), all_duties.clone()),
+        );
+
+        let requests = RefCell::default();
+        let fetch_duties = record_requests(
+            &requests,
+            mock_fetch_duties(dependent_root, all_duties.clone()),
+        );
+
+        // Remove the last validator, then add it again
+        for (local_indices, pubkeys) in [
+            (&remaining_indices, &remaining_pubkeys),
+            (&all_indices, &all_pubkeys),
+        ] {
+            let local_pubkeys: HashSet<PublicKeyBytes> = pubkeys.iter().copied().collect();
+            poll_lookahead_duties_for_epoch(
+                epoch,
+                local_indices,
+                &local_pubkeys,
+                &duties_map,
+                &fetch_duties,
+            )
+            .await
+            .unwrap();
+        }
+
+        let map = duties_map.read();
+        let epoch_duties = map.get(&epoch).expect("should have duties for epoch");
+        assert_eq!(sorted(&epoch_duties.duties), all_duties);
+        // Both polls should only check the `dependent_root`
+        assert_eq!(*requests.borrow(), [vec![0], vec![0]]);
+    }
+
+    #[tokio::test]
+    async fn ptc_duties_of_removed_validators_are_excluded() {
+        let harness = ValidatorClientHarness::new(1).await;
+        let duties_service = DutiesServiceBuilder::new()
+            .validator_store(harness.validator_store.clone())
+            .slot_clock(harness.slot_clock.clone())
+            .beacon_nodes(harness.beacon_nodes.clone())
+            .executor(harness.test_runtime.task_executor.clone())
+            .spec(harness.spec.clone())
+            .build()
+            .unwrap();
+
+        let epoch = Epoch::new(0);
+        // The second validator has cached duties but is not in the validator store
+        let (indices, pubkeys) = local_validators(2);
+        let duties = ptc_duties(&pubkeys);
+        duties_service.ptc_duties.write().insert(
+            epoch,
+            epoch_duties(Hash256::repeat_byte(1), indices, duties.clone()),
+        );
+
+        assert_eq!(
+            duties_service.get_ptc_duties_for_slot(Slot::new(0)),
+            duties[..1]
+        );
+        assert_eq!(duties_service.ptc_count(epoch), 1);
     }
 
     #[tokio::test]

@@ -463,7 +463,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::duties_service::DutiesServiceBuilder;
+    use crate::duties_service::{DutiesServiceBuilder, LookaheadEpochDuties};
     use bls::{FixedBytesExtended, PublicKeyBytes, Signature};
     use eth2::types::PtcDuty;
     use futures::FutureExt;
@@ -505,9 +505,15 @@ mod tests {
         }
 
         fn insert_ptc_duties(&self, slot: Slot) {
+            let duties = ptc_duties(&self.harness.pubkeys, slot);
+            let requested_indices = duties.iter().map(|duty| duty.validator_index).collect();
             self.service.duties_service.ptc_duties.write().insert(
                 Epoch::new(0),
-                (Hash256::ZERO, ptc_duties(&self.harness.pubkeys, slot)),
+                LookaheadEpochDuties {
+                    dependent_root: Hash256::ZERO,
+                    requested_indices,
+                    duties,
+                },
             );
         }
     }
