@@ -282,27 +282,24 @@ impl ValidatorClientHttpClient {
         Ok(response.json().await?)
     }
 
+    fn endpoint_url(&self, segments: &[&str]) -> Result<Url, Error> {
+        let mut url = self.server.expose_full().clone();
+        url.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .pop_if_empty()
+            .extend(segments);
+        Ok(url)
+    }
+
     /// `GET lighthouse/version`
     pub async fn get_lighthouse_version(&self) -> Result<GenericResponse<VersionData>, Error> {
-        let mut path = self.server.expose_full().clone();
-
-        path.path_segments_mut()
-            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
-            .push("lighthouse")
-            .push("version");
-
+        let path = self.endpoint_url(&["lighthouse", "version"])?;
         self.get(path).await
     }
 
     /// `GET lighthouse/health`
     pub async fn get_lighthouse_health(&self) -> Result<GenericResponse<Health>, Error> {
-        let mut path = self.server.expose_full().clone();
-
-        path.path_segments_mut()
-            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
-            .push("lighthouse")
-            .push("health");
-
+        let path = self.endpoint_url(&["lighthouse", "health"])?;
         self.get(path).await
     }
 
@@ -310,13 +307,7 @@ impl ValidatorClientHttpClient {
     pub async fn get_lighthouse_spec<T: Serialize + DeserializeOwned>(
         &self,
     ) -> Result<GenericResponse<T>, Error> {
-        let mut path = self.server.expose_full().clone();
-
-        path.path_segments_mut()
-            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
-            .push("lighthouse")
-            .push("spec");
-
+        let path = self.endpoint_url(&["lighthouse", "spec"])?;
         self.get(path).await
     }
 
@@ -324,13 +315,7 @@ impl ValidatorClientHttpClient {
     pub async fn get_lighthouse_validators(
         &self,
     ) -> Result<GenericResponse<Vec<ValidatorData>>, Error> {
-        let mut path = self.server.expose_full().clone();
-
-        path.path_segments_mut()
-            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
-            .push("lighthouse")
-            .push("validators");
-
+        let path = self.endpoint_url(&["lighthouse", "validators"])?;
         self.get(path).await
     }
 
@@ -339,14 +324,8 @@ impl ValidatorClientHttpClient {
         &self,
         validator_pubkey: &PublicKeyBytes,
     ) -> Result<Option<GenericResponse<ValidatorData>>, Error> {
-        let mut path = self.server.expose_full().clone();
-
-        path.path_segments_mut()
-            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
-            .push("lighthouse")
-            .push("validators")
-            .push(&validator_pubkey.to_string());
-
+        let path =
+            self.endpoint_url(&["lighthouse", "validators", &validator_pubkey.to_string()])?;
         self.get_opt(path).await
     }
 
@@ -355,13 +334,7 @@ impl ValidatorClientHttpClient {
         &self,
         validators: Vec<ValidatorRequest>,
     ) -> Result<GenericResponse<PostValidatorsResponseData>, Error> {
-        let mut path = self.server.expose_full().clone();
-
-        path.path_segments_mut()
-            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
-            .push("lighthouse")
-            .push("validators");
-
+        let path = self.endpoint_url(&["lighthouse", "validators"])?;
         self.post(path, &validators).await
     }
 
@@ -370,14 +343,7 @@ impl ValidatorClientHttpClient {
         &self,
         request: &CreateValidatorsMnemonicRequest,
     ) -> Result<GenericResponse<Vec<CreatedValidator>>, Error> {
-        let mut path = self.server.expose_full().clone();
-
-        path.path_segments_mut()
-            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
-            .push("lighthouse")
-            .push("validators")
-            .push("mnemonic");
-
+        let path = self.endpoint_url(&["lighthouse", "validators", "mnemonic"])?;
         self.post(path, &request).await
     }
 
@@ -386,14 +352,7 @@ impl ValidatorClientHttpClient {
         &self,
         request: &KeystoreValidatorsPostRequest,
     ) -> Result<GenericResponse<ValidatorData>, Error> {
-        let mut path = self.server.expose_full().clone();
-
-        path.path_segments_mut()
-            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
-            .push("lighthouse")
-            .push("validators")
-            .push("keystore");
-
+        let path = self.endpoint_url(&["lighthouse", "validators", "keystore"])?;
         self.post(path, &request).await
     }
 
@@ -402,14 +361,7 @@ impl ValidatorClientHttpClient {
         &self,
         request: &[Web3SignerValidatorRequest],
     ) -> Result<(), Error> {
-        let mut path = self.server.expose_full().clone();
-
-        path.path_segments_mut()
-            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
-            .push("lighthouse")
-            .push("validators")
-            .push("web3signer");
-
+        let path = self.endpoint_url(&["lighthouse", "validators", "web3signer"])?;
         self.post(path, &request).await
     }
 
@@ -425,14 +377,7 @@ impl ValidatorClientHttpClient {
         prefer_builder_proposals: Option<bool>,
         graffiti: Option<GraffitiString>,
     ) -> Result<(), Error> {
-        let mut path = self.server.expose_full().clone();
-
-        path.path_segments_mut()
-            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
-            .push("lighthouse")
-            .push("validators")
-            .push(&voting_pubkey.to_string());
-
+        let path = self.endpoint_url(&["lighthouse", "validators", &voting_pubkey.to_string()])?;
         self.patch(
             path,
             &ValidatorPatchRequest {
@@ -452,91 +397,49 @@ impl ValidatorClientHttpClient {
         &self,
         req: &DeleteKeystoresRequest,
     ) -> Result<ExportKeystoresResponse, Error> {
-        let mut path = self.server.expose_full().clone();
-
-        path.path_segments_mut()
-            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
-            .push("lighthouse")
-            .push("keystores");
-
+        let path = self.endpoint_url(&["lighthouse", "keystores"])?;
         self.delete_with_unsigned_response(path, req).await
     }
 
     fn make_keystores_url(&self) -> Result<Url, Error> {
-        let mut url = self.server.expose_full().clone();
-        url.path_segments_mut()
-            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
-            .push("eth")
-            .push("v1")
-            .push("keystores");
-        Ok(url)
+        self.endpoint_url(&["eth", "v1", "keystores"])
     }
 
     fn make_remotekeys_url(&self) -> Result<Url, Error> {
-        let mut url = self.server.expose_full().clone();
-        url.path_segments_mut()
-            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
-            .push("eth")
-            .push("v1")
-            .push("remotekeys");
-        Ok(url)
+        self.endpoint_url(&["eth", "v1", "remotekeys"])
     }
 
     fn make_fee_recipient_url(&self, pubkey: &PublicKeyBytes) -> Result<Url, Error> {
-        let mut url = self.server.expose_full().clone();
-        url.path_segments_mut()
-            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
-            .push("eth")
-            .push("v1")
-            .push("validator")
-            .push(&pubkey.to_string())
-            .push("feerecipient");
-        Ok(url)
+        self.endpoint_url(&[
+            "eth",
+            "v1",
+            "validator",
+            &pubkey.to_string(),
+            "feerecipient",
+        ])
     }
 
     fn make_builder_config_url(&self, pubkey: &PublicKeyBytes) -> Result<Url, Error> {
-        let mut url = self.server.expose_full().clone();
-        url.path_segments_mut()
-            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
-            .push("eth")
-            .push("v1")
-            .push("validator")
-            .push(&pubkey.to_string())
-            .push("builder_config");
-        Ok(url)
+        self.endpoint_url(&[
+            "eth",
+            "v1",
+            "validator",
+            &pubkey.to_string(),
+            "builder_config",
+        ])
     }
 
     fn make_graffiti_url(&self, pubkey: &PublicKeyBytes) -> Result<Url, Error> {
-        let mut url = self.server.expose_full().clone();
-        url.path_segments_mut()
-            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
-            .push("eth")
-            .push("v1")
-            .push("validator")
-            .push(&pubkey.to_string())
-            .push("graffiti");
-        Ok(url)
+        self.endpoint_url(&["eth", "v1", "validator", &pubkey.to_string(), "graffiti"])
     }
 
     fn make_gas_limit_url(&self, pubkey: &PublicKeyBytes) -> Result<Url, Error> {
-        let mut url = self.server.expose_full().clone();
-        url.path_segments_mut()
-            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
-            .push("eth")
-            .push("v1")
-            .push("validator")
-            .push(&pubkey.to_string())
-            .push("gas_limit");
-        Ok(url)
+        self.endpoint_url(&["eth", "v1", "validator", &pubkey.to_string(), "gas_limit"])
     }
 
     /// `GET lighthouse/auth`
     pub async fn get_auth(&self) -> Result<AuthResponse, Error> {
-        let mut url = self.server.expose_full().clone();
-        url.path_segments_mut()
-            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
-            .push("lighthouse")
-            .push("auth");
+        let url = self.endpoint_url(&["lighthouse", "auth"])?;
         self.get_unsigned(url).await
     }
 
@@ -675,15 +578,13 @@ impl ValidatorClientHttpClient {
         pubkey: &PublicKeyBytes,
         epoch: Option<Epoch>,
     ) -> Result<GenericResponse<SignedVoluntaryExit>, Error> {
-        let mut path = self.server.expose_full().clone();
-
-        path.path_segments_mut()
-            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
-            .push("eth")
-            .push("v1")
-            .push("validator")
-            .push(&pubkey.to_string())
-            .push("voluntary_exit");
+        let mut path = self.endpoint_url(&[
+            "eth",
+            "v1",
+            "validator",
+            &pubkey.to_string(),
+            "voluntary_exit",
+        ])?;
 
         if let Some(epoch) = epoch {
             path.query_pairs_mut()
@@ -719,5 +620,45 @@ impl ValidatorClientHttpClient {
     pub async fn delete_graffiti(&self, pubkey: &PublicKeyBytes) -> Result<(), Error> {
         let url = self.make_graffiti_url(pubkey)?;
         self.delete(url).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mockito::Server;
+
+    #[tokio::test]
+    async fn endpoints_accept_base_urls_with_or_without_trailing_slash() {
+        for (base_path, expected_prefix) in [("", ""), ("/", ""), ("/vc", "/vc"), ("/vc/", "/vc")] {
+            let mut server = Server::new_async().await;
+            let version = server
+                .mock(
+                    "GET",
+                    format!("{expected_prefix}/lighthouse/version").as_str(),
+                )
+                .with_body(r#"{"data":{"version":"Lighthouse"}}"#)
+                .create_async()
+                .await;
+            let keystores = server
+                .mock(
+                    "GET",
+                    format!("{expected_prefix}/eth/v1/keystores").as_str(),
+                )
+                .with_body(r#"{"data":[]}"#)
+                .create_async()
+                .await;
+
+            let base_url = SensitiveUrl::parse(&format!("{}{base_path}", server.url())).unwrap();
+            let client = ValidatorClientHttpClient::new_unauthenticated(base_url).unwrap();
+
+            let response = client.get_lighthouse_version().await;
+            version.assert_async().await;
+            assert_eq!(response.unwrap().data.version, "Lighthouse");
+
+            let response = client.get_keystores().await;
+            keystores.assert_async().await;
+            assert!(response.unwrap().data.is_empty());
+        }
     }
 }

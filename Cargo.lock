@@ -3600,6 +3600,7 @@ dependencies = [
  "libp2p",
  "lighthouse_version",
  "mediatype",
+ "mockito",
  "pretty_reqwest_error",
  "proto_array",
  "reqwest 0.12.28",
