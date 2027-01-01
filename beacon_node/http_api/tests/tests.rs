@@ -359,10 +359,10 @@ impl ApiTester {
         }
     }
 
-    pub async fn new_from_genesis() -> Self {
+    pub async fn new_from_genesis(spec: ChainSpec) -> Self {
         let harness = Arc::new(
             BeaconChainHarness::builder(E::default())
-                .default_spec()
+                .spec(Arc::new(spec))
                 .deterministic_keypairs(VALIDATOR_COUNT)
                 .deterministic_withdrawal_keypairs(VALIDATOR_COUNT)
                 .fresh_ephemeral_store()
@@ -4404,7 +4404,12 @@ impl ApiTester {
     }
 
     pub async fn test_get_config_spec(self) -> Self {
-        let result = if self.chain.spec.is_heze_scheduled() {
+        let result = if self.chain.spec.is_izar_scheduled() {
+            self.client
+                .get_config_spec::<ConfigAndPresetIzar>()
+                .await
+                .map(|res| ConfigAndPreset::Izar(res.data))
+        } else if self.chain.spec.is_heze_scheduled() {
             self.client
                 .get_config_spec::<ConfigAndPresetHeze>()
                 .await
@@ -5840,7 +5845,7 @@ impl ApiTester {
             .get_by_block_root(block_root)
             .cloned()
             .expect("envelope should exist in pending cache for local building");
-        assert_eq!(envelope.beacon_block_root, block_root);
+        assert_eq!(envelope.beacon_block_root(), block_root);
         assert_eq!(envelope.slot(), slot);
     }
 
@@ -5851,9 +5856,9 @@ impl ApiTester {
         block_root: Hash256,
         slot: Slot,
     ) {
-        assert_eq!(envelope.beacon_block_root, block_root);
+        assert_eq!(envelope.beacon_block_root(), block_root);
         assert_eq!(envelope.slot(), slot);
-        assert_eq!(envelope.builder_index, BUILDER_INDEX_SELF_BUILD);
+        assert_eq!(envelope.builder_index(), BUILDER_INDEX_SELF_BUILD);
     }
 
     /// Sign an execution payload envelope.
@@ -5872,10 +5877,7 @@ impl ApiTester {
         let signing_root = envelope.signing_root(domain);
         let signature = sk.sign(signing_root);
 
-        SignedExecutionPayloadEnvelope {
-            message: envelope,
-            signature,
-        }
+        SignedExecutionPayloadEnvelope::from_envelope(envelope, signature)
     }
 
     fn advance_to_gloas_slot(&self) -> Option<(Slot, Epoch, ForkName)> {
@@ -5949,7 +5951,8 @@ impl ApiTester {
         let (sk, _, mut envelope) = self
             .build_and_post_block_for_envelope(slot, epoch, &fork, genesis_validators_root)
             .await;
-        envelope.payload.gas_limit = envelope.payload.gas_limit.saturating_add(1);
+        let payload = envelope.payload_mut();
+        payload.gas_limit = payload.gas_limit.saturating_add(1);
         let signed_envelope =
             self.sign_envelope(envelope, &sk, epoch, &fork, genesis_validators_root);
 
@@ -5988,7 +5991,7 @@ impl ApiTester {
             .build_and_post_block_for_envelope(slot, epoch, &fork, genesis_validators_root)
             .await;
         // The envelope passes gossip checks, and the EL rejects its payload on import.
-        let parent_hash = envelope.payload.parent_hash;
+        let parent_hash = envelope.payload().parent_hash;
         self.harness.mock_execution_layer.as_ref().inspect(|el| {
             el.server.all_payloads_invalid_on_new_payload(parent_hash);
         });
@@ -6420,7 +6423,7 @@ impl ApiTester {
             .chain
             .pending_payload_envelopes
             .write()
-            .take_blobs_and_proofs(envelope.beacon_block_root);
+            .take_blobs_and_proofs(envelope.beacon_block_root());
         assert!(
             drained_blobs.is_some_and(|(blobs, _)| !blobs.is_empty()),
             "precondition: the block should commit to blobs"
@@ -6459,7 +6462,7 @@ impl ApiTester {
         let (sk, _, envelope) = self
             .build_and_post_block_for_envelope(slot, epoch, &fork, genesis_validators_root)
             .await;
-        let block_root = envelope.beacon_block_root;
+        let block_root = envelope.beacon_block_root();
         let signed_envelope =
             self.sign_envelope(envelope, &sk, epoch, &fork, genesis_validators_root);
 
@@ -6646,7 +6649,11 @@ impl ApiTester {
 
             let envelope = self
                 .client
-                .get_validator_execution_payload_envelopes_ssz::<E>(slot, block.tree_hash_root())
+                .get_validator_execution_payload_envelopes_ssz::<E>(
+                    slot,
+                    block.tree_hash_root(),
+                    fork_name,
+                )
                 .await
                 .unwrap();
 
@@ -6763,7 +6770,7 @@ impl ApiTester {
             self.chain
                 .pending_payload_envelopes
                 .write()
-                .remove(envelope.beacon_block_root);
+                .remove(envelope.beacon_block_root());
             let signed_envelope =
                 self.sign_envelope(envelope, &sk, epoch, &fork, genesis_validators_root);
             let contents = SignedExecutionPayloadEnvelopeContents {
@@ -10329,20 +10336,16 @@ impl ApiTester {
         let signed_block = self.next_block.signed_block();
         let block_root = signed_block.canonical_root();
         let next_slot = signed_block.slot();
-        let bid = signed_block
-            .message()
-            .body()
-            .signed_execution_payload_bid()
-            .ok();
+        let bid = signed_block.message().body().execution_payload_bid().ok();
 
         let expected_block = EventKind::Block(SseBlock {
             block: block_root,
             slot: next_slot,
             execution_optimistic: false,
             builder_index: bid.as_ref().map(|bid| Quoted {
-                value: bid.message.builder_index,
+                value: bid.builder_index,
             }),
-            block_hash: bid.map(|bid| bid.message.block_hash),
+            block_hash: bid.map(|bid| bid.block_hash),
         });
 
         let expected_head = EventKind::Head(SseHead {
@@ -10425,9 +10428,9 @@ impl ApiTester {
             .unwrap()
             .data;
 
-        let signed_bid = block.body().signed_execution_payload_bid().unwrap();
-        let expected_builder_index = signed_bid.message.builder_index;
-        let expected_block_hash = signed_bid.message.block_hash;
+        let bid = block.body().execution_payload_bid().unwrap();
+        let expected_builder_index = bid.builder_index;
+        let expected_block_hash = bid.block_hash;
         assert_eq!(expected_builder_index, BUILDER_INDEX_SELF_BUILD);
         let signed_block = block.sign(&sk, &fork, genesis_validators_root, &self.chain.spec);
         let block_root = signed_block.canonical_root();
@@ -10933,7 +10936,7 @@ async fn get_events_electra() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn get_events_from_genesis() {
-    ApiTester::new_from_genesis()
+    ApiTester::new_from_genesis(test_spec::<E>())
         .await
         .test_get_events_from_genesis()
         .await;
@@ -10964,6 +10967,7 @@ async fn get_head_v2_events_pre_gloas() {
     config.spec.deneb_fork_epoch = Some(Epoch::new(0));
     config.spec.electra_fork_epoch = Some(Epoch::new(0));
     config.spec.fulu_fork_epoch = Some(Epoch::new(0));
+    config.spec.gloas_fork_epoch = None;
     ApiTester::new_from_config(config)
         .await
         .test_get_head_v2_events_pre_gloas()
@@ -11258,6 +11262,29 @@ async fn beacon_pools_post_attester_slashings_invalid_v1() {
         .await
         .test_post_beacon_pool_attester_slashings_invalid_v1()
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gloas_api_refuses_attester_slashing_without_broadcast() {
+    let mut spec = ForkName::Gloas.make_genesis_spec(E::default_spec());
+    spec.attester_slashings_disabled_epoch = Epoch::new(0);
+    let mut tester = ApiTester::new_from_genesis(spec).await;
+    let slashing = tester.harness.make_attester_slashing(vec![0]);
+    let error = tester
+        .client
+        .post_beacon_pool_attester_slashings_v2(&slashing, ForkName::Gloas)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:?}").contains("AttesterSlashingsDisabled"));
+    assert_eq!(tester.chain.op_pool.num_attester_slashings(), 0);
+    assert!(
+        tester
+            .network_rx
+            .network_recv
+            .recv()
+            .now_or_never()
+            .is_none()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

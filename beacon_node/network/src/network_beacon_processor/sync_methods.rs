@@ -963,6 +963,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             | BlockError::WeakSubjectivityConflict
             | BlockError::InconsistentFork(_)
             | BlockError::Slashable
+            | BlockError::AttesterSlashingsDisabled
             | BlockError::InvalidBlobCount { .. }
             | BlockError::BidParentRootMismatch { .. }
             | BlockError::EmptyParentPayloadHashMismatch { .. }) => {
@@ -1108,6 +1109,7 @@ fn block_error_penalty(e: &BlockError) -> Option<(PeerAction, WhichPeerToPenaliz
         | BlockError::ParentExecutionPayloadInvalid { .. }
         | BlockError::KnownInvalidExecutionPayload(_)
         | BlockError::Slashable
+        | BlockError::AttesterSlashingsDisabled
         | BlockError::InvalidBlobCount { .. }
         | BlockError::BidParentRootMismatch { .. }
         | BlockError::EmptyParentPayloadHashMismatch { .. } => block_peer_penalty(e),

@@ -407,6 +407,19 @@ pub fn process_epoch_single_pass<E: EthSpec>(
                 state
                     .get_balance_mut(validator_index)?
                     .safe_add_assign(deposit_data.amount)?;
+            } else if fork_name.heze_enabled()
+                && deposit_data
+                    .withdrawal_credentials
+                    .as_slice()
+                    .first()
+                    .map(|byte| *byte == spec.bls_withdrawal_prefix_byte)
+                    .unwrap_or(false)
+                && spec.heze_fork_epoch.is_some_and(|heze_fork_epoch| {
+                    deposit.slot.epoch(E::slots_per_epoch()) >= heze_fork_epoch
+                })
+            {
+                // [New in Heze:EIP8365] Do not create validators with BLS withdrawal credentials.
+                continue;
             } else if is_valid_deposit_signature(&deposit_data, spec).is_ok() {
                 // Apply the new deposit to the state
                 let validator_index = state.add_validator_to_registry(
@@ -1116,7 +1129,7 @@ impl PendingDepositsContext {
             // Support for the former Eth1 bridge deposit mechanism was removed in Fulu.
             if !state.fork_name_unchecked().fulu_enabled()
                 && deposit.slot > spec.genesis_slot
-                && state.eth1_deposit_index() < state.deposit_requests_start_index()?
+                && state.eth1_deposit_index()? < state.deposit_requests_start_index()?
             {
                 break;
             }

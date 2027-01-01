@@ -4,7 +4,7 @@ use crate::{BeaconChain, BeaconChainError, BeaconChainTypes, BlockError};
 use proof_engine::ProofEngineError;
 use std::sync::Arc;
 use tracing::debug;
-use types::{Hash256, Slot};
+use types::{ForkName, Hash256, Slot};
 
 pub mod gossip_verified_execution_proof;
 pub mod observed_execution_proofs;
@@ -50,6 +50,10 @@ pub enum Error {
     /// The payload this proof is about has not been seen (IGNORE).
     PayloadUnavailable {
         beacon_block_root: Hash256,
+    },
+    /// The referenced block is from a fork that EIP-8025 does not specify (IGNORE).
+    UnsupportedFork {
+        fork_name: ForkName,
     },
     /// `proof_data` is empty (REJECT).
     EmptyProofData,

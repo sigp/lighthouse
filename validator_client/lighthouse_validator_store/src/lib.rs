@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use signing_method::Error as SigningError;
 use signing_method::{SignableMessage, SigningContext, SigningMethod};
 use slashing_protection::{
-    CheckSlashability, InterchangeError, NotSafe, Safe, SlashingDatabase, interchange::Interchange,
+    CheckSlashability, InterchangeError, NotSafe, Safe, SlashingDatabase,
+    interchange::InterchangeV5,
 };
 use slot_clock::SlotClock;
 use std::marker::PhantomData;
@@ -429,7 +430,7 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
 
     pub fn import_slashing_protection(
         &self,
-        interchange: Interchange,
+        interchange: InterchangeV5,
     ) -> Result<(), InterchangeError> {
         self.slashing_protection
             .import_interchange_info(interchange, self.genesis_validators_root)?;
@@ -444,7 +445,7 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
     pub fn export_slashing_protection_for_keys(
         &self,
         pubkeys: &[PublicKeyBytes],
-    ) -> Result<Interchange, InterchangeError> {
+    ) -> Result<InterchangeV5, InterchangeError> {
         self.slashing_protection.with_transaction(|txn| {
             let known_pubkeys = pubkeys
                 .iter()
@@ -968,6 +969,20 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
             // If builder boost factor is set to 100 it should be treated as None
             // to prevent unnecessary calculations that could lead to loss of information.
             .filter(|&factor| factor != 100)
+    }
+
+    fn validator_definitions_builder_boost_factor(
+        &self,
+        validator_pubkey: &PublicKeyBytes,
+    ) -> Option<u64> {
+        let validators = self.validators.read();
+        if matches!(
+            validators.prefer_builder_proposals(validator_pubkey),
+            Some(true)
+        ) {
+            return Some(u64::MAX);
+        }
+        validators.builder_boost_factor(validator_pubkey)
     }
 
     async fn randao_reveal(
@@ -1495,10 +1510,9 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
             .await
             .map_err(Error::SpecificError)?;
 
-        Ok(SignedExecutionPayloadEnvelope {
-            message: envelope,
-            signature,
-        })
+        Ok(SignedExecutionPayloadEnvelope::from_envelope(
+            envelope, signature,
+        ))
     }
 
     async fn sign_proposer_preferences(

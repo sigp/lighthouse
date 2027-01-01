@@ -38,6 +38,7 @@ pub enum ForkName {
     Fulu,
     Gloas,
     Heze,
+    Izar,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -152,11 +153,24 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> Web3SignerObject<'a, E, Pa
                 block: None,
                 block_header: Some(block.block_header()),
             }),
+            BeaconBlock::Izar(_) => Ok(Web3SignerObject::BeaconBlock {
+                version: ForkName::Izar,
+                block: None,
+                block_header: Some(block.block_header()),
+            }),
         }
     }
 
     pub fn execution_payload_envelope(envelope: &'a ExecutionPayloadEnvelope<E>) -> Self {
-        Web3SignerObject::ExecutionPayloadEnvelope(VersionedForkData::gloas(envelope))
+        let version = match envelope {
+            ExecutionPayloadEnvelope::Gloas(_) => ForkName::Gloas,
+            ExecutionPayloadEnvelope::Heze(_) => ForkName::Heze,
+            ExecutionPayloadEnvelope::Izar(_) => ForkName::Izar,
+        };
+        Web3SignerObject::ExecutionPayloadEnvelope(VersionedForkData {
+            version,
+            data: envelope,
+        })
     }
 
     pub fn payload_attestation_message(data: &'a PayloadAttestationData) -> Self {
@@ -253,7 +267,7 @@ mod tests {
 
     #[test]
     fn execution_payload_envelope_request_shape() {
-        let envelope = ExecutionPayloadEnvelope::<E>::empty();
+        let envelope = ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas::<E>::empty());
         let value = serialize(
             MessageType::ExecutionPayloadEnvelope,
             Some(dummy_fork_info()),

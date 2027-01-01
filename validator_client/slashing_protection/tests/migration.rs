@@ -67,3 +67,23 @@ fn add_enabled_column() {
     })
     .unwrap();
 }
+
+#[test]
+fn add_xmss_leaf_counters_table() {
+    let tmp = tempdir().unwrap();
+    let path = make_copy("v0_no_enabled_column.sqlite", tmp.path());
+    let db = SlashingDatabase::open(&path).unwrap();
+    let key = xmss::XmssPublicKey::from_bytes(&[1; xmss::XMSS_PUBLIC_KEY_BYTES_LEN]).unwrap();
+    let leaves = xmss_leaf_counter::KeyLeaves(1 << 32);
+
+    assert_eq!(db.register_xmss_key(&key, 1), Ok(1));
+    assert_eq!(db.reserve_xmss_leaf(&key, leaves), Ok(1));
+
+    // Opening again keeps the counter.
+    drop(db);
+    let db = SlashingDatabase::open(&path).unwrap();
+    let counter = db
+        .with_transaction(|txn| db.get_xmss_leaf_counter_in_txn(txn, &key))
+        .unwrap();
+    assert_eq!(counter, 2);
+}

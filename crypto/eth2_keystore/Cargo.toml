@@ -12,7 +12,7 @@ bls = { workspace = true }
 cipher = "0.4"
 ctr = "0.9"
 eth2_key_derivation = { workspace = true }
-hex = { workspace = true }
+hex = { workspace = true, features = ["serde"] }
 hmac = "0.12.0"
 pbkdf2 = { version = "0.12.0", default-features = false }
 rand = { workspace = true }

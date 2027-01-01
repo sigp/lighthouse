@@ -19,7 +19,7 @@ use state_processing::signature_sets::{
 };
 use tracing::debug;
 use types::{
-    BeaconState, Builder, ChainSpec, EthSpec, ExecutionPayloadBid, ExecutionRequestsGloas,
+    BeaconState, Builder, BuilderExitRequest, ChainSpec, EthSpec, ExecutionPayloadBid,
     SignedExecutionPayloadBid, SignedProposerPreferences, Slot,
     consts::gloas::PAYLOAD_BUILDER_VERSION,
 };
@@ -247,15 +247,15 @@ pub(crate) fn parent_payload_exits_builder<T: BeaconChainTypes>(
 
     Ok(builder_exit_requested(
         builder,
-        &parent_summary.execution_requests,
+        parent_summary.execution_requests().builder_exits()?,
     ))
 }
 
-pub(crate) fn builder_exit_requested<E: EthSpec>(
+pub(crate) fn builder_exit_requested(
     builder: &Builder,
-    execution_requests: &ExecutionRequestsGloas<E>,
+    builder_exits: &[BuilderExitRequest],
 ) -> bool {
-    execution_requests.builder_exits.iter().any(|request| {
+    builder_exits.iter().any(|request| {
         request.pubkey == builder.pubkey && request.source_address == builder.execution_address
     })
 }

@@ -674,7 +674,10 @@ fn handle_rpc_response<E: EthSpec>(
             Some(fork_name) => {
                 if fork_name.gloas_enabled() {
                     Ok(Some(RpcSuccessResponse::PayloadEnvelopesByRange(Arc::new(
-                        SignedExecutionPayloadEnvelope::from_ssz_bytes(decoded_buffer)?,
+                        SignedExecutionPayloadEnvelope::from_ssz_bytes_by_fork(
+                            decoded_buffer,
+                            fork_name,
+                        )?,
                     ))))
                 } else {
                     Err(RPCError::ErrorResponse(
@@ -695,7 +698,10 @@ fn handle_rpc_response<E: EthSpec>(
             Some(fork_name) => {
                 if fork_name.gloas_enabled() {
                     Ok(Some(RpcSuccessResponse::PayloadEnvelopesByRoot(Arc::new(
-                        SignedExecutionPayloadEnvelope::from_ssz_bytes(decoded_buffer)?,
+                        SignedExecutionPayloadEnvelope::from_ssz_bytes_by_fork(
+                            decoded_buffer,
+                            fork_name,
+                        )?,
                     ))))
                 } else {
                     Err(RPCError::ErrorResponse(
@@ -950,6 +956,7 @@ mod tests {
         chain_spec.fulu_fork_epoch = Some(Epoch::new(6));
         chain_spec.gloas_fork_epoch = Some(Epoch::new(7));
         chain_spec.heze_fork_epoch = Some(Epoch::new(8));
+        chain_spec.izar_fork_epoch = Some(Epoch::new(9));
 
         // check that we have all forks covered
         assert!(chain_spec.fork_epoch(ForkName::latest()).is_some());
@@ -966,14 +973,14 @@ mod tests {
     /// min length check conditions.
     fn empty_base_block(spec: &ChainSpec) -> SignedBeaconBlock<Spec> {
         let empty_block = BeaconBlock::Base(BeaconBlockBase::<Spec>::empty(spec));
-        SignedBeaconBlock::from_block(empty_block, Signature::empty())
+        SignedBeaconBlock::with_empty_signature(empty_block)
     }
 
     fn altair_block(spec: &ChainSpec) -> SignedBeaconBlock<Spec> {
         // The context bytes are now derived from the block epoch, so we need to have the slot set
         // here.
         let full_block = BeaconBlock::Altair(BeaconBlockAltair::<Spec>::full(spec));
-        SignedBeaconBlock::from_block(full_block, Signature::empty())
+        SignedBeaconBlock::with_empty_signature(full_block)
     }
 
     fn empty_blob_sidecar(spec: &ChainSpec) -> Arc<BlobSidecar<Spec>> {
@@ -1025,7 +1032,7 @@ mod tests {
 
         let block = BeaconBlock::Bellatrix(block);
         assert!(block.ssz_bytes_len() <= spec.max_payload_size as usize);
-        SignedBeaconBlock::from_block(block, Signature::empty())
+        SignedBeaconBlock::with_empty_signature(block)
     }
 
     /// Bellatrix block with length > MAX_RPC_SIZE.
@@ -1047,7 +1054,7 @@ mod tests {
 
         let block = BeaconBlock::Bellatrix(block);
         assert!(block.ssz_bytes_len() > spec.max_payload_size as usize);
-        SignedBeaconBlock::from_block(block, Signature::empty())
+        SignedBeaconBlock::with_empty_signature(block)
     }
 
     fn status_message_v1() -> StatusMessage {
@@ -1825,10 +1832,9 @@ mod tests {
     fn test_block_responses_decode_all_forks() {
         for fork in ForkName::list_all() {
             let chain_spec = fork.make_genesis_spec(Spec::default_spec());
-            let block = Arc::new(SignedBeaconBlock::from_block(
-                BeaconBlock::empty(&chain_spec),
-                Signature::empty(),
-            ));
+            let block = Arc::new(SignedBeaconBlock::with_empty_signature(BeaconBlock::empty(
+                &chain_spec,
+            )));
             for (protocol, response) in [
                 (
                     SupportedProtocol::BlocksByRangeV2,

@@ -7,6 +7,7 @@ use lighthouse_validator_store::LighthouseValidatorStore;
 use slot_clock::SlotClock;
 use std::sync::Arc;
 use types::EthSpec;
+use validator_store::ValidatorStore;
 
 pub fn get<T: 'static + SlotClock + Clone, E: EthSpec>(
     validator_pubkey: PublicKey,
@@ -14,7 +15,12 @@ pub fn get<T: 'static + SlotClock + Clone, E: EthSpec>(
     configured_builders: BuilderStore,
 ) -> Result<api_types::BuilderConfig, warp::Rejection> {
     let validator_pubkey = require_validator(&validator_pubkey, &validator_store)?;
-    into_api_builder_config(configured_builders.get_validator_config(&validator_pubkey))
+    let validator_definitions_boost_factor =
+        validator_store.validator_definitions_builder_boost_factor(&validator_pubkey);
+    into_api_builder_config(
+        configured_builders
+            .get_validator_config(&validator_pubkey, validator_definitions_boost_factor),
+    )
 }
 
 pub fn set<T: 'static + SlotClock + Clone, E: EthSpec>(

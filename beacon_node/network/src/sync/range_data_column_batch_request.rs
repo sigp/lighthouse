@@ -206,7 +206,7 @@ impl<T: BeaconChainTypes> RangeDataColumnBatchRequest<T> {
             };
 
             // A Gloas payload was revealed if the child's bid builds on it.
-            let payload_revealed = match block.message().body().signed_execution_payload_bid() {
+            let payload_revealed = match block.message().body().execution_payload_bid() {
                 Ok(bid) => {
                     // Custody backfill only starts once the epoch's last block has a finalized
                     // child, so every block should have one.
@@ -220,7 +220,7 @@ impl<T: BeaconChainTypes> RangeDataColumnBatchRequest<T> {
                             "No child block found for block {block_root:?}"
                         )));
                     };
-                    child.is_parent_block_full(bid.message.block_hash)
+                    child.is_parent_block_full(bid.block_hash)
                 }
                 // Pre-gloas
                 Err(_) => true,
@@ -479,12 +479,8 @@ mod tests {
             .get_blinded_block(&child_root)
             .unwrap()
             .unwrap();
-        let bid = block
-            .message()
-            .body()
-            .signed_execution_payload_bid()
-            .unwrap();
-        assert_eq!(child.is_parent_block_full(bid.message.block_hash), full);
+        let bid = block.message().body().execution_payload_bid().unwrap();
+        assert_eq!(child.is_parent_block_full(bid.block_hash), full);
     }
 
     fn blinded_block(harness: &Harness, block_root: Hash256) -> SignedBlindedBeaconBlock<E> {
@@ -512,9 +508,8 @@ mod tests {
         let kzg_commitments = block
             .message()
             .body()
-            .signed_execution_payload_bid()
+            .execution_payload_bid()
             .expect("should be a Gloas block")
-            .message
             .blob_kzg_commitments
             .to_vec();
         DataColumnSidecar::Fulu(DataColumnSidecarFulu {

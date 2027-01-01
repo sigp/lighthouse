@@ -3,7 +3,7 @@ use crate::{
     test_utils::{DEFAULT_GENESIS_VALIDATORS_ROOT, pubkey},
 };
 use bls::PublicKeyBytes;
-use eip_3076::{Interchange, SignedAttestation, SignedBlock};
+use eip_3076::{InterchangeV5, SignedAttestation, SignedBlock};
 use fixed_bytes::FixedBytesExtended;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -23,7 +23,7 @@ pub struct MultiTestCase {
 pub struct TestCase {
     pub should_succeed: bool,
     pub contains_slashable_data: bool,
-    pub interchange: Interchange,
+    pub interchange: InterchangeV5,
     pub blocks: Vec<TestBlock>,
     pub attestations: Vec<TestAttestation>,
 }
@@ -164,7 +164,7 @@ impl MultiTestCase {
 }
 
 impl TestCase {
-    pub fn new(interchange: Interchange) -> Self {
+    pub fn new(interchange: InterchangeV5) -> Self {
         TestCase {
             should_succeed: true,
             contains_slashable_data: false,
@@ -249,7 +249,7 @@ impl TestCase {
     }
 }
 
-pub fn check_minification_invariants(interchange: &Interchange, minified: &Interchange) {
+pub fn check_minification_invariants(interchange: &InterchangeV5, minified: &InterchangeV5) {
     // Metadata should be unchanged.
     assert_eq!(interchange.metadata, minified.metadata);
 
@@ -306,11 +306,14 @@ pub fn check_minification_invariants(interchange: &Interchange, minified: &Inter
     }
 }
 
-fn get_uniq_pubkeys(interchange: &Interchange) -> HashSet<PublicKeyBytes> {
+fn get_uniq_pubkeys(interchange: &InterchangeV5) -> HashSet<PublicKeyBytes> {
     interchange.data.iter().map(|data| data.pubkey).collect()
 }
 
-fn get_blocks_of_validator(interchange: &Interchange, pubkey: PublicKeyBytes) -> Vec<&SignedBlock> {
+fn get_blocks_of_validator(
+    interchange: &InterchangeV5,
+    pubkey: PublicKeyBytes,
+) -> Vec<&SignedBlock> {
     interchange
         .data
         .iter()
@@ -320,7 +323,7 @@ fn get_blocks_of_validator(interchange: &Interchange, pubkey: PublicKeyBytes) ->
 }
 
 fn get_attestations_of_validator(
-    interchange: &Interchange,
+    interchange: &InterchangeV5,
     pubkey: PublicKeyBytes,
 ) -> Vec<&SignedAttestation> {
     interchange

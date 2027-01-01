@@ -1,15 +1,15 @@
 use crate::keystore::DKLEN;
 use zeroize::Zeroize;
 
-/// Provides wrapper around `[u8; DKLEN]` that implements `Zeroize`.
+/// Provides wrapper around `[u8; N]` that implements `Zeroize`.
 #[derive(Zeroize)]
 #[zeroize(drop)]
-pub struct DerivedKey([u8; DKLEN as usize]);
+pub struct DerivedKey<const N: usize = { DKLEN as usize }>([u8; N]);
 
-impl DerivedKey {
+impl<const N: usize> DerivedKey<N> {
     /// Instantiates `Self` with an all-zeros byte array.
     pub fn zero() -> Self {
-        Self([0; DKLEN as usize])
+        Self([0; N])
     }
 
     /// Returns a mutable reference to the underlying byte array.

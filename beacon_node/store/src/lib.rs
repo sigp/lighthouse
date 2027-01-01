@@ -566,14 +566,14 @@ mod tests {
 
         let store = HotColdDB::<E, MemoryStore, MemoryStore>::open_ephemeral(
             StoreConfig::default(),
-            Arc::new(E::default_spec()),
+            Arc::new(ForkName::Gloas.make_genesis_spec(E::default_spec())),
         )
         .unwrap();
         let block_root = Hash256::repeat_byte(0x11);
         let payload_hash = ExecutionBlockHash::repeat_byte(0x22);
         let slot = Slot::new(42);
-        let envelope = SignedExecutionPayloadEnvelope {
-            message: ExecutionPayloadEnvelope {
+        let envelope = SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
+            message: ExecutionPayloadEnvelopeGloas {
                 payload: ExecutionPayloadGloas {
                     block_hash: payload_hash,
                     slot_number: slot,
@@ -585,7 +585,7 @@ mod tests {
                 parent_beacon_block_root: Hash256::repeat_byte(0x33),
             },
             signature: Signature::empty(),
-        };
+        });
 
         store.put_payload_envelope(&block_root, &envelope).unwrap();
         let summary = store

@@ -117,6 +117,7 @@ impl<E: EthSpec> LightClientHeader<E> {
                 LightClientHeaderGloas::block_to_light_client_header(block)?,
             ),
             ForkName::Heze => return Err(LightClientError::HezeNotImplemented),
+            ForkName::Izar => return Err(LightClientError::IzarNotImplemented),
         };
         Ok(header)
     }
@@ -141,7 +142,7 @@ impl<E: EthSpec> LightClientHeader<E> {
             ForkName::Gloas => {
                 LightClientHeader::Gloas(LightClientHeaderGloas::from_ssz_bytes(bytes)?)
             }
-            ForkName::Base | ForkName::Heze => {
+            ForkName::Base | ForkName::Heze | ForkName::Izar => {
                 return Err(ssz::DecodeError::BytesInvalid(format!(
                     "LightClientHeader decoding for {fork_name} not implemented"
                 )));
@@ -526,7 +527,7 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for LightClientHeader<E>
             ))
         };
         Ok(match context {
-            ForkName::Base | ForkName::Heze => {
+            ForkName::Base | ForkName::Heze | ForkName::Izar => {
                 return Err(serde::de::Error::custom(format!(
                     "LightClientFinalityUpdate failed to deserialize: unsupported fork '{}'",
                     context
@@ -600,15 +601,13 @@ mod tests {
             light_client::consts::EXECUTION_BLOCK_HASH_GINDEX_DENEB,
             test_utils::test_arbitrary_instance,
         };
-        use bls::Signature;
         use tree_hash::TreeHash;
 
         #[test]
         fn fulu_header_upgrades_to_gloas_header() {
-            let block = SignedBeaconBlock::from_block(
-                BeaconBlock::Fulu(test_arbitrary_instance::<BeaconBlockFulu<Spec>>()),
-                Signature::empty(),
-            )
+            let block = SignedBeaconBlock::with_empty_signature(BeaconBlock::Fulu(
+                test_arbitrary_instance::<BeaconBlockFulu<Spec>>(),
+            ))
             .clone_as_blinded();
             let pre = LightClientHeaderFulu::block_to_light_client_header(&block).unwrap();
             let header = LightClientHeaderGloas::block_to_light_client_header(&block).unwrap();

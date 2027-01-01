@@ -325,6 +325,8 @@ pub enum BlockError {
         max_blobs_at_epoch: usize,
         block: usize,
     },
+    /// The block contains an attester slashing while EIP-8560 is active.
+    AttesterSlashingsDisabled,
     /// The bid's parent_block_root does not match the block's parent_root.
     ///
     /// ## Peer scoring
@@ -979,11 +981,11 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
         let (parent_block, block) =
             verify_parent_block_and_envelope_are_known::<T>(&fork_choice_read_lock, block)?;
 
-        if let Ok(bid) = block.message().body().signed_execution_payload_bid() {
+        if let Ok(bid) = block.message().body().execution_payload_bid() {
             // [New in Gloas]: Verify bid.parent_block_root matches block.parent_root.
-            if bid.message.parent_block_root != block.message().parent_root() {
+            if bid.parent_block_root != block.message().parent_root() {
                 return Err(BlockError::BidParentRootMismatch {
-                    bid_parent_root: bid.message.parent_block_root,
+                    bid_parent_root: bid.parent_block_root,
                     block_parent_root: block.message().parent_root(),
                 });
             }
@@ -997,10 +999,10 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
                 && !block.is_parent_block_full(parent_full_payload_hash)
                 && let PayloadBlockHash::Hash(parent_latest_block_hash) =
                     parent_block.head_payload_block_hash(proto_array::PayloadStatus::Empty)
-                && bid.message.parent_block_hash != parent_latest_block_hash
+                && bid.parent_block_hash != parent_latest_block_hash
             {
                 return Err(BlockError::EmptyParentPayloadHashMismatch {
-                    bid_parent_block_hash: bid.message.parent_block_hash,
+                    bid_parent_block_hash: bid.parent_block_hash,
                     parent_latest_block_hash,
                 });
             }
@@ -1085,6 +1087,10 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
             .write()
             .observe_slashable(block.slot(), block.message().proposer_index(), block_root)
             .map_err(|e| BlockError::BeaconChainError(Box::new(e.into())))?;
+
+        // Keep the signed proposal as slashing evidence even if EIP-8560 rejects it for gossip.
+        check_block_attester_slashings(block.message(), chain)?;
+
         // Now the signature is valid, store the proposal so we don't accept another from this
         // validator and slot.
         //
@@ -1915,6 +1921,20 @@ pub fn check_block_is_finalized_checkpoint_or_descendant<
     }
 }
 
+fn check_block_attester_slashings<T: BeaconChainTypes>(
+    block: BeaconBlockRef<'_, T::EthSpec>,
+    chain: &BeaconChain<T>,
+) -> Result<(), BlockError> {
+    if block.body().attester_slashings_len() != 0
+        && chain
+            .config
+            .attester_slashings_disabled(block.epoch(), &chain.spec)
+    {
+        return Err(BlockError::AttesterSlashingsDisabled);
+    }
+    Ok(())
+}
+
 /// Performs simple, cheap checks to ensure that the block is relevant to be imported.
 ///
 /// `Ok(block_root)` is returned if the block passes these checks and should progress with
@@ -1963,6 +1983,7 @@ pub fn check_block_relevancy<T: BeaconChainTypes>(
         return Err(BlockError::DuplicateFullyImported(block_root));
     }
 
+    check_block_attester_slashings(block, chain)?;
     Ok(block_root)
 }
 

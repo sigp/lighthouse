@@ -89,6 +89,15 @@ impl ValidatorStore for MockValidatorStore {
         panic!("MockValidatorStore::determine_builder_boost_factor called without a hook")
     }
 
+    fn validator_definitions_builder_boost_factor(
+        &self,
+        _validator_pubkey: &PublicKeyBytes,
+    ) -> Option<u64> {
+        panic!(
+            "MockValidatorStore::validator_definitions_builder_boost_factor called without a hook"
+        )
+    }
+
     async fn randao_reveal(
         &self,
         _validator_pubkey: PublicKeyBytes,

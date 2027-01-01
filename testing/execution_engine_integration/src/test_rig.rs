@@ -28,6 +28,7 @@ use types::{
 };
 
 const EXECUTION_ENGINE_START_TIMEOUT: Duration = Duration::from_secs(60);
+const PAYLOAD_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const TEST_FORK: ForkName = ForkName::Capella;
 
@@ -741,13 +742,25 @@ async fn check_payload_reconstruction<E: GenericExecutionEngine>(
         "Testing engine does not support payload bodies by hash"
     );
 
-    let mut bodies = ee
-        .execution_layer
-        .get_payload_bodies_by_hash(vec![payload.block_hash()])
-        .await
-        .unwrap();
-    assert_eq!(bodies.len(), 1);
-    let body = bodies.pop().unwrap().unwrap();
+    // Geth v1.17.12 answers VALID before writing the block and its bodies endpoint does not wait for the write (go-ethereum #35866).
+    let deadline = Instant::now() + PAYLOAD_BODY_TIMEOUT;
+    let body = loop {
+        let mut bodies = ee
+            .execution_layer
+            .get_payload_bodies_by_hash(vec![payload.block_hash()])
+            .await
+            .unwrap();
+        assert_eq!(bodies.len(), 1);
+        if let Some(body) = bodies.pop().unwrap() {
+            break body;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "execution engine has no body for valid block {:?}",
+            payload.block_hash()
+        );
+        sleep(Duration::from_millis(10)).await;
+    };
     let header = ExecutionPayloadHeader::from(payload.to_ref());
     let reconstructed_from_body = body.to_payload(header).unwrap();
     assert_eq!(reconstructed_from_body, *payload);

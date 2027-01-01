@@ -184,7 +184,7 @@ fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> Prk {
 /// Peforms a `HKDF-Expand` on the `pkr` (pseudo-random key), returning `l` bytes.
 ///
 /// Defined in [RFC5869](https://tools.ietf.org/html/rfc5869).
-fn hkdf_expand(prk: Prk, info: &[u8], l: usize) -> SecretBytes {
+pub(crate) fn hkdf_expand(prk: Prk, info: &[u8], l: usize) -> SecretBytes {
     struct ExpandLen(usize);
 
     impl KeyType for ExpandLen {
