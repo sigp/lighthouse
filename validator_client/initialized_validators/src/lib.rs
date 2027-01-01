@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
 use types::graffiti::GraffitiString;
-use types::{Address, Graffiti, ValidatorPubkey};
+use types::{Address, ChainSpec, Graffiti, ValidatorPubkey};
 use url::{ParseError, Url};
 use validator_dir::Builder as ValidatorDirBuilder;
 use xmss::{XmssPublicKey, XmssSecretKey};
@@ -139,6 +139,17 @@ pub enum Error {
     UnableToDecryptKeyCache(key_cache::Error),
     UnableToDeletePasswordFile(PathBuf, io::Error),
     InvalidBlsKey(PublicKeyBytes, bls::Error),
+    /// The XMSS keystore is for another network.
+    WrongChainId {
+        path: PathBuf,
+        chain_id: u64,
+        deposit_chain_id: u64,
+    },
+    /// The XMSS keystore is for a builder, not for a validator.
+    BuilderKeystore(PathBuf),
+    /// The XMSS keystore is for fewer than 2^32 leaves or slots, which ERC-8519 allows on
+    /// development networks only.
+    PrunedKeystore(PathBuf),
     UnableToReadTreeCache(PathBuf, io::Error),
     UnsupportedTreeCacheVersion {
         path: PathBuf,
@@ -150,7 +161,7 @@ pub enum Error {
         level: u8,
         supported: u8,
     },
-    /// The tree cache has a wrong length, or is not the one of the key in the keystore.
+    /// The tree cache has a wrong range or length, or is not the one of the key in the keystore.
     InvalidTreeCache(PathBuf),
 }
 
@@ -264,6 +275,7 @@ fn open_xmss_key(
     public_key: XmssPublicKey,
     keystore_path: &Path,
     definition: &SigningDefinition,
+    deposit_chain_id: u64,
 ) -> Result<XmssSigningMethod, Error> {
     let lockfile_path = get_lockfile_path(keystore_path)
         .ok_or_else(|| Error::BadVotingKeystorePath(keystore_path.into()))?;
@@ -282,14 +294,28 @@ fn open_xmss_key(
         .ok_or_else(|| {
             Error::UnableToReadValidatorPassword("the XMSS keystore has no password".into())
         })?;
-    let seed = keystore
+    let account_seed = keystore
         .decrypt(password.as_bytes())
-        .map_err(Error::UnableToDecryptKeystore)?
-        .xmss_seed();
+        .map_err(Error::UnableToDecryptKeystore)?;
+    let chain_id = u64::from(keystore.chain_id());
+    if chain_id != deposit_chain_id {
+        return Err(Error::WrongChainId {
+            path: keystore_path.into(),
+            chain_id,
+            deposit_chain_id,
+        });
+    }
+    // Only the keystore of a builder has no VRF. Nothing uses the VRF or checks its root yet.
+    let Some((_, vrf_log_lifetime)) = keystore.vrf() else {
+        return Err(Error::BuilderKeystore(keystore_path.into()));
+    };
+    if keystore.xmss_log_lifetime() != 32 || vrf_log_lifetime != 32 {
+        return Err(Error::PrunedKeystore(keystore_path.into()));
+    }
 
-    let path = keystore_path.with_extension("treecache");
+    let path = keystore_path.with_extension("xmsscache");
     let tree_cache = fs::read(&path).map_err(|e| Error::UnableToReadTreeCache(path.clone(), e))?;
-    let &[version, level, ref nodes @ ..] = tree_cache.as_slice() else {
+    let &[version, level, ref cache @ ..] = tree_cache.as_slice() else {
         return Err(Error::InvalidTreeCache(path));
     };
     if version != 1 {
@@ -299,17 +325,19 @@ fn open_xmss_key(
             supported: 1,
         });
     }
-    if level != 10 {
+    if level != 13 {
         return Err(Error::UnsupportedTreeCacheLevel {
             path,
             level,
-            supported: 10,
+            supported: 13,
         });
     }
-    // `from_cache_bytes` wants the first and last leaf before the nodes. With all 2^32 leaves, it
-    // refuses any other number of nodes than 2^22.
-    let cache = [&[0; 4], &[0xff; 4], nodes].concat();
-    let key = XmssSecretKey::from_cache_bytes(&seed, public_key, &cache)
+    // The first and last leaf of a full key, before the nodes.
+    if !cache.starts_with(&[0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]) {
+        return Err(Error::InvalidTreeCache(path));
+    }
+    // This also checks the number of nodes.
+    let key = XmssSecretKey::from_cache_bytes(&account_seed.xmss_seed(), public_key, cache)
         .ok_or(Error::InvalidTreeCache(path))?;
     Ok(XmssSigningMethod::LocalKeystore {
         key: Arc::new(key),
@@ -339,6 +367,7 @@ impl InitializedValidator {
         key_stores: &mut HashMap<PathBuf, Keystore>,
         web3_signer_client_map: &mut Option<HashMap<Web3SignerDefinition, Client>>,
         config: &Config,
+        deposit_chain_id: u64,
     ) -> Result<LoadedValidator, Error> {
         if !def.enabled {
             return Err(Error::UnableToInitializeDisabledValidator);
@@ -354,7 +383,7 @@ impl InitializedValidator {
                 let path = voting_keystore_path.clone();
                 let definition = def.signing_definition.clone();
                 let signing_method = tokio::task::spawn_blocking(move || {
-                    open_xmss_key(public_key, &path, &definition)
+                    open_xmss_key(public_key, &path, &definition, deposit_chain_id)
                 })
                 .await
                 .map_err(Error::TokioJoin)??;
@@ -671,6 +700,8 @@ pub struct InitializedValidators {
     /// The clients used for communications with a remote signer.
     web3_signer_client_map: Option<HashMap<Web3SignerDefinition, Client>>,
     config: Config,
+    /// The network that the XMSS keystores must be for.
+    deposit_chain_id: u64,
 }
 
 impl InitializedValidators {
@@ -679,6 +710,7 @@ impl InitializedValidators {
         definitions: ValidatorDefinitions,
         validators_dir: PathBuf,
         config: Config,
+        spec: &ChainSpec,
     ) -> Result<Self, Error> {
         let mut this = Self {
             validators_dir,
@@ -687,6 +719,7 @@ impl InitializedValidators {
             validators_xmss: HashMap::default(),
             web3_signer_client_map: None,
             config,
+            deposit_chain_id: spec.deposit_chain_id,
         };
         this.update_validators().await?;
         Ok(this)
@@ -1442,6 +1475,7 @@ impl InitializedValidators {
                             &mut key_stores,
                             &mut None,
                             &self.config,
+                            self.deposit_chain_id,
                         )
                         .await
                         {
@@ -1489,6 +1523,7 @@ impl InitializedValidators {
                             &mut key_stores,
                             &mut self.web3_signer_client_map,
                             &self.config,
+                            self.deposit_chain_id,
                         )
                         .await
                         {

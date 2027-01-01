@@ -1621,6 +1621,7 @@ mod tests {
             validator_defs,
             validator_dir.path().into(),
             Default::default(),
+            &spec,
         )
         .await
         .unwrap();

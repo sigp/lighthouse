@@ -7,9 +7,10 @@ use signing_method::XmssSigningMethod;
 use std::collections::HashMap;
 use std::fs;
 use tempfile::{TempDir, tempdir};
+use types::ChainSpec;
 
 const XMSS_KEY: &str =
-    "0x339e9836c5d85a099cd0f35afe9e64f0831975cd310a2085e2f7215762566dbb1bd38cd14a458361";
+    "0x339e9836c5d85a099cd0f35afe9e64f0831975cda8ff4b2120d2d6c40ca8429815f839e46350b0c4";
 
 const REMOTE_XMSS_KEY: &str =
     "0x11111111111111111111111111111111111111111111111111111111111111111111111111111111";
@@ -17,16 +18,17 @@ const REMOTE_XMSS_KEY: &str =
 /// The keystore of `XMSS_KEY`. Its KDF is weak to keep the tests fast.
 const XMSS_KEYSTORE: &str = include_str!("xmss_keystore.json");
 
-/// The start of the tree cache of `XMSS_KEY`: version, level, and the node of the first leaves.
-const TREE_CACHE_START: [u8; 22] = [
-    1, 10, 92, 152, 186, 226, 221, 221, 108, 139, 212, 214, 248, 90, 166, 28, 188, 104, 222, 240,
-    3, 188,
+/// The start of the tree cache of `XMSS_KEY`: version, level, first and last leaf,
+/// and the node of the first leaves.
+const TREE_CACHE_START: [u8; 30] = [
+    1, 13, 0, 0, 0, 0, 255, 255, 255, 255, 114, 12, 202, 180, 141, 32, 150, 11, 250, 33, 105, 56,
+    63, 37, 219, 234, 190, 106, 207, 180,
 ];
 
 /// The other nodes are zeros in place of the real ones, which take hours to compute.
 fn tree_cache() -> Vec<u8> {
-    let mut tree_cache = vec![0; 2 + (20 << 22)];
-    tree_cache[..22].copy_from_slice(&TREE_CACHE_START);
+    let mut tree_cache = vec![0; 10 + (20 << 19)];
+    tree_cache[..30].copy_from_slice(&TREE_CACHE_START);
     tree_cache
 }
 
@@ -66,13 +68,17 @@ fn dir_with_validators(bls: &Keypair, tree_cache: &[u8]) -> TempDir {
     write(CONFIG_FILENAME, definitions.as_bytes());
     write("bls.json", keystore.to_json_string().unwrap().as_bytes());
     write("xmss.json", XMSS_KEYSTORE.as_bytes());
-    write("xmss.treecache", tree_cache);
+    write("xmss.xmsscache", tree_cache);
     dir
 }
 
 async fn load(dir: &TempDir) -> Result<InitializedValidators, String> {
+    load_on(dir, &ChainSpec::mainnet()).await
+}
+
+async fn load_on(dir: &TempDir, spec: &ChainSpec) -> Result<InitializedValidators, String> {
     let definitions = ValidatorDefinitions::open(dir.path()).unwrap();
-    InitializedValidators::from_definitions(definitions, dir.path().into(), <_>::default())
+    InitializedValidators::from_definitions(definitions, dir.path().into(), <_>::default(), spec)
         .await
         .map_err(|e| format!("{e:?}"))
 }
@@ -124,15 +130,59 @@ async fn disables_entries_of_both_kinds() {
 
 #[tokio::test]
 async fn refuses_a_wrong_tree_cache() {
+    let mut other_range = tree_cache();
+    other_range[2] = 1;
     let mut other_node = tree_cache();
-    other_node[2] ^= 1;
+    other_node[10] ^= 1;
     for (tree_cache, expected) in [
-        (&[2, 10][..], "version: 2, supported: 1"),
-        (&[1, 11][..], "level: 11, supported: 10"),
+        (&[2, 13][..], "version: 2, supported: 1"),
+        (&[1, 10][..], "level: 10, supported: 13"),
         (&TREE_CACHE_START[..], "InvalidTreeCache"),
+        (&other_range[..], "InvalidTreeCache"),
         (&other_node[..], "InvalidTreeCache"),
     ] {
         let dir = dir_with_validators(&Keypair::random(), tree_cache);
+        let error = load(&dir).await.err().unwrap();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn refuses_a_keystore_of_another_network_or_role_or_range() {
+    // The keystore is refused before this wrong tree cache is read.
+    let dir = dir_with_validators(&Keypair::random(), &[]);
+    let mut spec = ChainSpec::mainnet();
+    spec.deposit_chain_id = 2;
+    let error = load_on(&dir, &spec).await.err().unwrap();
+    assert!(error.contains("WrongChainId"), "{error}");
+
+    let keystore: serde_json::Value = serde_json::from_str(XMSS_KEYSTORE).unwrap();
+    let mut builder = keystore.clone();
+    builder["role"] = 1.into();
+    builder.as_object_mut().unwrap().remove("vrf_root");
+    let mut few_leaves = keystore.clone();
+    few_leaves["xmss_log_lifetime"] = 31.into();
+    let mut few_slots = keystore.clone();
+    few_slots["vrf_log_lifetime"] = 31.into();
+    for (mut keystore, checksum, expected) in [
+        (
+            builder,
+            "9a3c778f01d4908900dacf02c7a6dbf0f600ba321ce6d71d9cacb38e95e1d745",
+            "BuilderKeystore",
+        ),
+        (
+            few_leaves,
+            "4ea024cd244c4660400d888f29a0d2eb3f71a8bd973d70b56ba4a0629524d754",
+            "PrunedKeystore",
+        ),
+        (
+            few_slots,
+            "660318f4d8c76ac3b74125806814e50b2b9c510210d9b30d3bc9c6f5dbd77c9e",
+            "PrunedKeystore",
+        ),
+    ] {
+        keystore["crypto"]["checksum"]["message"] = checksum.into();
+        fs::write(dir.path().join("xmss.json"), keystore.to_string()).unwrap();
         let error = load(&dir).await.err().unwrap();
         assert!(error.contains(expected), "{error}");
     }

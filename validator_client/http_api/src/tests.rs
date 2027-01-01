@@ -74,18 +74,19 @@ impl ApiTester {
 
         let validator_defs = ValidatorDefinitions::open_or_create(validator_dir.path()).unwrap();
 
+        let spec = Arc::new(E::default_spec());
+
         let initialized_validators = InitializedValidators::from_definitions(
             validator_defs,
             validator_dir.path().into(),
             InitializedValidatorsConfig::default(),
+            &spec,
         )
         .await
         .unwrap();
 
         let api_secret = ApiSecret::create_or_open(&token_path).unwrap();
         let api_pubkey = api_secret.api_token();
-
-        let spec = Arc::new(E::default_spec());
 
         let slashing_db_path = validator_dir.path().join(SLASHING_PROTECTION_FILENAME);
         let slashing_protection = SlashingDatabase::open_or_create(&slashing_db_path).unwrap();
