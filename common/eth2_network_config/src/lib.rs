@@ -19,8 +19,8 @@ use pretty_reqwest_error::PrettyReqwestError;
 use reqwest::{Client, Error};
 use sensitive_url::SensitiveUrl;
 use sha2::{Digest, Sha256};
-use std::fs::{File, create_dir_all};
-use std::io::{Read, Write};
+use std::fs::File;
+use std::io::Read;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
@@ -265,69 +265,6 @@ impl Eth2NetworkConfig {
             .ok_or("Genesis state bytes missing from Eth2NetworkConfig")?
     }
 
-    /// Write the files to the directory.
-    ///
-    /// Overwrites files if specified to do so.
-    pub fn write_to_file(&self, base_dir: PathBuf, overwrite: bool) -> Result<(), String> {
-        if base_dir.exists() && !overwrite {
-            return Err("Network directory already exists".to_string());
-        }
-
-        self.force_write_to_file(base_dir)
-    }
-
-    /// Write the files to the directory, even if the directory already exists.
-    pub fn force_write_to_file(&self, base_dir: PathBuf) -> Result<(), String> {
-        create_dir_all(&base_dir)
-            .map_err(|e| format!("Unable to create testnet directory: {:?}", e))?;
-
-        macro_rules! write_to_yaml_file {
-            ($file: ident, $variable: expr) => {
-                File::create(base_dir.join($file))
-                    .map_err(|e| format!("Unable to create {}: {:?}", $file, e))
-                    .and_then(|mut file| {
-                        let yaml = yaml_serde::to_string(&$variable)
-                            .map_err(|e| format!("Unable to YAML encode {}: {:?}", $file, e))?;
-
-                        // Remove the doc header from the YAML file.
-                        //
-                        // This allows us to play nice with other clients that are expecting
-                        // plain-text, not YAML.
-                        let no_doc_header = if let Some(stripped) = yaml.strip_prefix("---\n") {
-                            stripped
-                        } else {
-                            &yaml
-                        };
-
-                        file.write_all(no_doc_header.as_bytes())
-                            .map_err(|e| format!("Unable to write {}: {:?}", $file, e))
-                    })?;
-            };
-        }
-
-        write_to_yaml_file!(DEPLOY_BLOCK_FILE, self.deposit_contract_deploy_block);
-
-        if let Some(boot_enr) = &self.boot_enr {
-            write_to_yaml_file!(BOOT_ENR_FILE, boot_enr);
-        }
-
-        write_to_yaml_file!(BASE_CONFIG_FILE, &self.config);
-
-        // The genesis state is a special case because it uses SSZ, not YAML.
-        if let Some(genesis_state_bytes) = &self.genesis_state_bytes {
-            let file = base_dir.join(GENESIS_STATE_FILE);
-
-            File::create(&file)
-                .map_err(|e| format!("Unable to create {:?}: {:?}", file, e))
-                .and_then(|mut file| {
-                    file.write_all(genesis_state_bytes.as_ref())
-                        .map_err(|e| format!("Unable to write {:?}: {:?}", file, e))
-                })?;
-        }
-
-        Ok(())
-    }
-
     pub fn load(base_dir: PathBuf) -> Result<Self, String> {
         macro_rules! load_from_file {
             ($file: ident) => {
@@ -474,10 +411,9 @@ fn parse_state_download_url(url: &str) -> Result<Url, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fixed_bytes::FixedBytesExtended;
-    use ssz::Encode;
-    use tempfile::Builder as TempBuilder;
-    use types::{Eth1Data, GnosisEthSpec, MainnetEthSpec};
+    use std::fs;
+    use tempfile::tempdir;
+    use types::{GnosisEthSpec, MainnetEthSpec};
 
     type E = MainnetEthSpec;
 
@@ -557,62 +493,38 @@ mod tests {
     }
 
     #[test]
-    fn round_trip() {
-        let spec = &E::default_spec();
+    fn load_testnet_dir() {
+        let temp_dir = tempdir().unwrap();
+        let base_dir = temp_dir.path();
+        fs::write(base_dir.join(DEPLOY_BLOCK_FILE), MAINNET.deploy_block).unwrap();
+        fs::write(base_dir.join(BASE_CONFIG_FILE), MAINNET.config).unwrap();
 
-        let eth1_data = Eth1Data {
-            deposit_root: Hash256::zero(),
-            deposit_count: 0,
-            block_hash: Hash256::zero(),
+        let mainnet = Eth2NetworkConfig::from_hardcoded_net(&MAINNET).unwrap();
+        let without_optional_files = Eth2NetworkConfig {
+            boot_enr: None,
+            genesis_state_source: GenesisStateSource::Unknown,
+            genesis_state_bytes: None,
+            ..mainnet.clone()
         };
+        assert_eq!(
+            Eth2NetworkConfig::load(base_dir.to_path_buf()).unwrap(),
+            without_optional_files
+        );
 
-        // TODO: figure out how to generate ENR and add some here.
-        let boot_enr = None;
-        let genesis_state = Some(BeaconState::new(42, eth1_data, spec));
-        let config = Config::from_chain_spec::<E>(spec);
+        fs::write(base_dir.join(BOOT_ENR_FILE), MAINNET.boot_enr).unwrap();
+        fs::write(
+            base_dir.join(GENESIS_STATE_FILE),
+            MAINNET.genesis_state_bytes,
+        )
+        .unwrap();
 
-        do_test::<E>(boot_enr, genesis_state, config.clone());
-        do_test::<E>(None, None, config);
-    }
-
-    fn do_test<E: EthSpec>(
-        boot_enr: Option<Vec<Enr<CombinedKey>>>,
-        genesis_state: Option<BeaconState<E>>,
-        config: Config,
-    ) {
-        let temp_dir = TempBuilder::new()
-            .prefix("eth2_testnet_test")
-            .tempdir()
-            .expect("should create temp dir");
-        let base_dir = temp_dir.path().join("my_testnet");
-        let deposit_contract_deploy_block = 42;
-
-        let genesis_state_source = if genesis_state.is_some() {
-            GenesisStateSource::IncludedBytes
-        } else {
-            GenesisStateSource::Unknown
+        let with_optional_files = Eth2NetworkConfig {
+            genesis_state_bytes: Some(MAINNET.genesis_state_bytes.to_vec().into()),
+            ..mainnet
         };
-        // With Deneb enabled by default we must set a trusted setup here.
-        let kzg_trusted_setup = get_trusted_setup();
-
-        let testnet = Eth2NetworkConfig {
-            deposit_contract_deploy_block,
-            boot_enr,
-            genesis_state_source,
-            genesis_state_bytes: genesis_state
-                .as_ref()
-                .map(Encode::as_ssz_bytes)
-                .map(Into::into),
-            config,
-            kzg_trusted_setup,
-        };
-
-        testnet
-            .write_to_file(base_dir.clone(), false)
-            .expect("should write to file");
-
-        let decoded = Eth2NetworkConfig::load(base_dir).expect("should load struct");
-
-        assert_eq!(testnet, decoded, "should decode as encoded");
+        assert_eq!(
+            Eth2NetworkConfig::load(base_dir.to_path_buf()).unwrap(),
+            with_optional_files
+        );
     }
 }
