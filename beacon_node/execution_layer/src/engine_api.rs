@@ -10,7 +10,7 @@ use crate::http::{
 };
 use eth2::types::{
     BlobsBundle, SsePayloadAttributes, SsePayloadAttributesV1, SsePayloadAttributesV2,
-    SsePayloadAttributesV3,
+    SsePayloadAttributesV3, SsePayloadAttributesV4,
 };
 use http::deposit_methods::RpcError;
 pub use json_structures::{JsonWithdrawal, TransitionConfigurationV1};
@@ -266,21 +266,22 @@ impl From<PayloadAttributes> for SsePayloadAttributes {
                 withdrawals,
                 parent_beacon_block_root,
             }),
-            // V4 maps to V3 for SSE (slot_number/target_gas_limit are not part of the SSE spec)
             PayloadAttributes::V4(PayloadAttributesV4 {
                 timestamp,
                 prev_randao,
                 suggested_fee_recipient,
                 withdrawals,
                 parent_beacon_block_root,
-                slot_number: _,
-                target_gas_limit: _,
-            }) => Self::V3(SsePayloadAttributesV3 {
+                slot_number,
+                target_gas_limit,
+            }) => Self::V4(SsePayloadAttributesV4 {
                 timestamp,
                 prev_randao,
                 suggested_fee_recipient,
                 withdrawals,
                 parent_beacon_block_root,
+                slot_number,
+                target_gas_limit,
             }),
         }
     }
@@ -891,5 +892,110 @@ impl ClientVersionV1 {
             .copy_from_slice(&graffiti_string.as_bytes()[..bytes_to_copy]);
 
         Graffiti::from(graffiti_bytes)
+    }
+}
+
+#[cfg(test)]
+mod sse_payload_attributes_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn withdrawal() -> Withdrawal {
+        Withdrawal {
+            index: 5,
+            validator_index: 11,
+            address: Address::repeat_byte(4),
+            amount: 15640,
+        }
+    }
+
+    #[test]
+    fn gloas_event_has_all_fields() {
+        let attributes = PayloadAttributes::V4(PayloadAttributesV4 {
+            timestamp: 123456,
+            prev_randao: Hash256::repeat_byte(1),
+            suggested_fee_recipient: Address::repeat_byte(2),
+            withdrawals: vec![withdrawal()],
+            parent_beacon_block_root: Hash256::repeat_byte(3),
+            slot_number: 10,
+            target_gas_limit: 60_000_000,
+        });
+        assert_eq!(
+            serde_json::to_value(SsePayloadAttributes::from(attributes)).unwrap(),
+            json!({
+                "timestamp": "123456",
+                "prev_randao": format!("0x{}", "01".repeat(32)),
+                "suggested_fee_recipient": format!("0x{}", "02".repeat(20)),
+                "withdrawals": [{
+                    "index": "5",
+                    "validator_index": "11",
+                    "address": format!("0x{}", "04".repeat(20)),
+                    "amount": "15640"
+                }],
+                "parent_beacon_block_root": format!("0x{}", "03".repeat(32)),
+                "slot_number": "10",
+                "target_gas_limit": "60000000"
+            })
+        );
+    }
+
+    #[test]
+    fn pre_gloas_events_omit_v4_fields() {
+        let timestamp = 123456;
+        let prev_randao = Hash256::repeat_byte(1);
+        let suggested_fee_recipient = Address::repeat_byte(2);
+        let withdrawals = vec![withdrawal()];
+        let parent_beacon_block_root = Hash256::repeat_byte(3);
+
+        let v1 = json!({
+            "timestamp": "123456",
+            "prev_randao": format!("0x{}", "01".repeat(32)),
+            "suggested_fee_recipient": format!("0x{}", "02".repeat(20)),
+        });
+        let mut v2 = v1.clone();
+        v2["withdrawals"] = json!([{
+            "index": "5",
+            "validator_index": "11",
+            "address": format!("0x{}", "04".repeat(20)),
+            "amount": "15640"
+        }]);
+        let mut v3 = v2.clone();
+        v3["parent_beacon_block_root"] = json!(format!("0x{}", "03".repeat(32)));
+
+        let cases = [
+            (
+                PayloadAttributes::V1(PayloadAttributesV1 {
+                    timestamp,
+                    prev_randao,
+                    suggested_fee_recipient,
+                }),
+                v1,
+            ),
+            (
+                PayloadAttributes::V2(PayloadAttributesV2 {
+                    timestamp,
+                    prev_randao,
+                    suggested_fee_recipient,
+                    withdrawals: withdrawals.clone(),
+                }),
+                v2,
+            ),
+            (
+                PayloadAttributes::V3(PayloadAttributesV3 {
+                    timestamp,
+                    prev_randao,
+                    suggested_fee_recipient,
+                    withdrawals,
+                    parent_beacon_block_root,
+                }),
+                v3,
+            ),
+        ];
+        for (attributes, expected) in cases {
+            assert_eq!(
+                serde_json::to_value(SsePayloadAttributes::from(attributes)).unwrap(),
+                expected
+            );
+        }
     }
 }

@@ -1278,7 +1278,7 @@ pub struct SseChainReorg {
 }
 
 #[superstruct(
-    variants(V1, V2, V3),
+    variants(V1, V2, V3, V4),
     variant_attributes(derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize))
 )]
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
@@ -1292,10 +1292,16 @@ pub struct SsePayloadAttributes {
     #[superstruct(getter(copy))]
     #[serde(with = "serde_utils::address_hex")]
     pub suggested_fee_recipient: Address,
-    #[superstruct(only(V2, V3))]
+    #[superstruct(only(V2, V3, V4))]
     pub withdrawals: Vec<Withdrawal>,
-    #[superstruct(only(V3), partial_getter(copy))]
+    #[superstruct(only(V3, V4), partial_getter(copy))]
     pub parent_beacon_block_root: Hash256,
+    #[superstruct(only(V4), partial_getter(copy))]
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub slot_number: u64,
+    #[superstruct(only(V4), partial_getter(copy))]
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub target_gas_limit: u64,
 }
 
 #[derive(PartialEq, Debug, Deserialize, Serialize, Clone)]
@@ -1346,13 +1352,11 @@ impl<'de> ContextDeserialize<'de, ForkName> for SsePayloadAttributes {
             ForkName::Capella => {
                 Self::V2(Deserialize::deserialize(deserializer).map_err(convert_err)?)
             }
-            ForkName::Deneb
-            | ForkName::Electra
-            | ForkName::Fulu
-            | ForkName::Gloas
-            | ForkName::Heze
-            | ForkName::Izar => {
+            ForkName::Deneb | ForkName::Electra | ForkName::Fulu => {
                 Self::V3(Deserialize::deserialize(deserializer).map_err(convert_err)?)
+            }
+            ForkName::Gloas | ForkName::Heze | ForkName::Izar => {
+                Self::V4(Deserialize::deserialize(deserializer).map_err(convert_err)?)
             }
         })
     }
@@ -3146,5 +3150,124 @@ mod tests {
         )
         .expect("should decode BlockAndBlobSidecars");
         assert!(matches!(decoded, PublishBlockRequest::BlockContents(_)));
+    }
+}
+
+#[cfg(test)]
+mod sse_payload_attributes_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn event(fork: ForkName, attributes: &Value) -> Value {
+        let hash = format!("0x{}", "01".repeat(32));
+        json!({
+            "version": fork.to_string(),
+            "data": {
+                "proposal_slot": "10",
+                "proposer_index": "31",
+                "parent_block_root": hash,
+                "parent_block_hash": hash,
+                "payload_attributes": attributes
+            }
+        })
+    }
+
+    fn decode(event: &Value) -> Result<EventKind<Spec>, ServerError> {
+        EventKind::from_sse_bytes("payload_attributes", &event.to_string())
+    }
+
+    #[test]
+    fn versioned_events_round_trip_for_every_fork() {
+        for fork in ForkName::list_all() {
+            let values: &[(u64, u64)] = if fork >= ForkName::Gloas {
+                &[(0, 0), (10, 60_000_000), (u64::MAX, u64::MAX)]
+            } else {
+                &[(0, 0)]
+            };
+            for &(slot_number, target_gas_limit) in values {
+                let mut attributes = json!({
+                    "timestamp": "123456",
+                    "prev_randao": format!("0x{}", "01".repeat(32)),
+                    "suggested_fee_recipient": format!("0x{}", "02".repeat(20)),
+                });
+                if fork >= ForkName::Capella {
+                    attributes["withdrawals"] = json!([{
+                        "index": "5",
+                        "validator_index": "11",
+                        "address": format!("0x{}", "04".repeat(20)),
+                        "amount": "15640"
+                    }]);
+                }
+                if fork >= ForkName::Deneb {
+                    attributes["parent_beacon_block_root"] =
+                        json!(format!("0x{}", "03".repeat(32)));
+                }
+                if fork >= ForkName::Gloas {
+                    attributes["slot_number"] = json!(slot_number.to_string());
+                    attributes["target_gas_limit"] = json!(target_gas_limit.to_string());
+                }
+
+                let input = event(fork, &attributes);
+                if fork < ForkName::Bellatrix {
+                    assert!(decode(&input).is_err(), "{fork} should be unsupported");
+                    continue;
+                }
+
+                let decoded = decode(&input).unwrap_or_else(|e| panic!("{fork}: {e:?}"));
+                let EventKind::PayloadAttributes(response) = &decoded else {
+                    panic!("unexpected event for {fork}: {decoded:?}");
+                };
+                assert_eq!(response.version, fork);
+                let actual = &response.data.payload_attributes;
+                match fork {
+                    ForkName::Bellatrix => assert!(matches!(actual, SsePayloadAttributes::V1(_))),
+                    ForkName::Capella => assert!(matches!(actual, SsePayloadAttributes::V2(_))),
+                    ForkName::Deneb | ForkName::Electra | ForkName::Fulu => {
+                        assert!(matches!(actual, SsePayloadAttributes::V3(_)))
+                    }
+                    ForkName::Gloas | ForkName::Heze | ForkName::Izar => {
+                        assert!(matches!(actual, SsePayloadAttributes::V4(_)));
+                        assert_eq!(actual.slot_number().unwrap(), slot_number);
+                        assert_eq!(actual.target_gas_limit().unwrap(), target_gas_limit);
+                    }
+                    ForkName::Base | ForkName::Altair => unreachable!(),
+                }
+                assert_eq!(serde_json::to_value(&decoded).unwrap(), input, "{fork}");
+            }
+        }
+    }
+
+    #[test]
+    fn gloas_and_later_events_require_v4_fields() {
+        for fork in [ForkName::Gloas, ForkName::Heze, ForkName::Izar] {
+            let attributes = json!({
+                "timestamp": "123456",
+                "prev_randao": format!("0x{}", "01".repeat(32)),
+                "suggested_fee_recipient": format!("0x{}", "02".repeat(20)),
+                "withdrawals": [],
+                "parent_beacon_block_root": format!("0x{}", "03".repeat(32)),
+                "slot_number": "10",
+                "target_gas_limit": "60000000"
+            });
+            assert!(decode(&event(fork, &attributes)).is_ok());
+
+            for field in ["slot_number", "target_gas_limit"] {
+                let mut missing = attributes.clone();
+                missing.as_object_mut().unwrap().remove(field);
+                assert!(
+                    decode(&event(fork, &missing)).is_err(),
+                    "{fork}: missing {field}"
+                );
+
+                for invalid in [Value::Null, json!("0x10"), json!("18446744073709551616")] {
+                    let mut malformed = attributes.clone();
+                    malformed[field] = invalid;
+                    assert!(
+                        decode(&event(fork, &malformed)).is_err(),
+                        "{fork}: invalid {field}"
+                    );
+                }
+            }
+        }
     }
 }
