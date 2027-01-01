@@ -1,4 +1,5 @@
 use serde::Serialize;
+use state_processing::per_epoch_processing::EpochProcessingSummary;
 use std::sync::Arc;
 use types::{
     AbstractExecPayload, BeaconState, BlindedPayload, EthSpec, FullPayload, Hash256,
@@ -34,6 +35,8 @@ pub struct PreProcessingSnapshot<T: EthSpec> {
     pub beacon_state_root: Option<Hash256>,
     pub beacon_block: SignedBlindedBeaconBlock<T>,
     pub beacon_block_root: Hash256,
+    /// Summaries of the epoch transitions already run on `pre_state` after the parent block.
+    pub pre_state_summaries: Vec<EpochProcessingSummary<T>>,
 }
 
 impl<E: EthSpec, Payload: AbstractExecPayload<E>, Envelope> BeaconSnapshot<E, Payload, Envelope> {
