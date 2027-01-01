@@ -9,4 +9,4 @@ pub type VrfProof = FixedVector<Bytes40, U33>;
 
 /// [New in Izar:EIP8558] One signature per attester, in the order of their validator indices.
 pub type XmssSignatures<E> =
-    ProgressiveVariableList<XmssSignature, <E as EthSpec>::MaxValidatorsPerSlot>;
+    ProgressiveVariableList<XmssSignature, <E as EthSpec>::AttestingSetLimitPerSlot>;

@@ -104,6 +104,8 @@ fn check_limits<E: EthSpec>() {
 
     let attestation: IndexedAttestationGloas<E> = test_arbitrary_instance();
     check!(attestation, attesting_indices, E::MaxValidatorsPerSlot);
+    let attestation: AttestationIzar<E> = test_arbitrary_instance();
+    check!(attestation, signature, E::AttestingSetLimitPerSlot);
     let column: DataColumnSidecarGloas<E> = test_arbitrary_instance();
     check!(column, column, E::MaxBlobCommitmentsPerBlock);
     check!(column, kzg_proofs, E::MaxBlobCommitmentsPerBlock);
