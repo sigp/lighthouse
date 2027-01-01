@@ -1,5 +1,6 @@
 use clap::ArgMatches;
 use clap_utils::parse_required;
+use eth2_network_config::Eth2NetworkConfig;
 use state_processing::common::{
     attesting_indices_base, attesting_indices_electra, attesting_indices_gloas,
 };
@@ -17,8 +18,14 @@ fn read_file_bytes(filename: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-pub fn run<E: EthSpec>(matches: &ArgMatches) -> Result<(), String> {
-    let spec = &E::default_spec();
+pub fn run<E: EthSpec>(
+    network_config: Option<Eth2NetworkConfig>,
+    matches: &ArgMatches,
+) -> Result<(), String> {
+    let spec = &match network_config {
+        Some(network_config) => network_config.chain_spec::<E>()?,
+        None => E::default_spec(),
+    };
 
     let state_file: PathBuf = parse_required(matches, "state")?;
     let attestations_file: PathBuf = parse_required(matches, "attestations")?;
