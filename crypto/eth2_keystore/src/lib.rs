@@ -16,5 +16,5 @@ pub use keystore::{
     DKLEN, Error, HASH_SIZE, IV_SIZE, Keystore, KeystoreBuilder, SALT_SIZE, decrypt, default_kdf,
     encrypt, keypair_from_secret,
 };
-pub use pq::PqKeystore;
+pub use pq::{PqKeystore, ROLE_BUILDER, ROLE_VALIDATOR};
 pub use uuid::Uuid;
