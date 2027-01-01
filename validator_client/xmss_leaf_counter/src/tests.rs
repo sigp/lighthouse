@@ -10,9 +10,23 @@ fn same_leaf_index(leaf: xmss::LeafIndex) -> LeafIndex {
 
 const FULL_KEY: KeyLeaves = KeyLeaves(LEAVES);
 
+fn enabled(counter: u64) -> KeyState {
+    KeyState {
+        counter,
+        enabled: true,
+    }
+}
+
+fn disabled(counter: u64) -> KeyState {
+    KeyState {
+        counter,
+        enabled: false,
+    }
+}
+
 /// Reserves a leaf and writes the new counter to disk.
 fn sign(counter: &mut u64, leaves: KeyLeaves) -> Option<LeafIndex> {
-    let reservation = reserve_leaf(*counter, leaves)?;
+    let reservation = reserve_leaf(enabled(*counter), leaves).ok()?;
     *counter = reservation.counter();
     Some(reservation.leaf())
 }
@@ -33,37 +47,98 @@ fn stops_at_the_last_leaf() {
     assert_eq!(sign(&mut counter, FULL_KEY), Some(LeafIndex::MAX - 1));
     assert_eq!(sign(&mut counter, FULL_KEY), Some(LeafIndex::MAX));
     assert_eq!(counter, LEAVES);
-    assert_eq!(reserve_leaf(counter, FULL_KEY), None);
+    assert_eq!(
+        reserve_leaf(enabled(counter), FULL_KEY),
+        Err(ReserveError::OutOfLeaves)
+    );
 }
 
 #[test]
 fn out_of_leaves() {
     let leaves = KeyLeaves(4);
     assert_eq!(
-        reserve_leaf(3, leaves),
-        Some(Reservation {
+        reserve_leaf(enabled(3), leaves),
+        Ok(Reservation {
             leaf: 3,
             counter: 4
         })
     );
-    assert_eq!(reserve_leaf(4, leaves), None);
-    assert_eq!(reserve_leaf(u64::MAX, leaves), None);
+    assert_eq!(
+        reserve_leaf(enabled(4), leaves),
+        Err(ReserveError::OutOfLeaves)
+    );
+    assert_eq!(
+        reserve_leaf(enabled(u64::MAX), leaves),
+        Err(ReserveError::OutOfLeaves)
+    );
 }
 
 #[test]
 fn out_of_leaves_past_a_full_key() {
     let leaves = KeyLeaves(1 << 33);
     assert_eq!(
-        reserve_leaf(LEAVES - 1, leaves).map(|r| r.counter()),
-        Some(LEAVES)
+        reserve_leaf(enabled(LEAVES - 1), leaves).map(|r| r.counter()),
+        Ok(LEAVES)
     );
-    assert_eq!(reserve_leaf(LEAVES, leaves), None);
+    assert_eq!(
+        reserve_leaf(enabled(LEAVES), leaves),
+        Err(ReserveError::OutOfLeaves)
+    );
 }
 
 #[test]
 fn never_lowers_the_counter() {
-    assert_eq!(raise_counter(100, 50), 100);
-    assert_eq!(raise_counter(100, 150), 150);
+    assert_eq!(raise_counter(enabled(100), 50), enabled(100));
+    assert_eq!(raise_counter(enabled(100), 150), enabled(150));
+    assert_eq!(raise_counter(disabled(100), 150), disabled(150));
+}
+
+#[test]
+fn disabled_key_gives_no_leaf() {
+    assert_eq!(
+        reserve_leaf(disabled(1), FULL_KEY),
+        Err(ReserveError::Disabled)
+    );
+}
+
+#[test]
+fn new_key_starts_at_the_floor() {
+    assert_eq!(register_key(None, 7), Ok(enabled(7)));
+}
+
+#[test]
+fn register_raises_an_enabled_key() {
+    assert_eq!(register_key(Some(enabled(10)), 4), Ok(enabled(10)));
+    assert_eq!(register_key(Some(enabled(10)), 12), Ok(enabled(12)));
+}
+
+#[test]
+fn disabled_key_needs_a_floor_past_its_counter() {
+    assert_eq!(
+        register_key(Some(disabled(10)), 10),
+        Err(FloorTooLow { counter: 10 })
+    );
+    assert_eq!(register_key(Some(disabled(10)), 11), Ok(enabled(11)));
+}
+
+#[test]
+fn disable_skips_a_leaf() {
+    assert_eq!(disable_key(enabled(10)), disabled(11));
+    assert_eq!(disable_key(disabled(11)), disabled(11));
+    assert_eq!(disable_key(enabled(u64::MAX)), disabled(u64::MAX));
+}
+
+#[test]
+fn key_returns_through_another_machine() {
+    let here = disable_key(enabled(10));
+    assert_eq!(
+        register_key(Some(here), here.counter),
+        Err(FloorTooLow { counter: 11 })
+    );
+
+    let there = register_key(None, here.counter).unwrap();
+    let there = disable_key(there);
+    assert_eq!(register_key(Some(here), there.counter), Ok(enabled(12)));
 }
 
 #[test]
@@ -73,7 +148,7 @@ fn restore_with_a_low_floor_reuses_a_leaf() {
     let used = sign(&mut counter, FULL_KEY).unwrap();
 
     // The floor is below a used leaf, so that leaf gets reused.
-    let mut counter = raise_counter(backup, 0);
+    let mut counter = raise_counter(enabled(backup), 0).counter;
     assert_eq!(sign(&mut counter, FULL_KEY), Some(used));
 }
 
@@ -124,10 +199,10 @@ proptest! {
                 Step::Backup => backups.push(counter),
                 Step::Restore(i, extra) => {
                     let backup = backups[i % backups.len()];
-                    counter = raise_counter(backup, above_used + extra);
+                    counter = raise_counter(enabled(backup), above_used + extra).counter;
                 }
                 Step::Import(extra) => {
-                    let raised = raise_counter(counter, above_used + extra);
+                    let raised = raise_counter(enabled(counter), above_used + extra).counter;
                     prop_assert!(raised >= counter);
                     counter = raised;
                 }
