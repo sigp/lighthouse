@@ -1602,8 +1602,6 @@ impl<T: BeaconChainTypes> ExecutionPendingBlock<T> {
          * Advance the given `parent.beacon_state` to the slot of the given `block`.
          */
 
-        let catchup_timer = metrics::start_timer(&metrics::BLOCK_PROCESSING_CATCHUP_STATE);
-
         let mut state = parent.pre_state;
 
         // The block must have a higher slot than its parent.
@@ -1638,7 +1636,6 @@ impl<T: BeaconChainTypes> ExecutionPendingBlock<T> {
             block.slot(),
             chain,
         )?);
-        metrics::stop_timer(catchup_timer);
 
         let block_slot = block.slot();
         let state_current_epoch = state.current_epoch();
@@ -2218,6 +2215,7 @@ fn advance_pre_state<T: BeaconChainTypes>(
     target_slot: Slot,
     chain: &BeaconChain<T>,
 ) -> Result<Vec<EpochProcessingSummary<T::EthSpec>>, BlockError> {
+    let _timer = metrics::start_timer(&metrics::BLOCK_PROCESSING_CATCHUP_STATE);
     let mut summaries = vec![];
 
     let distance = target_slot.as_u64().saturating_sub(state.slot().as_u64());
@@ -2381,7 +2379,7 @@ fn write_block<E: EthSpec>(block: &SignedBeaconBlock<E>, root: Hash256) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::{BeaconChainHarness, EphemeralHarnessType, test_spec};
+    use crate::test_utils::{BeaconChainHarness, EphemeralHarnessType};
     use crate::validator_monitor::ValidatorMonitorConfig;
     use fork_choice::PayloadStatus;
     use state_processing::state_advance::complete_state_advance;
@@ -2395,12 +2393,6 @@ mod tests {
 
     fn fork_slot() -> Slot {
         GLOAS_FORK_EPOCH.start_slot(E::slots_per_epoch())
-    }
-
-    fn gloas_tests_enabled() -> bool {
-        test_spec::<E>()
-            .fork_name_at_epoch(Epoch::new(0))
-            .gloas_enabled()
     }
 
     async fn fulu_harness_with_head_at(
@@ -2474,9 +2466,6 @@ mod tests {
 
     #[tokio::test]
     async fn first_gloas_block_upgrades_parent_state_once() {
-        if !gloas_tests_enabled() {
-            return;
-        }
         let harness = fulu_harness_with_head_at(fork_slot() - 1).await;
         {
             let state = harness.get_current_state();
@@ -2505,9 +2494,6 @@ mod tests {
 
     #[tokio::test]
     async fn first_gloas_block_after_skip_slot_upgrades_parent_state_once() {
-        if !gloas_tests_enabled() {
-            return;
-        }
         let harness = fulu_harness_with_head_at(fork_slot() - 2).await;
         let mut skip_slot_state = harness.get_current_state();
         complete_state_advance(
