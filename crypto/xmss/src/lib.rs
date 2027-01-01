@@ -250,6 +250,11 @@ impl XmssSecretKey {
         self.0.leaf_indices()
     }
 
+    /// Prepare the public path cache for a future signature without consuming the leaf.
+    pub fn prepare_signing_subtree(&self, leaf: LeafIndex) {
+        self.0.prepare_signing_subtree(leaf);
+    }
+
     /// Signs deterministically. Never sign two different messages at the same leaf.
     pub fn sign(
         &self,

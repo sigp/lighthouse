@@ -1,5 +1,4 @@
-//! Keys, signing and verification. The secret key holds its tree from [`CACHED_LEVEL`] up and recomputes the levels
-//! below for each path.
+//! Keys, signing and verification. The secret key holds the upper tree and caches the current signing subtree.
 
 #[cfg(feature = "std")]
 use core::ops::RangeInclusive;
@@ -236,6 +235,13 @@ impl LeanXmssExpandedSecretKey {
             return None;
         }
         Self::new(key_seed, b, Some((public_key, level, cached))).filter(|sk| sk.public_key == *public_key)
+    }
+
+    /// Populate the in-memory public path cache if the leaf belongs to this key.
+    pub fn prepare_signing_subtree(&self, leaf: LeafIndex) {
+        if self.leaf_indices().contains(&leaf) {
+            self.tree.path(&self.public_key.public_param, &self.key_seed, leaf);
+        }
     }
 
     pub fn public_key(&self) -> LeanXmssPublicKey {

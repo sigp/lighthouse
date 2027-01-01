@@ -77,25 +77,40 @@ fn cached_nodes(b: u32) -> usize {
 /// Levels `0..=CACHED_LEVEL` under the [`CACHED_LEVEL`] node above `leaf`.
 #[cfg(feature = "std")]
 pub(crate) fn subtree(pp: &PublicParam, seed: &SecretKey, b: u32, leaf: LeafIndex) -> Vec<Vec<Digest>> {
-    subtree_at(pp, seed, b, leaf, CACHED_LEVEL)
+    let height = CACHED_LEVEL;
+    let first = above(leaf, height) << height;
+    let leaves = wots_public_leaves(pp, seed, first, 1 << (b as usize).min(height));
+    levels(pp, seed, first, 0, height, leaves)
+}
+
+/// Public nodes below the on-disk cache. Keep one level-10 subtree and the levels
+/// above its root within the active disk-cache region, even for level-16 caches.
+#[cfg(feature = "std")]
+struct SigningSubtree {
+    index: u32,
+    lower: Vec<Vec<Digest>>,
+    middle: Vec<Vec<Digest>>,
 }
 
 #[cfg(feature = "std")]
-fn subtree_at(pp: &PublicParam, seed: &SecretKey, b: u32, leaf: LeafIndex, height: usize) -> Vec<Vec<Digest>> {
-    let first = above(leaf, height) << height;
-    // Keep the WOTS working set bounded by the original level-10 batch size.
-    let leaves = 1 << (b as usize).min(height);
-    let batch = 1 << CACHED_LEVEL;
-    let mut base = Vec::with_capacity(leaves);
-    for offset in (0..leaves).step_by(batch) {
-        base.extend(wots_public_leaves(
-            pp,
-            seed,
-            first + offset as u32,
-            batch.min(leaves - offset),
-        ));
+impl SigningSubtree {
+    fn new(pp: &PublicParam, seed: &SecretKey, b: u32, leaf: LeafIndex, height: usize) -> Self {
+        let index = above(leaf, CACHED_LEVEL);
+        let lower = subtree(pp, seed, b, leaf);
+        let first = above(leaf, height) << (height - CACHED_LEVEL);
+        let count = 1 << (b as usize).min(height).saturating_sub(CACHED_LEVEL);
+        let roots = (first..first + count)
+            .map(|j| {
+                if j == index {
+                    lower[CACHED_LEVEL][0]
+                } else {
+                    subtree(pp, seed, b, j << CACHED_LEVEL)[CACHED_LEVEL][0]
+                }
+            })
+            .collect();
+        let middle = levels(pp, seed, first, CACHED_LEVEL, height, roots);
+        Self { index, lower, middle }
     }
-    levels(pp, seed, first, 0, height, base)
 }
 
 /// The tree of a key pruned at `b`: level `cached_level + k` is `upper[k]`.
@@ -104,6 +119,7 @@ pub(crate) struct Tree {
     pub(crate) b: u32,
     cached_level: usize,
     upper: Vec<Vec<Digest>>,
+    active: std::sync::Mutex<Option<SigningSubtree>>,
 }
 
 #[cfg(feature = "std")]
@@ -118,7 +134,12 @@ impl Tree {
     /// The tree over `cached`, its nodes at `cached_level`.
     fn over(pp: &PublicParam, seed: &SecretKey, b: u32, cached_level: usize, cached: Vec<Digest>) -> Self {
         let upper = levels(pp, seed, 0, cached_level, LOG_LIFETIME, cached);
-        Self { b, cached_level, upper }
+        Self {
+            b,
+            cached_level,
+            upper,
+            active: Default::default(),
+        }
     }
 
     /// The tree over the bytes of [`Self::cached`]. `None` if the node count is wrong.
@@ -142,11 +163,28 @@ impl Tree {
     /// The path of `leaf`, a leaf of the tree.
     pub(crate) fn path(&self, pp: &PublicParam, seed: &SecretKey, leaf: LeafIndex) -> [Digest; LOG_LIFETIME] {
         let height = self.cached_level;
-        let lower = subtree_at(pp, seed, self.b, leaf, height);
+        let index = above(leaf, CACHED_LEVEL);
+        let mut active = self.active.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cache = match active.as_mut() {
+            Some(cache) if (cache.index >> (height - CACHED_LEVEL)) == above(leaf, height) => {
+                if cache.index != index {
+                    cache.lower = subtree(pp, seed, self.b, leaf);
+                    cache.index = index;
+                }
+                cache
+            }
+            _ => active.insert(SigningSubtree::new(pp, seed, self.b, leaf, height)),
+        };
         core::array::from_fn(|level| {
-            let (nodes, first) = match level.checked_sub(height) {
-                None => (&lower[level], above(leaf, height) << (height - level)),
-                Some(k) => (&self.upper[k], 0),
+            let (nodes, first) = if level < CACHED_LEVEL {
+                (&cache.lower[level], index << (CACHED_LEVEL - level))
+            } else if level < height {
+                (
+                    &cache.middle[level - CACHED_LEVEL],
+                    above(leaf, height) << (height - level),
+                )
+            } else {
+                (&self.upper[level - height], 0)
             };
             node_or_surrogate(pp, seed, nodes, first, level, above(leaf, level) ^ 1)
         })
@@ -156,6 +194,22 @@ impl Tree {
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restored_paths_match_across_signing_subtrees_and_disk_cache_regions() {
+        let seed = [0x82; 32];
+        let b = 14;
+        let (pp, _) = key_values(&seed, &(0..=(1 << b) - 1));
+        let native = Tree::build(&pp, &seed, b);
+        for height in [10, 13, 16] {
+            let cached = native.upper[height - CACHED_LEVEL].as_flattened();
+            let restored = Tree::load(&pp, &seed, b, height, cached).unwrap();
+            for leaf in [0, 1, 1023, 1024, 8191, 8192, 8193, 16383, 2] {
+                assert_eq!(restored.path(&pp, &seed, leaf), native.path(&pp, &seed, leaf));
+            }
+            assert_eq!(restored.cached().as_flattened(), cached);
+        }
+    }
 
     /// Node `j` of `level`, computed directly: real if a leaf below `2^b` is under it, else a surrogate.
     fn by_the_rule(pp: &PublicParam, seed: &SecretKey, b: u32, level: usize, j: u32) -> Digest {
