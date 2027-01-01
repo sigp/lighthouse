@@ -432,7 +432,7 @@ fn bitlist_extend<N: Unsigned>(list1: &BitList<N>, list2: &BitList<N>) -> Option
 }
 
 /// Progressive (Gloas, EIP-7916) equivalent of [`bitlist_extend`].
-fn progressive_bitlist_extend<N: typenum::Unsigned + Clone>(
+fn progressive_bitlist_extend<N: Unsigned + Clone>(
     list1: &ProgressiveBitList<N>,
     list2: &ProgressiveBitList<N>,
 ) -> Option<ProgressiveBitList<N>> {
