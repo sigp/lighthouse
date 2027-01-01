@@ -30,8 +30,6 @@ pub enum Error {
     InvalidJson(serde_json::Error),
     /// The builder's SSZ response could not be decoded.
     InvalidSsz(ssz::DecodeError),
-    /// Request headers could not be constructed.
-    InvalidHeaders(String),
     /// The builder returned a bid for a different fork than the one requested.
     InvalidFork {
         expected: ForkName,
@@ -63,7 +61,6 @@ impl fmt::Display for Error {
             Error::StatusCode(status) => write!(f, "builder returned unexpected status {status}"),
             Error::InvalidJson(e) => write!(f, "invalid JSON response: {e}"),
             Error::InvalidSsz(e) => write!(f, "invalid SSZ response: {e:?}"),
-            Error::InvalidHeaders(e) => write!(f, "invalid response headers: {e}"),
             Error::InvalidFork { expected, received } => {
                 write!(f, "expected a {expected} bid, received a {received} bid")
             }
