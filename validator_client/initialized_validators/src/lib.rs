@@ -138,8 +138,6 @@ pub enum Error {
     UnableToSaveKeyCache(key_cache::Error),
     UnableToDecryptKeyCache(key_cache::Error),
     UnableToDeletePasswordFile(PathBuf, io::Error),
-    /// BLS signing never takes an XMSS key.
-    NotABlsKey(ValidatorPubkey),
     InvalidBlsKey(PublicKeyBytes, bls::Error),
     UnableToReadTreeCache(PathBuf, io::Error),
     UnsupportedTreeCacheVersion {
@@ -261,21 +259,12 @@ fn open_keystore(path: &Path) -> Result<Keystore, Error> {
     Keystore::from_json_reader(keystore_file).map_err(Error::UnableToParseVotingKeystore)
 }
 
-fn bls_key(pubkey: &ValidatorPubkey) -> Result<PublicKey, Error> {
-    match pubkey {
-        ValidatorPubkey::Bls(bytes) => bytes
-            .decompress()
-            .map_err(|e| Error::InvalidBlsKey(*bytes, e)),
-        ValidatorPubkey::Xmss(_) => Err(Error::NotABlsKey(*pubkey)),
-    }
-}
-
 /// Opens an ERC-8519 keystore, with the tree cache next to it. Blocking.
 fn open_xmss_key(
     public_key: XmssPublicKey,
     keystore_path: &Path,
     definition: &SigningDefinition,
-) -> Result<(XmssSecretKey, Lockfile), Error> {
+) -> Result<XmssSigningMethod, Error> {
     let lockfile_path = get_lockfile_path(keystore_path)
         .ok_or_else(|| Error::BadVotingKeystorePath(keystore_path.into()))?;
     let lockfile = Lockfile::new(lockfile_path)?;
@@ -322,7 +311,10 @@ fn open_xmss_key(
     let cache = [&[0; 4], &[0xff; 4], nodes].concat();
     let key = XmssSecretKey::from_cache_bytes(&seed, public_key, &cache)
         .ok_or(Error::InvalidTreeCache(path))?;
-    Ok((key, lockfile))
+    Ok(XmssSigningMethod::LocalKeystore {
+        key: Arc::new(key),
+        lockfile: Mutex::new(Some(lockfile)),
+    })
 }
 
 fn get_lockfile_path(file_path: &Path) -> Option<PathBuf> {
@@ -361,17 +353,13 @@ impl InitializedValidator {
             } if let ValidatorPubkey::Xmss(public_key) = def.voting_public_key => {
                 let path = voting_keystore_path.clone();
                 let definition = def.signing_definition.clone();
-                let (key, lockfile) = tokio::task::spawn_blocking(move || {
+                let signing_method = tokio::task::spawn_blocking(move || {
                     open_xmss_key(public_key, &path, &definition)
                 })
                 .await
                 .map_err(Error::TokioJoin)??;
 
-                let signing_method = Arc::new(XmssSigningMethod::LocalKeystore {
-                    key: Arc::new(key),
-                    lockfile: Mutex::new(Some(lockfile)),
-                });
-                return Ok(LoadedValidator::Xmss(public_key, signing_method));
+                return Ok(LoadedValidator::Xmss(public_key, Arc::new(signing_method)));
             }
             // Load the keystore, password, decrypt the keypair and create a lockfile for a
             // EIP-2335 keystore on the local filesystem.
@@ -495,7 +483,9 @@ impl InitializedValidator {
                 };
 
                 let voting_public_key = match def.voting_public_key {
-                    ValidatorPubkey::Bls(_) => bls_key(&def.voting_public_key)?,
+                    ValidatorPubkey::Bls(bytes) => bytes
+                        .decompress()
+                        .map_err(|e| Error::InvalidBlsKey(bytes, e))?,
                     ValidatorPubkey::Xmss(voting_public_key) => {
                         let signing_method = Arc::new(XmssSigningMethod::Web3Signer {
                             signing_url,
@@ -1367,7 +1357,7 @@ impl InitializedValidators {
                             .into()
                     };
                     passwords.push(pw);
-                    public_keys.push(bls_key(&def.voting_public_key)?);
+                    public_keys.push(def.voting_public_key);
                 }
                 // Remote signer validators don't interact with the key cache.
                 SigningDefinition::Web3Signer { .. } => (),

@@ -1,5 +1,5 @@
 use account_utils::write_file_via_temporary;
-use bls::{Keypair, PublicKey};
+use bls::Keypair;
 use eth2_keystore::json_keystore::{
     Aes128Ctr, ChecksumModule, Cipher, CipherModule, Crypto, EmptyMap, EmptyString, Kdf, KdfModule,
     Sha256Checksum,
@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use types::ValidatorPubkey;
 
 /// The file name for the serialized `KeyCache` struct.
 pub const CACHE_FILENAME: &str = "validator_key_cache.json";
@@ -187,7 +188,7 @@ impl KeyCache {
     pub fn decrypt(
         &mut self,
         passwords: Vec<PlainText>,
-        public_keys: Vec<PublicKey>,
+        public_keys: Vec<ValidatorPubkey>,
     ) -> Result<&HashMap<Uuid, Keypair>, Error> {
         match self.state {
             State::NotDecrypted => {
@@ -205,7 +206,7 @@ impl KeyCache {
                     if let Some(secret) = key_map.get(uuid) {
                         let key_pair = keypair_from_secret(secret.as_ref())
                             .map_err(Error::UnableToParseKeyPair)?;
-                        if &key_pair.pk != public_key {
+                        if public_key != &key_pair.pk {
                             return Err(Error::PublicKeyMismatch);
                         }
                         self.pairs.insert(*uuid, key_pair);
@@ -336,7 +337,7 @@ mod tests {
         };
 
         new_clone
-            .decrypt(passwords, keypairs.iter().map(|p| p.pk.clone()).collect())
+            .decrypt(passwords, keypairs.iter().map(|p| (&p.pk).into()).collect())
             .unwrap();
 
         let passwords_to_plain = |cache: &KeyCache| -> Vec<Vec<u8>> {

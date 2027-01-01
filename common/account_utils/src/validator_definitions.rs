@@ -6,7 +6,7 @@
 use crate::{default_keystore_password_path, read_password_string, write_file_via_temporary};
 use eth2_keystore::Keystore;
 use regex::Regex;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, File, create_dir_all};
 use std::io;
@@ -133,18 +133,6 @@ impl SigningDefinition {
     }
 }
 
-/// `PublicKeyBytes` can hold an invalid key, which the definitions file must not have.
-fn valid_pubkey<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ValidatorPubkey, D::Error> {
-    let pubkey = ValidatorPubkey::deserialize(deserializer)?;
-    match &pubkey {
-        ValidatorPubkey::Bls(bytes) => bytes
-            .decompress()
-            .map(|_| pubkey)
-            .map_err(|e| serde::de::Error::custom(format!("{e:?}"))),
-        ValidatorPubkey::Xmss(_) => Ok(pubkey),
-    }
-}
-
 /// A validator that may be initialized by this validator client.
 ///
 /// Presently there is only a single variant, however we expect more variants to arise (e.g.,
@@ -152,7 +140,6 @@ fn valid_pubkey<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ValidatorP
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ValidatorDefinition {
     pub enabled: bool,
-    #[serde(deserialize_with = "valid_pubkey")]
     pub voting_public_key: ValidatorPubkey,
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]

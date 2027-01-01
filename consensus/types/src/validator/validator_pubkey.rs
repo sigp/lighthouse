@@ -2,12 +2,13 @@ use std::fmt;
 use std::str::FromStr;
 
 use bls::{PublicKey, PublicKeyBytes};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use xmss::{XMSS_PUBLIC_KEY_BYTES_LEN, XmssPublicKey};
 
 /// The public key of a validator: BLS before Izar, XMSS from Izar. In text, its length tells the
 /// kind.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(untagged)]
 pub enum ValidatorPubkey {
     Bls(PublicKeyBytes),
     Xmss(XmssPublicKey),
@@ -64,14 +65,8 @@ impl FromStr for ValidatorPubkey {
         if s.len() == XMSS_HEX_LEN {
             s.parse().map(Self::Xmss).map_err(|e| format!("{e:?}"))
         } else {
-            s.parse().map(Self::Bls)
+            s.parse::<PublicKey>().map(Self::from)
         }
-    }
-}
-
-impl Serialize for ValidatorPubkey {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
     }
 }
 
