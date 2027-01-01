@@ -2215,10 +2215,13 @@ fn advance_pre_state<T: BeaconChainTypes>(
     target_slot: Slot,
     chain: &BeaconChain<T>,
 ) -> Result<Vec<EpochProcessingSummary<T::EthSpec>>, BlockError> {
+    let distance = target_slot.as_u64().saturating_sub(state.slot().as_u64());
+    if distance == 0 {
+        return Ok(vec![]);
+    }
     let _timer = metrics::start_timer(&metrics::BLOCK_PROCESSING_CATCHUP_STATE);
     let mut summaries = vec![];
 
-    let distance = target_slot.as_u64().saturating_sub(state.slot().as_u64());
     for _ in 0..distance {
         let state_root = if parent_block.slot() == state.slot() {
             // If it happens that `pre_state` has *not* already been advanced forward a single
