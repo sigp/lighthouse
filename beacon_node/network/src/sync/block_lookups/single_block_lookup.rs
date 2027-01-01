@@ -111,6 +111,9 @@ enum DataRequest<E: EthSpec> {
         /// Peers to fetch the data columns from. Pre-Gloas this is the lookup's `peers`; for FULL
         /// Gloas blocks this is the `gloas_child_peers` set proven to hold the columns.
         peers: PeerSet,
+        /// Peers whose presence allows the columns request to start. Pre-Gloas this is `peers`;
+        /// post-Gloas this is the `gloas_payload_peers` set, which includes `peers`.
+        signal_peers: PeerSet,
         state: SingleLookupRequestState<DataColumnSidecarList<E>>,
     },
     NoData,
@@ -135,7 +138,8 @@ enum PayloadRequest<E: EthSpec> {
     WaitingForBlock,
     /// Post-Gloas block: an execution payload envelope must be fetched and processed *if* the block
     /// is FULL. We can't tell FULL from EMPTY from the block alone: only a FULL child of this block
-    /// proves a payload was published, which is signalled by `peers` becoming non-empty.
+    /// or a payload-present PTC vote proves a payload was published, which is signalled by `peers`
+    /// becoming non-empty.
     Request {
         peers: PeerSet,
         state: SingleLookupRequestState<Arc<SignedExecutionPayloadEnvelope<E>>>,
@@ -162,6 +166,10 @@ pub enum PeerType {
     /// `ExecutionBlockHash` as its parent. Such peers can serve this block's payload envelope and
     /// data columns.
     PayloadEnvelope(ExecutionBlockHash),
+    /// The peer forwarded a payload attestation with `payload_present` for this block, whose bid
+    /// `block_hash` is `ExecutionBlockHash`. The vote shows the payload was published, but the peer
+    /// may not hold the envelope or the data columns yet. We ask it for the envelope only.
+    PayloadPresent(ExecutionBlockHash),
 }
 
 impl PeerType {
@@ -202,6 +210,10 @@ pub struct SingleBlockLookup<T: BeaconChainTypes> {
     /// block's payload envelope and data columns.
     #[educe(Debug(method(fmt_peer_map_as_len)))]
     gloas_child_peers: HashMap<ExecutionBlockHash, PeerSet>,
+    /// Post-Gloas only: peers to fetch this block's payload envelope from, keyed by this block's
+    /// bid `block_hash`. The `gloas_child_peers` plus peers that forwarded a payload-present PTC vote.
+    #[educe(Debug(method(fmt_peer_map_as_len)))]
+    gloas_payload_peers: HashMap<ExecutionBlockHash, PeerSet>,
     awaiting_parent: Option<AwaitingParent>,
     created: Instant,
     pub(crate) span: Span,
@@ -221,12 +233,17 @@ impl<T: BeaconChainTypes> SingleBlockLookup<T> {
             id = id,
         );
 
-        let block_peers: PeerSet = Arc::new(RwLock::new(peers.iter().copied().collect()));
+        let new_peer_set = || -> PeerSet { Arc::new(RwLock::new(peers.iter().copied().collect())) };
         let mut gloas_child_peers = HashMap::new();
+        let mut gloas_payload_peers = HashMap::new();
         match peer_type {
             PeerType::Block => {}
             PeerType::PayloadEnvelope(execution_hash) => {
-                gloas_child_peers.insert(*execution_hash, block_peers.clone());
+                gloas_child_peers.insert(*execution_hash, new_peer_set());
+                gloas_payload_peers.insert(*execution_hash, new_peer_set());
+            }
+            PeerType::PayloadPresent(execution_hash) => {
+                gloas_payload_peers.insert(*execution_hash, new_peer_set());
             }
         }
 
@@ -236,8 +253,9 @@ impl<T: BeaconChainTypes> SingleBlockLookup<T> {
             block_request: BlockRequest::new(),
             data_request: DataRequest::WaitingForBlock,
             payload_request: PayloadRequest::WaitingForBlock,
-            peers: block_peers,
+            peers: new_peer_set(),
             gloas_child_peers,
+            gloas_payload_peers,
             awaiting_parent,
             created: Instant::now(),
             span: lookup_span,
@@ -404,9 +422,12 @@ impl<T: BeaconChainTypes> SingleBlockLookup<T> {
                             .custody_context
                             .data_columns_required_for_block(block)
                         {
+                            let slot = block.slot();
+                            let bid_block_hash = block.payload_bid_block_hash().ok();
                             DataRequest::Request {
-                                slot: block.slot(),
-                                peers: self.get_data_peers(block.payload_bid_block_hash().ok()),
+                                slot,
+                                peers: self.get_data_peers(bid_block_hash),
+                                signal_peers: self.get_payload_peers(bid_block_hash),
                                 state: SingleLookupRequestState::new(),
                             }
                         } else {
@@ -416,7 +437,12 @@ impl<T: BeaconChainTypes> SingleBlockLookup<T> {
                         break;
                     }
                 }
-                DataRequest::Request { slot, peers, state } => {
+                DataRequest::Request {
+                    slot,
+                    peers,
+                    signal_peers,
+                    state,
+                } => {
                     // Custody selects/de-prioritizes peers internally in `ActiveCustodyRequest`.
                     state.maybe_start_downloading(|_| {
                         let req_id = cx.next_id();
@@ -429,6 +455,7 @@ impl<T: BeaconChainTypes> SingleBlockLookup<T> {
                             // single lookups consult the DA cache to skip gossip-imported columns
                             false,
                             peers.clone(),
+                            signal_peers,
                         )
                     })?;
                     // Wait for the current block and parent to be imported, data column processing result handle does
@@ -458,7 +485,7 @@ impl<T: BeaconChainTypes> SingleBlockLookup<T> {
                     if let Some(block) = self.block_request.state.peek_downloaded_data() {
                         self.payload_request = if block.fork_name_unchecked().gloas_enabled() {
                             PayloadRequest::Request {
-                                peers: self.get_data_peers(block.payload_bid_block_hash().ok()),
+                                peers: self.get_payload_peers(block.payload_bid_block_hash().ok()),
                                 state: SingleLookupRequestState::new(),
                             }
                         } else {
@@ -509,9 +536,9 @@ impl<T: BeaconChainTypes> SingleBlockLookup<T> {
         Ok(LookupResult::Pending)
     }
 
-    /// Returns the peers that should serve this block's data columns and payload envelope. For FULL
-    /// Gloas blocks these are the peers that claimed to have imported a FULL child of this block
-    /// (keyed by this block's bid `block_hash`). Pre-Gloas blocks carry no bid, so this returns the
+    /// Returns the peers that should serve this block's data columns. For FULL Gloas blocks these
+    /// are the peers that claimed to have imported a FULL child of this block (keyed by this
+    /// block's bid `block_hash`). Pre-Gloas blocks carry no bid, so this returns the
     /// lookup's `peers` unchanged.
     fn get_data_peers(&mut self, bid_block_hash: Option<ExecutionBlockHash>) -> PeerSet {
         if let Some(bid_block_hash) = bid_block_hash {
@@ -519,6 +546,19 @@ impl<T: BeaconChainTypes> SingleBlockLookup<T> {
             // default to `self.peers`: post-Gloas `self.peers` have not claimed to import this
             // block's data nor its payload. This set may remain empty until a FULL child arrives.
             self.gloas_child_peers
+                .entry(bid_block_hash)
+                .or_default()
+                .clone()
+        } else {
+            self.peers.clone()
+        }
+    }
+
+    /// Returns the peers that should serve this block's payload envelope: the `gloas_child_peers`
+    /// plus peers that forwarded a payload-present PTC vote. Pre-Gloas this returns `peers`.
+    fn get_payload_peers(&mut self, bid_block_hash: Option<ExecutionBlockHash>) -> PeerSet {
+        if let Some(bid_block_hash) = bid_block_hash {
+            self.gloas_payload_peers
                 .entry(bid_block_hash)
                 .or_default()
                 .clone()
@@ -701,6 +741,22 @@ impl<T: BeaconChainTypes> SingleBlockLookup<T> {
                     .or_default()
                     .write()
                     .insert(peer_id);
+                added |= self
+                    .gloas_payload_peers
+                    .entry(*execution_hash)
+                    .or_default()
+                    .write()
+                    .insert(peer_id);
+            }
+            PeerType::PayloadPresent(execution_hash) => {
+                // Not added to `gloas_child_peers`: the peer may not hold the data columns, so it
+                // must not be penalized for missing ones.
+                added |= self
+                    .gloas_payload_peers
+                    .entry(*execution_hash)
+                    .or_default()
+                    .write()
+                    .insert(peer_id);
             }
             PeerType::Block => {}
         }
@@ -712,7 +768,11 @@ impl<T: BeaconChainTypes> SingleBlockLookup<T> {
     /// Remove peer from available peers.
     pub fn remove_peer(&mut self, peer_id: &PeerId) {
         self.peers.write().remove(peer_id);
-        for set in self.gloas_child_peers.values() {
+        for set in self
+            .gloas_child_peers
+            .values()
+            .chain(self.gloas_payload_peers.values())
+        {
             set.write().remove(peer_id);
         }
     }
@@ -724,15 +784,15 @@ impl<T: BeaconChainTypes> SingleBlockLookup<T> {
             && let Ok(bid_block_hash) = block.payload_bid_block_hash()
         {
             // Gloas block request complete, the main peer set is irrelevant. Check only the gloas
-            // child peers
-            match self.gloas_child_peers.get(&bid_block_hash) {
+            // payload peers, which include the child peers.
+            match self.gloas_payload_peers.get(&bid_block_hash) {
                 Some(set) => set.read().is_empty(),
                 None => false,
             }
         } else {
             self.peers.read().is_empty()
                 && self
-                    .gloas_child_peers
+                    .gloas_payload_peers
                     .values()
                     .all(|set| set.read().is_empty())
         }

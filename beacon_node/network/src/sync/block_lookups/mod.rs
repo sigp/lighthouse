@@ -22,7 +22,8 @@
 
 use self::parent_chain::{NodeChain, compute_parent_chains};
 pub use self::single_block_lookup::DownloadResult;
-use self::single_block_lookup::{LookupRequestError, PeerType, SingleBlockLookup};
+pub(crate) use self::single_block_lookup::PeerType;
+use self::single_block_lookup::{LookupRequestError, SingleBlockLookup};
 use super::manager::{BlockProcessType, SLOT_IMPORT_TOLERANCE};
 use super::network_context::{RpcResponseError, SyncNetworkContext};
 use crate::metrics;
@@ -223,27 +224,20 @@ impl<T: BeaconChainTypes> BlockLookups<T> {
         self.new_current_lookup(block_root, None, None, peer_source, &PeerType::Block, cx)
     }
 
-    /// Search the payload envelope of a known block. `peer_source` peers claim the payload for
-    /// `bid_block_hash` has been imported (e.g. via an `index == 1` attestation), so they can
-    /// serve this block's payload envelope and data columns.
+    /// Search the payload envelope of a known block. `peer_type` is `PayloadEnvelope` when the
+    /// `peer_source` peers imported the payload (e.g. via an `index == 1` attestation), and
+    /// `PayloadPresent` when they only forwarded a payload-present PTC vote.
     ///
     /// Returns true if the lookup is created or already exists
     #[must_use = "only reference the new lookup if returns true"]
     pub fn search_payload_envelope(
         &mut self,
         block_root: Hash256,
-        bid_block_hash: ExecutionBlockHash,
+        peer_type: &PeerType,
         peer_source: &[PeerId],
         cx: &mut SyncNetworkContext<T>,
     ) -> bool {
-        self.new_current_lookup(
-            block_root,
-            None,
-            None,
-            peer_source,
-            &PeerType::PayloadEnvelope(bid_block_hash),
-            cx,
-        )
+        self.new_current_lookup(block_root, None, None, peer_source, peer_type, cx)
     }
 
     /// A block or blob triggers the search of a parent.

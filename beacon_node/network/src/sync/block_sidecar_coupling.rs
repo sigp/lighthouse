@@ -252,13 +252,15 @@ impl<E: EthSpec> RangeBlockComponentsRequest<E> {
             return Ok(());
         }
 
+        // The peer that provided the blocks is a signal that some peer has the block's data.
+        let block_peers = Arc::new(RwLock::new(HashSet::from([*block_peer])));
         match cx.custody_lookup_request(
             CustodyRequester::RangeSync(id),
             &blocks,
             // ignore_cache: range blocks are historical and won't have gossip-imported columns
             true,
-            // The peer that provided the blocks is a signal that some peer has the block's data.
-            Arc::new(RwLock::new(HashSet::from([*block_peer]))),
+            block_peers.clone(),
+            &block_peers,
         ) {
             Ok(LookupRequestResult::RequestSent(_)) => {
                 *state = DataColumnsRequest::Requesting;

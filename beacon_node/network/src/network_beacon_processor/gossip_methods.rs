@@ -4589,10 +4589,12 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                         .chain
                         .envelope_is_known_to_fork_choice(&data.beacon_block_root)
                 {
-                    self.send_sync_message(SyncMessage::UnknownPayloadEnvelopeFromAttestation(
-                        peer_id,
-                        data.beacon_block_root,
-                    ));
+                    self.send_sync_message(
+                        SyncMessage::UnknownPayloadEnvelopeFromPayloadAttestation(
+                            peer_id,
+                            data.beacon_block_root,
+                        ),
+                    );
                 }
             }
             Err(error) => {

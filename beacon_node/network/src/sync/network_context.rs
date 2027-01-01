@@ -965,17 +965,22 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
     /// same epoch. When `ignore_cache` is true, the DA checker cache is not consulted and all
     /// custody columns are fetched. This is used by range sync where blocks are historical and
     /// won't have gossip-imported columns in the cache.
+    ///
+    /// `lookup_peers` are prioritized and penalized for missing columns. `signal_peers` must be
+    /// non-empty for the request to start; it includes `lookup_peers`.
     pub fn custody_lookup_request(
         &mut self,
         requester: CustodyRequester,
         blocks: &[(Hash256, Slot)],
         ignore_cache: bool,
         lookup_peers: Arc<RwLock<HashSet<PeerId>>>,
+        signal_peers: &Arc<RwLock<HashSet<PeerId>>>,
     ) -> Result<LookupRequestResult<DataColumnSidecarList<T::EthSpec>>, RpcRequestSendError> {
-        // Code below will issue column requests even if `lookup_peers` is empty. This is not okay,
+        // Code below will issue column requests even if `signal_peers` is empty. This is not okay,
         // as we want to have at least one signal that some of our peers has already seen the
-        // block's data.
-        if lookup_peers.read().is_empty() {
+        // block's data. `signal_peers` includes `lookup_peers`, plus peers that must not be
+        // penalized for missing columns.
+        if signal_peers.read().is_empty() {
             return Ok(LookupRequestResult::Pending("no peers"));
         }
 

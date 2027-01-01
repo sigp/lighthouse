@@ -2320,7 +2320,9 @@ async fn payload_present_ptc_vote_triggers_envelope_lookup() {
 
     let mut requested = false;
     while let Ok(message) = rig.sync_rx.try_recv() {
-        if let crate::sync::SyncMessage::UnknownPayloadEnvelopeFromAttestation(_, root) = message {
+        if let crate::sync::SyncMessage::UnknownPayloadEnvelopeFromPayloadAttestation(_, root) =
+            message
+        {
             assert_eq!(root, block_root);
             requested = true;
         }
