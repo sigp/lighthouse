@@ -1,18 +1,23 @@
+mod attestations;
+
+use self::attestations::VoteWorkers;
 use crate::{ProductionValidatorClient, ValidatorStore};
-use beacon_node_fallback::{ApiTopic, BeaconNodeFallback};
+use beacon_node_fallback::BeaconNodeFallback;
 use builder_store::BuilderStore;
 use doppelganger_service::DoppelgangerService;
 use eth_telemetry::orbit::{Duty, DutyOutcome, DutyScheduler};
-use eth2::{
-    BeaconNodeHttpClient,
-    types::{
-        DutiesResponse, GraffitiPolicy, ProduceBlockV4Response, ProposerData, PublishBlockRequest,
-        SignedExecutionPayloadEnvelopeContents, StateId, ValidatorId,
-    },
+use eth2::types::{
+    DutiesResponse, GraffitiPolicy, ProduceBlockV4Response, ProposerData, PublishBlockRequest,
+    SignedExecutionPayloadEnvelopeContents, StateId, ValidatorId,
 };
+use futures::{StreamExt, stream};
 use parking_lot::RwLock;
 use slot_clock::{SlotClock, SystemTimeSlotClock};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 use tracing::{debug, error, info, warn};
 use tree_hash::TreeHash;
 use types::{
@@ -65,6 +70,15 @@ fn validate_proposal<E: EthSpec>(
     }
 }
 
+async fn blocking_sign<V: Send + 'static>(
+    sign: impl FnOnce() -> Result<V, lighthouse_validator_store::Error> + Send + 'static,
+) -> Result<V, String> {
+    tokio::task::spawn_blocking(sign)
+        .await
+        .map_err(|error| format!("Izar signing worker failed: {error}"))?
+        .map_err(|error| format!("{error:?}"))
+}
+
 struct PendingPreference {
     signed: SignedProposerPreferencesIzar,
     published: bool,
@@ -77,6 +91,7 @@ struct IzarService<E: EthSpec> {
     beacon_nodes: Arc<BeaconNodeFallback<SystemTimeSlotClock>>,
     proposer_nodes: ProposerFallback<SystemTimeSlotClock>,
     configured_builders: BuilderStore,
+    vote_workers: VoteWorkers,
     disable_attesting: bool,
     graffiti: Option<Graffiti>,
     graffiti_policy: Option<GraffitiPolicy>,
@@ -84,6 +99,39 @@ struct IzarService<E: EthSpec> {
     scheduled: parking_lot::Mutex<HashMap<(Slot, ValidatorPubkey, u64), Arc<Duty>>>,
     indices: Arc<IndexCache>,
     safety: Option<Arc<DoppelgangerService<ValidatorPubkey>>>,
+}
+
+/// Use the pre-genesis wait for cold cache fills. At genesis the caller drops this future,
+/// so only the bounded number of fills already running can overlap live duties.
+pub async fn prepare_before_genesis<E: EthSpec>(client: &ProductionValidatorClient<E>) {
+    if client.context.eth2_config.spec.izar_fork_epoch != Some(E::genesis_epoch()) {
+        return;
+    }
+    let keys = client.validator_store.izar_voting_pubkeys();
+    if keys.is_empty() {
+        return;
+    }
+    let workers = signing_parallelism();
+    info!(
+        keys = keys.len(),
+        workers, "Preparing Izar signing subtrees before genesis"
+    );
+    stream::iter(keys)
+        .for_each_concurrent(workers, |key| {
+            let store = client.validator_store.clone();
+            async move {
+                if let Err(error) =
+                    blocking_sign(move || store.prepare_izar_signing_subtree(key)).await
+                {
+                    warn!(%key, %error, "Unable to prepare Izar signing subtree");
+                }
+            }
+        })
+        .await;
+}
+
+fn signing_parallelism() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
 }
 
 pub fn start<E: EthSpec>(client: &ProductionValidatorClient<E>) -> Result<(), String> {
@@ -112,6 +160,7 @@ pub fn start<E: EthSpec>(client: &ProductionValidatorClient<E>) -> Result<(), St
         beacon_nodes: client.duties_service.beacon_nodes.clone(),
         proposer_nodes: client.block_service.proposer_fallback(),
         configured_builders: client.configured_builders.clone(),
+        vote_workers: VoteWorkers::new(signing_parallelism()),
         disable_attesting: client.config.disable_attesting,
         graffiti: client.config.graffiti,
         graffiti_policy: client.config.graffiti_policy,
@@ -165,13 +214,13 @@ pub fn start<E: EthSpec>(client: &ProductionValidatorClient<E>) -> Result<(), St
 }
 
 impl<E: EthSpec> IzarService<E> {
-    fn local_keys(&self) -> Result<Vec<ValidatorPubkey>, String> {
+    fn local_keys(&self) -> Result<HashSet<ValidatorPubkey>, String> {
         let keys = self
             .store
             .izar_voting_pubkeys()
             .into_iter()
             .map(ValidatorPubkey::Xmss)
-            .collect::<Vec<_>>();
+            .collect::<HashSet<_>>();
         if let Some(safety) = &self.safety {
             for key in keys.iter().copied().filter(|key| !safety.contains(*key)) {
                 safety.register_new_validator(key, &self.clock, E::slots_per_epoch())?;
@@ -180,7 +229,7 @@ impl<E: EthSpec> IzarService<E> {
         Ok(keys)
     }
 
-    fn can_sign(&self, key: ValidatorPubkey, keys: &[ValidatorPubkey]) -> bool {
+    fn can_sign(&self, key: ValidatorPubkey, keys: &HashSet<ValidatorPubkey>) -> bool {
         keys.contains(&key)
             && self
                 .safety
@@ -188,7 +237,7 @@ impl<E: EthSpec> IzarService<E> {
                 .is_none_or(|safety| safety.can_sign(key))
     }
 
-    async fn run_slot(&self, slot: Slot, keys: &[ValidatorPubkey]) {
+    async fn run_slot(&self, slot: Slot, keys: &HashSet<ValidatorPubkey>) {
         let proposed = self.propose(slot, keys);
         let voted = async {
             let indices = match self.validator_indices(slot, keys).await {
@@ -222,7 +271,7 @@ impl<E: EthSpec> IzarService<E> {
     async fn proposer_duties(
         &self,
         epoch: Epoch,
-        keys: &[ValidatorPubkey],
+        keys: &HashSet<ValidatorPubkey>,
     ) -> Result<DutiesResponse<Vec<ProposerData<ValidatorPubkey>>>, String> {
         let response = self
             .beacon_nodes
@@ -281,7 +330,7 @@ impl<E: EthSpec> IzarService<E> {
         Ok(response)
     }
 
-    async fn publish_preferences(&self, slot: Slot, keys: &[ValidatorPubkey]) {
+    async fn publish_preferences(&self, slot: Slot, keys: &HashSet<ValidatorPubkey>) {
         let Ok(mut pending) = self.preferences.try_lock() else {
             return;
         };
@@ -315,9 +364,12 @@ impl<E: EthSpec> IzarService<E> {
                 let preference = match pending.entry(identity) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
-                        let signed = match self
-                            .store
-                            .sign_izar_proposer_preferences(*pubkey, message)
+                        let store = self.store.clone();
+                        let pubkey = *pubkey;
+                        let signed = match blocking_sign(move || {
+                            store.sign_izar_proposer_preferences(pubkey, message)
+                        })
+                        .await
                         {
                             Ok(signed) => signed,
                             Err(error) => {
@@ -355,11 +407,10 @@ impl<E: EthSpec> IzarService<E> {
     async fn validator_indices(
         &self,
         slot: Slot,
-        keys: &[ValidatorPubkey],
+        keys: &HashSet<ValidatorPubkey>,
     ) -> Result<Vec<u64>, String> {
         // Izar consumes a different validator registry from Heze. Re-resolve these indices from
         // the selected node, including after a branch change in the fork epoch.
-        let keys = keys.to_vec();
         let fork_slot = self
             .spec
             .izar_fork_epoch
@@ -367,45 +418,38 @@ impl<E: EthSpec> IzarService<E> {
             .map(|epoch| epoch.start_slot(E::slots_per_epoch()));
         let indices = self
             .beacon_nodes
-            .first_success(|node| {
-                let keys = keys.clone();
-                async move {
-                    let ids: Vec<_> = keys.iter().copied().map(ValidatorId::from).collect();
-                    let mut response = node
-                        .post_beacon_states_validators(StateId::Head, Some(ids.clone()), None)
+            .first_success(|node| async move {
+                let ids: Vec<_> = keys.iter().copied().map(ValidatorId::from).collect();
+                let mut response = node
+                    .post_beacon_states_validators(StateId::Head, Some(ids.clone()), None)
+                    .await
+                    .map_err(|error| format!("{error:?}"))?;
+                if let Some(fork_slot) = fork_slot
+                    && response.as_ref().is_none_or(|r| r.data.is_empty())
+                {
+                    response = node
+                        .post_beacon_states_validators(StateId::Slot(fork_slot), Some(ids), None)
                         .await
                         .map_err(|error| format!("{error:?}"))?;
-                    if let Some(fork_slot) = fork_slot
-                        && response.as_ref().is_none_or(|r| r.data.is_empty())
-                    {
-                        response = node
-                            .post_beacon_states_validators(
-                                StateId::Slot(fork_slot),
-                                Some(ids),
-                                None,
-                            )
-                            .await
-                            .map_err(|error| format!("{error:?}"))?;
-                    }
-                    let Some(response) = response else {
-                        return Ok::<_, String>(HashMap::new());
-                    };
-                    if response.execution_optimistic == Some(true) {
-                        return Err("validator registry is execution optimistic".into());
-                    }
-                    Ok(response
-                        .data
-                        .into_iter()
-                        .map(|entry| (entry.validator.to_ref().pubkey(), entry.index))
-                        .filter(|(key, _)| keys.contains(key))
-                        .collect::<HashMap<_, _>>())
                 }
+                let Some(response) = response else {
+                    return Ok::<_, String>(HashMap::new());
+                };
+                if response.execution_optimistic == Some(true) {
+                    return Err("validator registry is execution optimistic".into());
+                }
+                Ok(response
+                    .data
+                    .into_iter()
+                    .map(|entry| (entry.validator.to_ref().pubkey(), entry.index))
+                    .filter(|(key, _)| keys.contains(key))
+                    .collect::<HashMap<_, _>>())
             })
             .await
             .map_err(|error| error.to_string())?;
         let safe = indices
             .iter()
-            .filter_map(|(&key, &index)| self.can_sign(key, &keys).then_some(index))
+            .filter_map(|(&key, &index)| self.can_sign(key, keys).then_some(index))
             .collect();
         *self.indices.write() = indices;
         Ok(safe)
@@ -422,7 +466,7 @@ impl<E: EthSpec> IzarService<E> {
         self.clock.now() == Some(slot)
     }
 
-    async fn propose(&self, slot: Slot, keys: &[ValidatorPubkey]) -> Result<(), String> {
+    async fn propose(&self, slot: Slot, keys: &HashSet<ValidatorPubkey>) -> Result<(), String> {
         if slot == self.spec.genesis_slot {
             return Ok(());
         }
@@ -450,27 +494,27 @@ impl<E: EthSpec> IzarService<E> {
         if let Some(duty) = observation {
             duty.start();
         }
-        let proof = self
-            .store
-            .prove_izar_randao(*pubkey, slot)
+        let pubkey = *pubkey;
+        let store = self.store.clone();
+        let proof = blocking_sign(move || store.prove_izar_randao(pubkey, slot))
+            .await
             .inspect_err(|_| {
                 if let Some(duty) = observation {
                     duty.finish(DutyOutcome::Failed("signing"));
                 }
-            })
-            .map_err(|error| format!("{error:?}"))?;
+            })?;
         let preparation = self
             .store
-            .izar_proposer_preferences(*pubkey, duty.validator_index, slot, response.dependent_root)
+            .izar_proposer_preferences(pubkey, duty.validator_index, slot, response.dependent_root)
             .map(|preferences| ProposerPreparationData {
                 validator_index: duty.validator_index,
                 fee_recipient: preferences.fee_recipient,
             });
-        let graffiti = self.store.izar_graffiti(*pubkey).or(self.graffiti);
+        let graffiti = self.store.izar_graffiti(pubkey).or(self.graffiti);
         let graffiti_policy = self.graffiti_policy;
         let (builder_config, direct_builders) = self
             .configured_builders
-            .p2p_builder_config(duty.pubkey, self.store.izar_builder_boost_factor(*pubkey));
+            .p2p_builder_config(duty.pubkey, self.store.izar_builder_boost_factor(pubkey));
         // The builder API requires a BLS signature from the proposer named in the request path.
         // An Izar duty identifies an XMSS proposer and has no compatible request auth format.
         if direct_builders > 0 {
@@ -539,15 +583,14 @@ impl<E: EthSpec> IzarService<E> {
                 )),
             ),
         };
-        let signed = self
-            .store
-            .sign_izar_proposal(*pubkey, block, slot)
+        let store = self.store.clone();
+        let signed = blocking_sign(move || store.sign_izar_proposal(pubkey, block, slot))
+            .await
             .inspect_err(|_| {
                 if let Some(duty) = observation {
                     duty.finish(DutyOutcome::Failed("signing"));
                 }
-            })
-            .map_err(|error| format!("{error:?}"))?;
+            })?;
         if let Some(duty) = observation {
             duty.signed_output_produced();
             if let Some((envelope, _, _)) = &envelope {
@@ -581,10 +624,9 @@ impl<E: EthSpec> IzarService<E> {
         }
 
         if let Some((envelope, kzg_proofs, blobs)) = envelope {
-            let signed_execution_payload_envelope = self
-                .store
-                .sign_izar_payload_envelope(*pubkey, envelope)
-                .map_err(|error| format!("{error:?}"))?;
+            let store = self.store.clone();
+            let signed_execution_payload_envelope =
+                blocking_sign(move || store.sign_izar_payload_envelope(pubkey, envelope)).await?;
             let contents = Arc::new(SignedExecutionPayloadEnvelopeContents {
                 signed_execution_payload_envelope,
                 kzg_proofs,
@@ -606,162 +648,6 @@ impl<E: EthSpec> IzarService<E> {
                 .map_err(|error| error.to_string())?;
         }
         info!(%slot, "Published Izar block");
-        Ok(())
-    }
-
-    async fn attest(
-        &self,
-        slot: Slot,
-        keys: &[ValidatorPubkey],
-        indices: &[u64],
-    ) -> Result<(), String> {
-        if !self
-            .wait_for_slot_offset(slot, self.spec.get_attestation_due::<E>(slot))
-            .await
-        {
-            return Ok(());
-        }
-        let epoch = slot.epoch(E::slots_per_epoch());
-        let (node, response) = self
-            .beacon_nodes
-            .first_success(|node| async move {
-                let response = node
-                    .post_validator_duties_attester_by_fork(epoch, indices)
-                    .await
-                    .map_err(|error| format!("{error:?}"))?;
-                if response.execution_optimistic == Some(true) {
-                    return Err("attester duties are execution optimistic".into());
-                }
-                Ok::<_, String>((node, response))
-            })
-            .await
-            .map_err(|error| error.to_string())?;
-        let mut singles = Vec::new();
-        let mut data_by_committee = HashMap::<_, types::AttestationData>::new();
-        for duty in response.data.into_iter().filter(|duty| duty.slot == slot) {
-            let Some(pubkey) = duty
-                .pubkey
-                .as_xmss()
-                .filter(|_| self.can_sign(duty.pubkey, keys))
-            else {
-                continue;
-            };
-            let data = match data_by_committee.get(&duty.committee_index) {
-                Some(data) => data.clone(),
-                None => {
-                    let data = node
-                        .get_validator_attestation_data_ssz(slot, duty.committee_index)
-                        .await
-                        .map_err(|error| format!("{error:?}"))?;
-                    if !duty.match_attestation_data::<E>(&data, &self.spec) {
-                        return Err("received attestation data for the wrong slot".into());
-                    }
-                    data_by_committee.insert(duty.committee_index, data.clone());
-                    data
-                }
-            };
-            match self.store.sign_izar_attestation(
-                *pubkey,
-                duty.validator_index,
-                duty.committee_index,
-                data,
-            ) {
-                Ok(single) => singles.push(single),
-                Err(error) => {
-                    error!(%slot, index = duty.validator_index, ?error, "Unable to sign Izar attestation")
-                }
-            }
-        }
-        if !singles.is_empty() {
-            let signed = singles.as_slice();
-            self.beacon_nodes
-                .request(ApiTopic::Attestations, |node| async move {
-                    node.post_beacon_pool_attestations_v2_izar(signed).await
-                })
-                .await
-                .map_err(|error| error.to_string())?;
-            info!(%slot, count = singles.len(), "Published Izar attestations");
-        }
-        Ok(())
-    }
-
-    async fn attest_payload(
-        &self,
-        slot: Slot,
-        keys: &[ValidatorPubkey],
-        indices: &[u64],
-    ) -> Result<(), String> {
-        if !self
-            .wait_for_slot_offset(slot, self.spec.get_payload_attestation_due())
-            .await
-        {
-            return Ok(());
-        }
-        let epoch = slot.epoch(E::slots_per_epoch());
-        let (node, response) = self
-            .beacon_nodes
-            .first_success(|node: BeaconNodeHttpClient| async move {
-                let response = node
-                    .post_validator_duties_ptc_by_fork(epoch, indices)
-                    .await
-                    .map_err(|error| format!("{error:?}"))?;
-                if response.execution_optimistic == Some(true) {
-                    return Err("PTC duties are execution optimistic".into());
-                }
-                Ok::<_, String>((node, response))
-            })
-            .await
-            .map_err(|error| error.to_string())?;
-        let mut duties = response
-            .data
-            .into_iter()
-            .filter(|duty| duty.slot == slot)
-            .peekable();
-        if duties.peek().is_none() {
-            return Ok(());
-        }
-        let Some(datum) = node
-            .get_validator_payload_attestation_data(slot)
-            .await
-            .map_err(|error| format!("{error:?}"))?
-        else {
-            return Ok(());
-        };
-        let data = datum.into_data();
-        if data.slot != slot || self.clock.now() != Some(slot) {
-            return Err("received payload attestation data for the wrong slot".into());
-        }
-        let mut messages = Vec::new();
-        for duty in duties {
-            let Some(pubkey) = duty
-                .pubkey
-                .as_xmss()
-                .filter(|_| self.can_sign(duty.pubkey, keys))
-            else {
-                continue;
-            };
-            match self.store.sign_izar_payload_attestation(
-                *pubkey,
-                duty.validator_index,
-                data.clone(),
-            ) {
-                Ok(message) => messages.push(message),
-                Err(error) => {
-                    error!(%slot, index = duty.validator_index, ?error, "Unable to sign Izar payload attestation")
-                }
-            }
-        }
-        if !messages.is_empty() {
-            let signed = messages.as_slice();
-            self.beacon_nodes
-                .first_success(|node| async move {
-                    node.post_beacon_pool_payload_attestations_izar(signed)
-                        .await
-                })
-                .await
-                .map_err(|error| error.to_string())?;
-            info!(%slot, count = messages.len(), "Published Izar payload attestations");
-        }
         Ok(())
     }
 }

@@ -21,6 +21,7 @@ environment = { workspace = true }
 eth2 = { workspace = true }
 eth_telemetry = { workspace = true }
 fdlimit = "0.3.0"
+futures = { workspace = true }
 graffiti_file = { workspace = true }
 hyper = { workspace = true }
 initialized_validators = { workspace = true }
@@ -43,3 +44,8 @@ validator_http_metrics = { workspace = true }
 validator_metrics = { workspace = true }
 validator_services = { workspace = true }
 validator_store = { workspace = true }
+
+[dev-dependencies]
+ethereum_ssz = { workspace = true }
+mockito = { workspace = true }
+serde_json = { workspace = true }

@@ -520,6 +520,11 @@ impl<T: SlotClock> BeaconNodeFallback<T> {
             .map(|sender| sender.subscribe())
     }
 
+    /// A verified head that arrived while the validator client was resolving this slot's duties.
+    pub async fn cached_head_at_slot(&self, slot: Slot) -> Option<HeadEvent> {
+        self.beacon_head_cache.as_ref()?.head_at_slot(slot).await
+    }
+
     /// This is the payload monitor channel that streams events from all the beacon nodes that the
     /// validator client is connected to in the `BeaconNodeFallback`.
     pub fn set_payload_available_send(

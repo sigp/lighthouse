@@ -61,6 +61,21 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         Ok(())
     }
 
+    /// Warm the local key at its persisted next leaf. Release the database before computing any nodes.
+    pub fn prepare_izar_signing_subtree(&self, pubkey: XmssPublicKey) -> Result<(), Error> {
+        let method = self.izar_signing_method(&pubkey)?;
+        if let XmssSigningMethod::LocalKeystore { key, .. } = method.as_ref() {
+            let db = &self.slashing_protection;
+            let next = db
+                .with_transaction(|txn| db.get_xmss_leaf_counter_in_txn(txn, &pubkey))
+                .map_err(Error::Slashable)?;
+            if let Ok(leaf) = u32::try_from(next) {
+                key.prepare_signing_subtree(leaf);
+            }
+        }
+        Ok(())
+    }
+
     fn izar_signing_method(&self, pubkey: &XmssPublicKey) -> Result<Arc<XmssSigningMethod>, Error> {
         self.validators
             .read()
@@ -399,6 +414,7 @@ mod tests {
                 root: Hash256::repeat_byte(2),
             },
         };
+        store.prepare_izar_signing_subtree(pubkey).unwrap();
         let single = store
             .sign_izar_attestation(pubkey, 0, 0, data.clone())
             .unwrap();

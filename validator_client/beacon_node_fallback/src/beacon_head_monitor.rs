@@ -104,6 +104,20 @@ impl BeaconHeadCache {
         self.cache.read().await.get(&beacon_node_index).cloned()
     }
 
+    pub(crate) async fn head_at_slot(&self, slot: types::Slot) -> Option<HeadEvent> {
+        self.cache
+            .read()
+            .await
+            .iter()
+            .filter(|(_, head)| head.slot == slot && !head.execution_optimistic)
+            .min_by_key(|(index, _)| **index)
+            .map(|(&beacon_node_index, head)| HeadEvent {
+                beacon_node_index,
+                slot,
+                beacon_block_root: head.block,
+            })
+    }
+
     /// Stores or updates the head event for a specific beacon node.
     /// Replaces any previously cached head for the given node.
     pub async fn insert(&self, beacon_node_index: usize, head: SseHead) {
@@ -339,6 +353,22 @@ mod tests {
             current_duty_dependent_root: Hash256::from_low_u64_be(block_root as u64),
             execution_optimistic: false,
         }
+    }
+
+    #[tokio::test]
+    async fn cached_early_trigger_requires_a_verified_head_in_the_requested_slot() {
+        let cache = BeaconHeadCache::new();
+        let slot = types::Slot::new(4);
+        let mut optimistic = create_sse_head(4, 1);
+        optimistic.execution_optimistic = true;
+        cache.insert(0, optimistic).await;
+        cache.insert(1, create_sse_head(3, 2)).await;
+        assert!(cache.head_at_slot(slot).await.is_none());
+        let verified = create_sse_head(4, 3);
+        cache.insert(2, verified.clone()).await;
+        let head = cache.head_at_slot(slot).await.unwrap();
+        assert_eq!(head.beacon_node_index, 2);
+        assert_eq!(head.beacon_block_root, verified.block);
     }
 
     #[tokio::test]

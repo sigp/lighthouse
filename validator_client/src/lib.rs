@@ -725,7 +725,12 @@ impl<E: EthSpec> ProductionValidatorClient<E> {
         tokio::select! {
             biased;
             result = wait_for_genesis(self.genesis_time) => result?,
-            () = self.publish_preparations_before_genesis() => (),
+            _ = async {
+                tokio::join!(
+                    self.publish_preparations_before_genesis(),
+                    izar_service::prepare_before_genesis(self),
+                )
+            } => (),
         };
 
         duties_service::start_update_service(self.duties_service.clone(), block_service_tx);
