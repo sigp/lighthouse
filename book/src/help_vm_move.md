@@ -15,7 +15,8 @@ Options:
           and payload from the local execution node.
       --builder-proposals <builder-proposals>
           When provided, all created validators will attempt to create blocks
-          via builder rather than the local EL. [possible values: true, false]
+          via builder rather than the local EL. Has no effect post Gloas.
+          [possible values: true, false]
       --count <VALIDATOR_COUNT>
           The number of validators to move.
   -d, --datadir <DIR>

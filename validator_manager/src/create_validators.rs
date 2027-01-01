@@ -168,7 +168,7 @@ pub fn cli_app() -> Command {
                 .long(BUILDER_PROPOSALS_FLAG)
                 .help(
                     "When provided, all created validators will attempt to create \
-                    blocks via builder rather than the local EL.",
+                    blocks via builder rather than the local EL. Has no effect post Gloas.",
                 )
                 .required(false)
                 .value_parser(["true", "false"])

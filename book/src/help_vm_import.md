@@ -15,7 +15,8 @@ Options:
           node.
       --builder-proposals <builder-proposals>
           When provided, the imported validator will attempt to create blocks
-          via builder rather than the local EL. [possible values: true, false]
+          via builder rather than the local EL. Has no effect post Gloas.
+          [possible values: true, false]
   -d, --datadir <DIR>
           Used to specify a custom root data directory for lighthouse keys and
           databases. Defaults to $HOME/.lighthouse/{network} where network is

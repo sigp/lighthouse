@@ -55,6 +55,41 @@ defaults to `0`. CLI builders use the URL hostname as `auth_data` with no pinned
   `builder_definitions.yml` or the keymanager API for custom `auth_data`, pinned `builder_pubkeys`,
   or per-builder overrides.
 
+## MEV-Boost
+
+Post Gloas, the beacon node ignores `--builder`. To keep using mev-boost, add it to the validator
+client as a direct builder. This requires mev-boost v1.13 or later.
+
+mev-boost picks the relay from `auth_data`. Add one entry per relay, with `url` set to mev-boost
+and `auth_data` set to the relay hostname, hex-encoded:
+
+```yaml
+builders:
+  - enabled: true
+    url: "http://localhost:18550"
+    max_execution_payment: 0
+    auth_data: "0x72656c61792d612e6578616d706c652e636f6d"   # relay-a.example.com
+  - enabled: true
+    url: "http://localhost:18550"
+    max_execution_payment: 0
+    auth_data: "0x72656c61792d622e6578616d706c652e636f6d"   # relay-b.example.com
+```
+
+To hex-encode a hostname:
+
+```sh
+echo "0x$(printf relay-a.example.com | xxd -p -c 256)"
+```
+
+Always set `auth_data`. Without it, Lighthouse sends the hostname of `url` (`localhost`), and
+mev-boost cannot pick a relay. `--builder-urls` cannot set `auth_data`, so use
+`builder_definitions.yml` or the keymanager API.
+
+Keep your current mev-boost setup until the fork. `--builder` applies only before Gloas, and
+`builder_definitions.yml` applies only after, so you can configure both now.
+
+mev-boost is optional. You can also connect to builders directly, or use only bids over p2p.
+
 ## Example
 
 ```yaml

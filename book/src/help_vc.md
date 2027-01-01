@@ -40,7 +40,8 @@ Options:
           Bids below this value rank last.
       --builder-registration-timestamp-override <UNIX-TIMESTAMP>
           This flag takes a unix timestamp value that will be used to override
-          the timestamp used in the builder api registration.
+          the timestamp used in the builder api registration. Has no effect post
+          Gloas.
       --builder-urls <NETWORK_ADDRESSES>
           Comma-separated HTTP(S) URLs of ePBS builders. From Gloas, used as the
           global builder list when builder_definitions.yml contains no builders.
@@ -164,7 +165,7 @@ Options:
       --validator-registration-batch-size <INTEGER>
           Defines the number of validators per validator/register_validator
           request sent to the BN. This value can be reduced to avoid timeouts
-          from builders. [default: 500]
+          from builders. Has no effect post Gloas. [default: 500]
       --validators-dir <VALIDATORS_DIR>
           The directory which contains the validator keystores, deposit data for
           each validator along with the common slashing protection database and
@@ -196,7 +197,8 @@ Flags:
       --builder-proposals
           If this flag is set, Lighthouse will query the Beacon Node for only
           block headers during proposals and will sign over headers. Useful for
-          outsourcing execution payload construction during proposals.
+          outsourcing execution payload construction during proposals. Has no
+          effect post Gloas.
       --disable-attesting
           Disable the performance of attestation duties (and sync committee
           duties). This flag should only be used in emergencies to prioritise

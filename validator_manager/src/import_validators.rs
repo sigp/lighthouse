@@ -127,7 +127,7 @@ pub fn cli_app() -> Command {
             Arg::new(BUILDER_PROPOSALS)
                 .long(BUILDER_PROPOSALS)
                 .help("When provided, the imported validator will attempt to create \
-                blocks via builder rather than the local EL.",)
+                blocks via builder rather than the local EL. Has no effect post Gloas.",)
                 .value_parser(["true","false"])
                 .action(ArgAction::Set)
                 .display_order(0),
