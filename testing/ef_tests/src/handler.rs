@@ -45,8 +45,8 @@ pub trait Handler {
 
     fn run(&self) {
         for fork_name in ForkName::list_all() {
-            // TODO(heze): remove this skip once the Heze and Izar features are implemented.
-            if fork_name == ForkName::Heze || fork_name == ForkName::Izar {
+            // TODO(izar): remove this skip once the Izar features are implemented.
+            if fork_name == ForkName::Izar {
                 continue;
             }
             if !self.disabled_forks().contains(&fork_name) && self.is_enabled_for_fork(fork_name) {
@@ -351,6 +351,10 @@ impl<T, E> SszStaticHandler<T, E> {
 
     pub fn pre_electra() -> Self {
         Self::for_forks(ForkName::list_all()[0..5].to_vec())
+    }
+
+    pub fn pre_heze() -> Self {
+        Self::for_forks(ForkName::list_all()[0..8].to_vec())
     }
 
     pub fn pre_capella() -> Self {
@@ -845,7 +849,7 @@ impl<E: EthSpec + TypeName> Handler for ForkChoiceComplianceHandler<E> {
     }
 
     fn is_enabled_for_fork(&self, fork_name: ForkName) -> bool {
-        cfg!(feature = "fake_crypto") && fork_name.fulu_enabled()
+        cfg!(feature = "fake_crypto") && matches!(fork_name, ForkName::Fulu | ForkName::Gloas)
     }
 
     fn disabled_forks(&self) -> Vec<ForkName> {
@@ -1153,15 +1157,15 @@ impl<E> GossipValidationHandler<E> {
         Self::for_forks(handler_name, vec![ForkName::latest_stable()])
     }
 
-    pub fn latest_stable_and_gloas(handler_name: &'static str) -> Self {
+    pub fn latest_stable_through_heze(handler_name: &'static str) -> Self {
         Self::for_forks(
             handler_name,
-            vec![ForkName::latest_stable(), ForkName::Gloas],
+            vec![ForkName::latest_stable(), ForkName::Gloas, ForkName::Heze],
         )
     }
 
-    pub fn gloas_only(handler_name: &'static str) -> Self {
-        Self::for_forks(handler_name, vec![ForkName::Gloas])
+    pub fn gloas_and_heze(handler_name: &'static str) -> Self {
+        Self::for_forks(handler_name, vec![ForkName::Gloas, ForkName::Heze])
     }
 }
 

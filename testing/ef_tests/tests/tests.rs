@@ -278,11 +278,18 @@ mod ssz_static {
     ssz_static_test!(beacon_block_header, BeaconBlockHeader);
     ssz_static_test!(beacon_state, SszStaticTHCHandler, BeaconState<_>);
     ssz_static_test!(checkpoint, Checkpoint);
-    ssz_static_test!(deposit, Deposit);
+    // `Deposit` and `Eth1Data` were removed in Heze (EIP-8015).
+    #[test]
+    fn deposit() {
+        SszStaticHandler::<Deposit, Spec>::pre_heze().run();
+    }
     ssz_static_test!(deposit_data, DepositData);
     ssz_static_test!(deposit_message, DepositMessage);
     // NOTE: Eth1Block intentionally omitted, see: https://github.com/sigp/lighthouse/issues/1835
-    ssz_static_test!(eth1_data, Eth1Data);
+    #[test]
+    fn eth1_data() {
+        SszStaticHandler::<Eth1Data, Spec>::pre_heze().run();
+    }
     ssz_static_test!(fork, Fork);
     ssz_static_test!(fork_data, ForkData);
     // `HistoricalBatch` was removed in Capella, so test vectors only exist for Base,
@@ -623,16 +630,13 @@ mod ssz_static {
     #[test]
     fn execution_payload_envelope() {
         SszStaticHandler::<ExecutionPayloadEnvelopeGloas<Spec>, Spec>::gloas_only().run();
-        // `run` skips Heze for now.
-        SszStaticHandler::<ExecutionPayloadEnvelopeHeze<Spec>, Spec>::heze_only()
-            .run_for_fork(ForkName::Heze);
+        SszStaticHandler::<ExecutionPayloadEnvelopeHeze<Spec>, Spec>::heze_only().run();
     }
 
     #[test]
     fn signed_execution_payload_envelope() {
         SszStaticHandler::<SignedExecutionPayloadEnvelopeGloas<Spec>, Spec>::gloas_only().run();
-        SszStaticHandler::<SignedExecutionPayloadEnvelopeHeze<Spec>, Spec>::heze_only()
-            .run_for_fork(ForkName::Heze);
+        SszStaticHandler::<SignedExecutionPayloadEnvelopeHeze<Spec>, Spec>::heze_only().run();
     }
 
     #[test]
@@ -1181,34 +1185,37 @@ fn gossip_attester_slashing() {
 
 #[test]
 fn gossip_voluntary_exit() {
-    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_voluntary_exit").run();
+    GossipValidationHandler::<Spec>::latest_stable_through_heze("gossip_voluntary_exit").run();
 }
 
 #[test]
 fn gossip_beacon_attestation() {
-    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_beacon_attestation").run();
+    GossipValidationHandler::<Spec>::latest_stable_through_heze("gossip_beacon_attestation").run();
 }
 
 #[test]
 fn gossip_beacon_aggregate_and_proof() {
-    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_beacon_aggregate_and_proof")
-        .run();
+    GossipValidationHandler::<Spec>::latest_stable_through_heze(
+        "gossip_beacon_aggregate_and_proof",
+    )
+    .run();
 }
 
 #[test]
 fn gossip_bls_to_execution_change() {
-    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_bls_to_execution_change")
+    GossipValidationHandler::<Spec>::latest_stable_through_heze("gossip_bls_to_execution_change")
         .run();
 }
 
 #[test]
 fn gossip_sync_committee_message() {
-    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_sync_committee_message").run();
+    GossipValidationHandler::<Spec>::latest_stable_through_heze("gossip_sync_committee_message")
+        .run();
 }
 
 #[test]
 fn gossip_sync_committee_contribution_and_proof() {
-    GossipValidationHandler::<Spec>::latest_stable_and_gloas(
+    GossipValidationHandler::<Spec>::latest_stable_through_heze(
         "gossip_sync_committee_contribution_and_proof",
     )
     .run();
@@ -1216,31 +1223,33 @@ fn gossip_sync_committee_contribution_and_proof() {
 
 #[test]
 fn gossip_data_column_sidecar() {
-    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_data_column_sidecar").run();
+    GossipValidationHandler::<Spec>::latest_stable_through_heze("gossip_data_column_sidecar").run();
 }
 
 #[test]
 fn gossip_partial_data_column_sidecar() {
-    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_partial_data_column_sidecar")
-        .run();
+    GossipValidationHandler::<Spec>::latest_stable_through_heze(
+        "gossip_partial_data_column_sidecar",
+    )
+    .run();
 }
 
 #[test]
 fn gossip_execution_payload_bid() {
-    GossipValidationHandler::<Spec>::gloas_only("gossip_execution_payload_bid").run();
+    GossipValidationHandler::<Spec>::gloas_and_heze("gossip_execution_payload_bid").run();
 }
 
 #[test]
 fn gossip_execution_payload_envelope() {
-    GossipValidationHandler::<Spec>::gloas_only("gossip_execution_payload_envelope").run();
+    GossipValidationHandler::<Spec>::gloas_and_heze("gossip_execution_payload_envelope").run();
 }
 
 #[test]
 fn gossip_payload_attestation_message() {
-    GossipValidationHandler::<Spec>::gloas_only("gossip_payload_attestation_message").run();
+    GossipValidationHandler::<Spec>::gloas_and_heze("gossip_payload_attestation_message").run();
 }
 
 #[test]
 fn gossip_proposer_preferences() {
-    GossipValidationHandler::<Spec>::gloas_only("gossip_proposer_preferences").run();
+    GossipValidationHandler::<Spec>::gloas_and_heze("gossip_proposer_preferences").run();
 }
