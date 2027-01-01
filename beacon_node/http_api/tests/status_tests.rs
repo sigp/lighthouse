@@ -239,6 +239,56 @@ async fn node_health_el_online_and_not_synced() {
     }
 }
 
+/// Check that `node health` uses the `syncing_status` query parameter while not synced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_health_syncing_status() {
+    if fork_name_from_env().is_some_and(|f| f.gloas_enabled()) {
+        return;
+    }
+
+    let num_blocks = E::slots_per_epoch() / 2;
+    let num_validators = E::slots_per_epoch();
+    let tester = post_merge_tester(num_blocks, num_validators).await;
+    let harness = &tester.harness;
+    let mock_el = harness.mock_execution_layer.as_ref().unwrap();
+
+    // EL not synced
+    harness.advance_slot();
+    mock_el.server.all_payloads_syncing(true);
+    harness
+        .extend_chain(
+            1,
+            BlockStrategy::OnCanonicalHead,
+            AttestationStrategy::AllValidators,
+        )
+        .await;
+
+    let health_status = |query: &'static str| {
+        let url = tester
+            .client
+            .server()
+            .expose_full()
+            .join(&format!("eth/v1/node/health{query}"))
+            .unwrap();
+        async move { reqwest::get(url).await.unwrap().status() }
+    };
+
+    assert_eq!(health_status("").await, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(health_status("?syncing_status=200").await, StatusCode::OK);
+    assert_eq!(
+        health_status("?syncing_status=503").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        health_status("?syncing_status=600").await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        health_status("?syncing_status=abc").await,
+        StatusCode::BAD_REQUEST
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_execution_layer_with_a_proof_engine_is_not_offline() {
     let tester = proof_engine_tester().await;
