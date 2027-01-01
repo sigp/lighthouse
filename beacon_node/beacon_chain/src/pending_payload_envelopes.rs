@@ -44,7 +44,8 @@ impl<E: EthSpec> PendingPayloadEnvelopes<E> {
 
     /// Insert a pending envelope into the cache, keyed by the beacon block root it commits to.
     pub fn insert(&mut self, data: PendingEnvelopeData<E>) {
-        self.envelopes.insert(data.envelope.beacon_block_root, data);
+        self.envelopes
+            .insert(data.envelope.beacon_block_root(), data);
     }
 
     /// Get a pending envelope by the beacon block root it commits to.
@@ -108,13 +109,15 @@ impl<E: EthSpec> PendingPayloadEnvelopes<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use types::{ExecutionPayloadGloas, ExecutionRequestsGloas, Hash256, Spec};
+    use types::{
+        ExecutionPayloadEnvelopeGloas, ExecutionPayloadGloas, ExecutionRequestsGloas, Hash256, Spec,
+    };
 
     type E = Spec;
 
     fn make_envelope(slot: Slot, beacon_block_root: Hash256) -> PendingEnvelopeData<E> {
         PendingEnvelopeData {
-            envelope: Arc::new(ExecutionPayloadEnvelope {
+            envelope: Arc::new(From::from(ExecutionPayloadEnvelopeGloas {
                 payload: ExecutionPayloadGloas {
                     slot_number: slot,
                     ..ExecutionPayloadGloas::default()
@@ -123,7 +126,7 @@ mod tests {
                 builder_index: 0,
                 beacon_block_root,
                 parent_beacon_block_root: Hash256::ZERO,
-            }),
+            })),
             blobs_and_proofs: None,
         }
     }

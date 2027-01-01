@@ -25,11 +25,12 @@ use crate::{
     execution::{
         AbstractExecPayload, BlindedPayload, BlindedPayloadBellatrix, BlindedPayloadCapella,
         BlindedPayloadDeneb, BlindedPayloadElectra, BlindedPayloadFulu, Eth1Data, ExecutionPayload,
-        ExecutionPayloadBellatrix, ExecutionPayloadCapella, ExecutionPayloadDeneb,
-        ExecutionPayloadElectra, ExecutionPayloadFulu, ExecutionPayloadGloas,
-        ExecutionRequestsElectra, ExecutionRequestsGloas, FullPayload, FullPayloadBellatrix,
-        FullPayloadCapella, FullPayloadDeneb, FullPayloadElectra, FullPayloadFulu,
-        SignedBlsToExecutionChange,
+        ExecutionPayloadBellatrix, ExecutionPayloadBid, ExecutionPayloadCapella,
+        ExecutionPayloadDeneb, ExecutionPayloadElectra, ExecutionPayloadFulu,
+        ExecutionPayloadGloas, ExecutionRequestsElectra, ExecutionRequestsGloas,
+        ExecutionRequestsHeze, ExecutionRequestsIzar, ExecutionRequestsRef, FullPayload,
+        FullPayloadBellatrix, FullPayloadCapella, FullPayloadDeneb, FullPayloadElectra,
+        FullPayloadFulu, SignedBlsToExecutionChange,
     },
     exit::SignedVoluntaryExit,
     fork::{ForkName, map_fork_name},
@@ -61,6 +62,9 @@ pub const BLOB_KZG_COMMITMENTS_INDEX: usize = 11;
 ///
 /// Must match the `active_fields` attribute on the struct.
 pub const BEACON_BLOCK_BODY_ACTIVE_FIELDS: [bool; 13] = [true; 13];
+pub const BEACON_BLOCK_BODY_ACTIVE_FIELDS_HEZE: [bool; 13] = [
+    true, false, true, true, true, true, false, true, true, true, true, true, true,
+];
 
 /// The body of a `BeaconChain` block, containing operations.
 ///
@@ -109,14 +113,14 @@ pub const BEACON_BLOCK_BODY_ACTIVE_FIELDS: [bool; 13] = [true; 13];
             metastruct(mappings(beacon_block_body_heze_fields(groups(fields)))),
             tree_hash(
                 struct_behaviour = "progressive_container",
-                active_fields(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+                active_fields(1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1)
             )
         ),
         Izar(
             metastruct(mappings(beacon_block_body_izar_fields(groups(fields)))),
             tree_hash(
                 struct_behaviour = "progressive_container",
-                active_fields(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+                active_fields(1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1)
             )
         ),
     ),
@@ -141,6 +145,10 @@ pub const BEACON_BLOCK_BODY_ACTIVE_FIELDS: [bool; 13] = [true; 13];
 #[tree_hash(enum_behaviour = "transparent")]
 pub struct BeaconBlockBody<E: EthSpec, Payload: AbstractExecPayload<E> = FullPayload<E>> {
     pub randao_reveal: Signature,
+    #[superstruct(
+        only(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas),
+        partial_getter()
+    )]
     pub eth1_data: Eth1Data,
     pub graffiti: Graffiti,
     #[superstruct(
@@ -187,10 +195,9 @@ pub struct BeaconBlockBody<E: EthSpec, Payload: AbstractExecPayload<E> = FullPay
     /// [Modified in Gloas] Legacy deposits are no longer processed, and `process_operations`
     /// asserts `len(body.deposits) == 0`. The `U0` limit enforces this in the type, so the list
     /// is always empty.
-    #[superstruct(
-        only(Gloas, Heze, Izar),
-        partial_getter(rename = "deposits_progressive")
-    )]
+    ///
+    /// [Modified in Heze:EIP8015] Removed.
+    #[superstruct(only(Gloas), partial_getter(rename = "deposits_progressive"))]
     pub deposits: ProgressiveVariableList<Deposit, U0>,
     #[superstruct(
         only(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu),
@@ -246,8 +253,8 @@ pub struct BeaconBlockBody<E: EthSpec, Payload: AbstractExecPayload<E> = FullPay
     #[superstruct(only(Gloas, Heze, Izar))]
     pub payload_attestations:
         ProgressiveVariableList<PayloadAttestation<E>, E::MaxPayloadAttestations>,
-    #[superstruct(only(Gloas, Heze, Izar))]
-    pub parent_execution_requests: ExecutionRequestsGloas<E>,
+    #[superstruct(flatten(Gloas, Heze, Izar))]
+    pub parent_execution_requests: ExecutionRequests<E>,
     #[superstruct(only(Base, Altair, Gloas, Heze, Izar))]
     #[metastruct(exclude_from(fields))]
     #[ssz(skip_serializing, skip_deserializing)]
@@ -301,6 +308,23 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRef<'a, E, 
             Self::Gloas(_) => Err(BeaconStateError::IncorrectStateVariant),
             Self::Heze(_) => Err(BeaconStateError::IncorrectStateVariant),
             Self::Izar(_) => Err(BeaconStateError::IncorrectStateVariant),
+        }
+    }
+
+    pub fn parent_execution_requests(
+        &self,
+    ) -> Result<ExecutionRequestsRef<'a, E>, BeaconStateError> {
+        match self {
+            Self::Base(_)
+            | Self::Altair(_)
+            | Self::Bellatrix(_)
+            | Self::Capella(_)
+            | Self::Deneb(_)
+            | Self::Electra(_)
+            | Self::Fulu(_) => Err(BeaconStateError::IncorrectStateVariant),
+            Self::Gloas(body) => Ok(ExecutionRequestsRef::Gloas(&body.parent_execution_requests)),
+            Self::Heze(body) => Ok(ExecutionRequestsRef::Heze(&body.parent_execution_requests)),
+            Self::Izar(body) => Ok(ExecutionRequestsRef::Izar(&body.parent_execution_requests)),
         }
     }
 
@@ -409,6 +433,11 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRef<'a, E, 
         Ok(FixedVector::new(proof)?)
     }
 
+    /// The message of the block's payload bid, for callers that do not need its signature.
+    pub fn execution_payload_bid(&self) -> Result<&'a ExecutionPayloadBid<E>, BeaconStateError> {
+        self.signed_execution_payload_bid().map(|bid| &bid.message)
+    }
+
     /// Produces the proof of inclusion for the execution block hash, for Gloas and later.
     ///
     /// [Modified in Gloas:EIP7732] the block commits to a payload bid rather than to a payload, so
@@ -427,9 +456,13 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRef<'a, E, 
 
         proof.push(signature.tree_hash_root());
 
+        let active_fields = match self {
+            Self::Heze(_) | Self::Izar(_) => &BEACON_BLOCK_BODY_ACTIVE_FIELDS_HEZE,
+            _ => &BEACON_BLOCK_BODY_ACTIVE_FIELDS,
+        };
         proof.extend(merkle_proof::progressive_container_proof(
             &self.body_merkle_leaves(),
-            &BEACON_BLOCK_BODY_ACTIVE_FIELDS,
+            active_fields,
             SIGNED_EXECUTION_PAYLOAD_BID_FIELD_INDEX,
         )?);
 
@@ -507,12 +540,19 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRef<'a, E, 
     /// The block's legacy deposits.
     ///
     /// This is a slice because the list's limit differs by fork: it is `MaxDeposits` pre-Gloas
-    /// and zero from Gloas onwards.
+    /// and zero in Gloas. The field is removed from Heze onwards, so the slice is empty.
     pub fn deposits(&self) -> &'a [Deposit] {
-        map_beacon_block_body_ref!(&'a _, self, |inner, cons| {
-            cons(inner);
-            &inner.deposits[..]
-        })
+        match self {
+            Self::Base(body) => &body.deposits[..],
+            Self::Altair(body) => &body.deposits[..],
+            Self::Bellatrix(body) => &body.deposits[..],
+            Self::Capella(body) => &body.deposits[..],
+            Self::Deneb(body) => &body.deposits[..],
+            Self::Electra(body) => &body.deposits[..],
+            Self::Fulu(body) => &body.deposits[..],
+            Self::Gloas(body) => &body.deposits[..],
+            Self::Heze(_) | Self::Izar(_) => &[],
+        }
     }
 
     pub fn voluntary_exits(&self) -> ListRef<'a, SignedVoluntaryExit, E::MaxVoluntaryExits> {
@@ -726,14 +766,7 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRefMut<'a, 
                 .deposits
                 .push(deposit)
                 .map_err(BeaconStateError::SszTypesError),
-            Self::Heze(body) => body
-                .deposits
-                .push(deposit)
-                .map_err(BeaconStateError::SszTypesError),
-            Self::Izar(body) => body
-                .deposits
-                .push(deposit)
-                .map_err(BeaconStateError::SszTypesError),
+            Self::Heze(_) | Self::Izar(_) => Err(BeaconStateError::IncorrectStateVariant),
         }
     }
 
@@ -775,14 +808,7 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRefMut<'a, 
                 body.deposits = ssz::TryFromIter::try_from_iter(deposits)
                     .map_err(BeaconStateError::SszTypesError)?;
             }
-            Self::Heze(body) => {
-                body.deposits = ssz::TryFromIter::try_from_iter(deposits)
-                    .map_err(BeaconStateError::SszTypesError)?;
-            }
-            Self::Izar(body) => {
-                body.deposits = ssz::TryFromIter::try_from_iter(deposits)
-                    .map_err(BeaconStateError::SszTypesError)?;
-            }
+            Self::Heze(_) | Self::Izar(_) => return Err(BeaconStateError::IncorrectStateVariant),
         }
         Ok(())
     }
@@ -927,12 +953,10 @@ impl<E: EthSpec> From<BeaconBlockBodyHeze<E, BlindedPayload<E>>>
     fn from(body: BeaconBlockBodyHeze<E, BlindedPayload<E>>) -> Self {
         let BeaconBlockBodyHeze {
             randao_reveal,
-            eth1_data,
             graffiti,
             proposer_slashings,
             attester_slashings,
             attestations,
-            deposits,
             voluntary_exits,
             sync_aggregate,
             bls_to_execution_changes,
@@ -944,12 +968,10 @@ impl<E: EthSpec> From<BeaconBlockBodyHeze<E, BlindedPayload<E>>>
 
         BeaconBlockBodyHeze {
             randao_reveal,
-            eth1_data,
             graffiti,
             proposer_slashings,
             attester_slashings,
             attestations,
-            deposits,
             voluntary_exits,
             sync_aggregate,
             bls_to_execution_changes,
@@ -968,12 +990,10 @@ impl<E: EthSpec> From<BeaconBlockBodyIzar<E, BlindedPayload<E>>>
     fn from(body: BeaconBlockBodyIzar<E, BlindedPayload<E>>) -> Self {
         let BeaconBlockBodyIzar {
             randao_reveal,
-            eth1_data,
             graffiti,
             proposer_slashings,
             attester_slashings,
             attestations,
-            deposits,
             voluntary_exits,
             sync_aggregate,
             bls_to_execution_changes,
@@ -985,12 +1005,10 @@ impl<E: EthSpec> From<BeaconBlockBodyIzar<E, BlindedPayload<E>>>
 
         BeaconBlockBodyIzar {
             randao_reveal,
-            eth1_data,
             graffiti,
             proposer_slashings,
             attester_slashings,
             attestations,
-            deposits,
             voluntary_exits,
             sync_aggregate,
             bls_to_execution_changes,
@@ -1350,12 +1368,10 @@ impl<E: EthSpec> From<BeaconBlockBodyHeze<E, FullPayload<E>>>
     fn from(body: BeaconBlockBodyHeze<E, FullPayload<E>>) -> Self {
         let BeaconBlockBodyHeze {
             randao_reveal,
-            eth1_data,
             graffiti,
             proposer_slashings,
             attester_slashings,
             attestations,
-            deposits,
             voluntary_exits,
             sync_aggregate,
             bls_to_execution_changes,
@@ -1368,12 +1384,10 @@ impl<E: EthSpec> From<BeaconBlockBodyHeze<E, FullPayload<E>>>
         (
             BeaconBlockBodyHeze {
                 randao_reveal,
-                eth1_data,
                 graffiti,
                 proposer_slashings,
                 attester_slashings,
                 attestations,
-                deposits,
                 voluntary_exits,
                 sync_aggregate,
                 bls_to_execution_changes,
@@ -1396,12 +1410,10 @@ impl<E: EthSpec> From<BeaconBlockBodyIzar<E, FullPayload<E>>>
     fn from(body: BeaconBlockBodyIzar<E, FullPayload<E>>) -> Self {
         let BeaconBlockBodyIzar {
             randao_reveal,
-            eth1_data,
             graffiti,
             proposer_slashings,
             attester_slashings,
             attestations,
-            deposits,
             voluntary_exits,
             sync_aggregate,
             bls_to_execution_changes,
@@ -1414,12 +1426,10 @@ impl<E: EthSpec> From<BeaconBlockBodyIzar<E, FullPayload<E>>>
         (
             BeaconBlockBodyIzar {
                 randao_reveal,
-                eth1_data,
                 graffiti,
                 proposer_slashings,
                 attester_slashings,
                 attestations,
-                deposits,
                 voluntary_exits,
                 sync_aggregate,
                 bls_to_execution_changes,
@@ -1742,6 +1752,63 @@ mod tests {
                 merkle_proof::pack_active_fields(&BEACON_BLOCK_BODY_ACTIVE_FIELDS).unwrap(),
                 Hash256::from(active_fields)
             );
+        }
+    }
+
+    mod heze {
+        use super::super::*;
+        use crate::block::BeaconBlock;
+        use crate::core::{ChainSpec, Spec};
+
+        ssz_and_tree_hash_tests!(BeaconBlockBodyHeze<Spec>);
+
+        #[test]
+        fn heze_body_omits_legacy_deposit_fields() {
+            type E = Spec;
+            let spec: ChainSpec = ForkName::Heze.make_genesis_spec(E::default_spec());
+            let block: BeaconBlock<E> = BeaconBlock::empty(&spec);
+            let BeaconBlock::Heze(block) = block else {
+                panic!("expected a Heze block");
+            };
+            let body = &block.body;
+
+            let field_roots = [
+                body.randao_reveal.tree_hash_root(),
+                body.graffiti.tree_hash_root(),
+                body.proposer_slashings.tree_hash_root(),
+                body.attester_slashings.tree_hash_root(),
+                body.attestations.tree_hash_root(),
+                body.voluntary_exits.tree_hash_root(),
+                body.sync_aggregate.tree_hash_root(),
+                body.bls_to_execution_changes.tree_hash_root(),
+                body.signed_execution_payload_bid.tree_hash_root(),
+                body.payload_attestations.tree_hash_root(),
+                body.parent_execution_requests.tree_hash_root(),
+            ];
+            let mut active_fields = [0u8; 32];
+            active_fields[0] = 0xbd;
+            active_fields[1] = 0x1f;
+            let expected = merkle_proof::progressive_container_root(
+                &field_roots,
+                &BEACON_BLOCK_BODY_ACTIVE_FIELDS_HEZE,
+            )
+            .unwrap();
+            assert_eq!(body.tree_hash_root(), expected);
+            assert_eq!(
+                field_roots.len(),
+                BEACON_BLOCK_BODY_ACTIVE_FIELDS_HEZE
+                    .iter()
+                    .filter(|&&active| active)
+                    .count()
+            );
+            assert_eq!(
+                merkle_proof::pack_active_fields(&BEACON_BLOCK_BODY_ACTIVE_FIELDS_HEZE).unwrap(),
+                Hash256::from(active_fields)
+            );
+
+            let json = serde_json::to_value(body).unwrap();
+            assert!(json.get("eth1_data").is_none());
+            assert!(json.get("deposits").is_none());
         }
     }
 }

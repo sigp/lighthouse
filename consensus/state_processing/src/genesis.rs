@@ -40,7 +40,7 @@ pub fn initialize_beacon_state_from_eth1<E: EthSpec>(
         deposit_tree
             .push_leaf(deposit.data.tree_hash_root())
             .map_err(BlockProcessingError::MerkleTreeError)?;
-        state.eth1_data_mut().deposit_root = deposit_tree.root();
+        state.eth1_data_mut()?.deposit_root = deposit_tree.root();
         let Deposit { proof, data } = deposit;
         apply_deposit(&mut state, data, Some(proof), true, spec)?;
     }
@@ -203,7 +203,15 @@ pub fn initialize_beacon_state_from_eth1<E: EthSpec>(
     // From Gloas onwards the genesis block body embeds `state.latest_execution_payload_bid`
     // (see `genesis_block`), so `latest_block_header.body_root` must be computed against the
     // final genesis fork, after every upgrade has run
-    if state.fork_name_unchecked().gloas_enabled() {
+    let fork_name = state.fork_name_unchecked();
+    if fork_name.gloas_enabled() {
+        // The upgrades keep the bid of the Gloas genesis state, with the root of empty Gloas requests.
+        let empty_requests = ExecutionRequests::<E>::empty(fork_name)
+            .map_err(BlockProcessingError::InconsistentStateFork)?;
+        state
+            .latest_execution_payload_bid_mut()?
+            .execution_requests_root = empty_requests.tree_hash_root();
+
         let genesis_body_root = genesis_block(&state, spec)?.body_root();
         state.latest_block_header_mut().body_root = genesis_body_root;
     }

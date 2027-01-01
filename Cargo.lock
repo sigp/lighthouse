@@ -3348,8 +3348,10 @@ dependencies = [
  "fixed_bytes",
  "serde",
  "serde_json",
+ "superstruct",
  "tempfile",
  "types",
+ "xmss",
 ]
 
 [[package]]
@@ -3730,9 +3732,9 @@ dependencies = [
 
 [[package]]
 name = "ethereum_serde_utils"
-version = "0.8.1"
+version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38df44a7a271ab43835678f9215b53cc2523e4714a215da6643d83dc110245da"
+checksum = "c9d9adeb4c5e9d8f5bc7ac86e4d6cc0771ce61e221fe5cbbbb09d0583396f14b"
 dependencies = [
  "alloy-primitives",
  "hex",

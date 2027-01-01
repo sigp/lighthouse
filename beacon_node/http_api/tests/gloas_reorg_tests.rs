@@ -817,19 +817,13 @@ pub async fn proposer_boost_re_org_test(
     // Post-Gloas the execution payload is decoupled from the beacon block: the payload hash
     // lives in the execution payload bid, and the payload timestamp is derived from the slot.
     let exec_block_hash = |block: BeaconBlockRef<E>| -> ExecutionBlockHash {
-        block
-            .body()
-            .signed_execution_payload_bid()
-            .unwrap()
-            .message
-            .block_hash
+        block.body().execution_payload_bid().unwrap().block_hash
     };
     let exec_parent_hash = |block: BeaconBlockRef<E>| -> ExecutionBlockHash {
         block
             .body()
-            .signed_execution_payload_bid()
+            .execution_payload_bid()
             .unwrap()
-            .message
             .parent_block_hash
     };
 

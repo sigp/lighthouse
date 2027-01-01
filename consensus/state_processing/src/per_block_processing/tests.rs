@@ -14,10 +14,12 @@ use crate::{
 use beacon_chain::test_utils::{BeaconChainHarness, EphemeralHarnessType};
 use bls::{AggregateSignature, Keypair, PublicKeyBytes, Signature, SignatureBytes};
 use rand::{Rng, SeedableRng, rngs::StdRng};
+use ssz::Encode;
 use ssz_types::BitList;
 use ssz_types::VariableList;
 use std::sync::{Arc, LazyLock};
 use test_utils::generate_deterministic_keypairs;
+use tree_hash::TreeHash;
 use types::*;
 
 pub const MAX_VALIDATOR_COUNT: usize = 97;
@@ -164,7 +166,7 @@ async fn invalid_block_signature() {
     let mut ctxt = ConsensusContext::new(block.slot());
     let result = per_block_processing(
         &mut state,
-        &SignedBeaconBlock::from_block(block, Signature::empty()),
+        &SignedBeaconBlock::with_empty_signature(block),
         BlockSignatureStrategy::VerifyIndividual,
         VerifyBlockRoot::True,
         &mut ctxt,
@@ -256,7 +258,7 @@ async fn invalid_deposit_deposit_count_too_big() {
         .unwrap();
 
     let big_deposit_count = NUM_DEPOSITS + 1;
-    state.eth1_data_mut().deposit_count = big_deposit_count;
+    state.eth1_data_mut().unwrap().deposit_count = big_deposit_count;
     let result = process_operations::process_deposits(state, head_block.body().deposits(), &spec);
 
     // Expecting DepositCountInvalid because we incremented the deposit_count
@@ -291,7 +293,7 @@ async fn invalid_deposit_count_too_small() {
         .unwrap();
 
     let small_deposit_count = NUM_DEPOSITS - 1;
-    state.eth1_data_mut().deposit_count = small_deposit_count;
+    state.eth1_data_mut().unwrap().deposit_count = small_deposit_count;
     let result = process_operations::process_deposits(state, head_block.body().deposits(), &spec);
 
     // Expecting DepositCountInvalid because we decremented the deposit_count
@@ -324,11 +326,11 @@ async fn invalid_deposit_bad_merkle_proof() {
         .body_mut()
         .set_deposits_from_iter(deposits)
         .unwrap();
-    let bad_index = state.eth1_deposit_index() as usize;
+    let bad_index = state.eth1_deposit_index().unwrap() as usize;
 
     // Manually offsetting deposit count and index to trigger bad merkle proof
-    state.eth1_data_mut().deposit_count += 1;
-    *state.eth1_deposit_index_mut() += 1;
+    state.eth1_data_mut().unwrap().deposit_count += 1;
+    *state.eth1_deposit_index_mut().unwrap() += 1;
     let result = process_operations::process_deposits(state, head_block.body().deposits(), &spec);
 
     // Expecting BadMerkleProof because the proofs were created with different indices
@@ -1261,6 +1263,35 @@ async fn validator_pq_registration_requests() {
     assert_eq!(validator_pq_registrations(&state), registrations);
 }
 
+/// A state decoded from SSZ has an empty pubkey cache.
+#[tokio::test]
+async fn validator_pq_registration_request_on_decoded_state() {
+    let (mut state, spec) = get_heze_state().await;
+    let address = Address::repeat_byte(0x42);
+    set_withdrawal_address(
+        &mut state,
+        0,
+        spec.compounding_withdrawal_prefix_byte,
+        address,
+    );
+    state.apply_pending_mutations().unwrap();
+    let mut state = BeaconState::from_ssz_bytes(&state.as_ssz_bytes(), &spec).unwrap();
+
+    let requests = [validator_pq_registration_request(
+        &state,
+        0,
+        address,
+        pq_data(1, 1),
+        0,
+    )];
+    process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    assert_eq!(
+        validator_pq_registrations(&state),
+        vec![validator_pq_registration(0, pq_data(1, 1), 0, 0, 0)]
+    );
+}
+
 #[tokio::test]
 async fn validator_pq_consolidation_requests() {
     let (mut state, spec) = get_heze_state().await;
@@ -1589,4 +1620,199 @@ async fn pq_registration_requests_match_spec_scan() {
             expected_builders
         );
     }
+}
+
+fn parent_block_hash() -> ExecutionBlockHash {
+    ExecutionBlockHash::repeat_byte(0x11)
+}
+
+/// Puts the parent bid at the last slot of the previous epoch and the state at the first slot of
+/// the next one. With `heze_fork_epoch` 1, the parent is from before the fork.
+fn set_parent_bid(state: &mut BeaconState<Spec>, execution_requests_root: Hash256) {
+    let slot = Slot::new(Spec::slots_per_epoch());
+    *state.slot_mut() = slot;
+    let parent_bid = state.latest_execution_payload_bid_mut().unwrap();
+    parent_bid.slot = slot - 1;
+    parent_bid.block_hash = parent_block_hash();
+    parent_bid.value = 0;
+    parent_bid.execution_requests_root = execution_requests_root;
+}
+
+/// A Heze block on the full parent payload if `full`, or on the empty one if not.
+fn heze_block_on_parent(
+    full: bool,
+    requests: ExecutionRequestsHeze<Spec>,
+    spec: &ChainSpec,
+) -> BeaconBlockHeze<Spec, FullPayload<Spec>> {
+    let mut block = BeaconBlockHeze::<Spec, FullPayload<Spec>>::empty(spec);
+    block
+        .body
+        .signed_execution_payload_bid
+        .message
+        .parent_block_hash = if full {
+        parent_block_hash()
+    } else {
+        ExecutionBlockHash::repeat_byte(0x22)
+    };
+    block.body.parent_execution_requests = requests;
+    block
+}
+
+fn process_parent(
+    state: &mut BeaconState<Spec>,
+    block: &BeaconBlockHeze<Spec, FullPayload<Spec>>,
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    crate::per_block_processing::process_parent_execution_payload(
+        state,
+        BeaconBlockRef::Heze(block),
+        spec,
+    )
+}
+
+/// Non-empty Gloas requests. The deposit request is always queued, so it shows the requests ran.
+fn gloas_requests_with_builder_exit() -> ExecutionRequestsGloas<Spec> {
+    let mut requests = ExecutionRequestsGloas::<Spec>::default();
+    requests
+        .deposits
+        .push(DepositRequest {
+            pubkey: PublicKeyBytes::empty(),
+            withdrawal_credentials: Hash256::ZERO,
+            amount: 1,
+            signature: SignatureBytes::empty(),
+            index: 0,
+        })
+        .unwrap();
+    requests
+        .builder_exits
+        .push(BuilderExitRequest {
+            source_address: Address::repeat_byte(0x42),
+            pubkey: PublicKeyBytes::empty(),
+        })
+        .unwrap();
+    requests
+}
+
+/// A spec where Heze starts at epoch 1, so the parent bid of `set_parent_bid` is from Gloas.
+fn spec_with_heze_at_epoch_1(spec: &ChainSpec) -> ChainSpec {
+    let mut spec = spec.clone();
+    spec.heze_fork_epoch = Some(Epoch::new(1));
+    spec
+}
+
+#[tokio::test]
+async fn parent_execution_requests_must_be_empty_on_empty_parent() {
+    let (mut state, spec) = get_heze_state().await;
+    set_parent_bid(&mut state, Hash256::ZERO);
+    let requests = ExecutionRequestsHeze::from(gloas_requests_with_builder_exit());
+    let block = heze_block_on_parent(false, requests, &spec);
+
+    assert!(matches!(
+        process_parent(&mut state, &block, &spec),
+        Err(BlockProcessingError::NonEmptyParentExecutionRequests)
+    ));
+}
+
+#[tokio::test]
+async fn pre_fork_full_parent_requests_commit_to_the_gloas_root() {
+    let (mut state, spec) = get_heze_state().await;
+    let spec = spec_with_heze_at_epoch_1(&spec);
+    let gloas_requests = gloas_requests_with_builder_exit();
+    let heze_requests = ExecutionRequestsHeze::from(gloas_requests.clone());
+    let block = heze_block_on_parent(true, heze_requests.clone(), &spec);
+
+    // The parent bid commits to the Gloas root. The Heze root of the same requests differs.
+    let gloas_root = gloas_requests.tree_hash_root();
+    let heze_root = heze_requests.tree_hash_root();
+    assert_ne!(gloas_root, heze_root);
+
+    let mut heze_root_state = state.clone();
+    set_parent_bid(&mut heze_root_state, heze_root);
+    assert!(matches!(
+        process_parent(&mut heze_root_state, &block, &spec),
+        Err(BlockProcessingError::ExecutionRequestsRootMismatch { expected, found })
+            if expected == heze_root && found == gloas_root
+    ));
+
+    set_parent_bid(&mut state, gloas_root);
+    let pending_deposits = state.pending_deposits().unwrap().len();
+    process_parent(&mut state, &block, &spec).unwrap();
+    assert_eq!(*state.latest_block_hash().unwrap(), parent_block_hash());
+    assert_eq!(
+        state.pending_deposits().unwrap().len(),
+        pending_deposits + 1
+    );
+}
+
+#[tokio::test]
+async fn pre_fork_full_parent_rejects_pq_registration_requests() {
+    let (mut state, spec) = get_heze_state().await;
+    let spec = spec_with_heze_at_epoch_1(&spec);
+    let mut requests = ExecutionRequestsHeze::<Spec>::default();
+    requests
+        .validator_pq_registrations
+        .push(validator_pq_registration_request(
+            &state,
+            0,
+            Address::repeat_byte(0x42),
+            pq_data(1, 1),
+            0,
+        ))
+        .unwrap();
+    set_parent_bid(&mut state, requests.tree_hash_root());
+    let block = heze_block_on_parent(true, requests, &spec);
+
+    assert!(matches!(
+        process_parent(&mut state, &block, &spec),
+        Err(BlockProcessingError::PreForkParentPqRegistrationRequests)
+    ));
+}
+
+#[tokio::test]
+async fn post_fork_full_parent_requests_commit_to_the_heze_root() {
+    let (mut state, spec) = get_heze_state().await;
+    let gloas_requests = gloas_requests_with_builder_exit();
+    let heze_requests = ExecutionRequestsHeze::from(gloas_requests.clone());
+    let block = heze_block_on_parent(true, heze_requests.clone(), &spec);
+    let gloas_root = gloas_requests.tree_hash_root();
+    let heze_root = heze_requests.tree_hash_root();
+
+    // A parent from Heze commits to the Heze root, so the Gloas root does not match.
+    let mut gloas_root_state = state.clone();
+    set_parent_bid(&mut gloas_root_state, gloas_root);
+    assert!(matches!(
+        process_parent(&mut gloas_root_state, &block, &spec),
+        Err(BlockProcessingError::ExecutionRequestsRootMismatch { expected, found })
+            if expected == gloas_root && found == heze_root
+    ));
+
+    set_parent_bid(&mut state, heze_root);
+    let pending_deposits = state.pending_deposits().unwrap().len();
+    process_parent(&mut state, &block, &spec).unwrap();
+    assert_eq!(*state.latest_block_hash().unwrap(), parent_block_hash());
+    assert_eq!(
+        state.pending_deposits().unwrap().len(),
+        pending_deposits + 1
+    );
+}
+
+#[tokio::test]
+async fn apply_parent_execution_payload_rejects_requests_of_another_fork() {
+    let (mut state, spec) = get_heze_state().await;
+    set_parent_bid(&mut state, Hash256::ZERO);
+    let requests = ExecutionRequestsIzar::default();
+
+    assert!(matches!(
+        crate::per_block_processing::apply_parent_execution_payload(
+            &mut state,
+            ExecutionRequestsRef::Izar(&requests),
+            &spec,
+        ),
+        Err(BlockProcessingError::InconsistentStateFork(
+            InconsistentFork {
+                fork_at_slot: ForkName::Heze,
+                object_fork: ForkName::Izar,
+            }
+        ))
+    ));
 }

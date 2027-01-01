@@ -13,7 +13,7 @@ BUILD_PATH_AARCH64 = "target/$(AARCH64_TAG)/release"
 RISCV64_TAG = "riscv64gc-unknown-linux-gnu"
 BUILD_PATH_RISCV64 = "target/$(RISCV64_TAG)/release"
 
-PINNED_NIGHTLY ?= nightly
+PINNED_NIGHTLY ?= nightly-2026-12-27
 
 # List of features to use when cross-compiling. Can be overridden via the environment.
 CROSS_FEATURES ?= gnosis,slasher-lmdb,slasher-redb,beacon-node-leveldb,beacon-node-redb
@@ -392,7 +392,8 @@ install-audit:
 audit-CI:
 	# RUSTSEC-2026-0387: crypto-bigint 0.5 is used by alloy-signer via k256 0.13
 	# Remove the ignore when alloy-signer updates to k256 0.14
-	cargo audit --ignore RUSTSEC-2026-0387
+	# RUSTSEC-2026-0733: eventsource-stream is used by eth2 via reqwest-eventsource. No fixed version yet
+	cargo audit --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0733
 
 # Runs cargo deny (check for banned crates, duplicate versions, and source restrictions)
 deny: install-deny deny-CI

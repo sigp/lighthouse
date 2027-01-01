@@ -13,7 +13,6 @@ use beacon_chain::proposer_preferences_verification::gossip_verified_proposer_pr
 use beacon_chain::slot_clock::{SlotClock, TestingSlotClock};
 use beacon_chain::test_utils::{BeaconChainHarness, EphemeralHarnessType};
 use beacon_chain::{BlockError, NotifyExecutionLayer, PayloadVerificationStatus};
-use bls::Signature;
 use execution_layer::{PayloadStatusV1, PayloadStatusV1Status};
 use lighthouse_network::types::{GossipEncoding, GossipKind};
 use lighthouse_network::{Client, GossipTopic, MessageAcceptance, MessageId, PeerId};
@@ -27,14 +26,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use types::{
     AttesterSlashing, BeaconBlock, BeaconState, BlobSchedule, BlockImportSource, ChainSpec,
-    Checkpoint, DataColumnSidecar, DataColumnSubnetId, EthSpec, ExecPayload, ForkName,
-    ForkVersionDecode, Hash256, PartialDataColumn, PartialDataColumnFulu, PartialDataColumnGloas,
-    PartialDataColumnGroupId, PartialDataColumnHeader, PartialDataColumnSidecarFulu,
-    PartialDataColumnSidecarGloas, PayloadAttestationMessage, ProposerSlashing,
-    SignedAggregateAndProof, SignedAggregateAndProofElectra, SignedAggregateAndProofGloas,
-    SignedBeaconBlock, SignedBlsToExecutionChange, SignedContributionAndProof,
-    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
-    SignedVoluntaryExit, SingleAttestation, Slot, SubnetId, SyncCommitteeMessage, SyncSubnetId,
+    Checkpoint, DataColumnSidecar, DataColumnSubnetId, EthSpec, ExecPayload, ExecutionBlockHash,
+    ForkName, ForkVersionDecode, Hash256, PartialDataColumn, PartialDataColumnFulu,
+    PartialDataColumnGloas, PartialDataColumnGroupId, PartialDataColumnHeader,
+    PartialDataColumnSidecarFulu, PartialDataColumnSidecarGloas, PayloadAttestationMessage,
+    ProposerSlashing, SignedAggregateAndProof, SignedAggregateAndProofElectra,
+    SignedAggregateAndProofGloas, SignedBeaconBlock, SignedBlsToExecutionChange,
+    SignedContributionAndProof, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
+    SignedProposerPreferences, SignedVoluntaryExit, SingleAttestation, Slot, SubnetId,
+    SyncCommitteeMessage, SyncSubnetId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -270,23 +270,18 @@ impl<E: EthSpec> GossipTester<E> {
         tester.seed_partial_data_column_headers(case)?;
         let finalized_checkpoint = case.finalized_checkpoint(&blocks)?;
         tester.set_finalized_checkpoint(finalized_checkpoint);
-        if matches!(
-            case.meta.topic,
-            Topic::ExecutionPayloadBid | Topic::ProposerPreferences | Topic::ExecutionPayload
-        ) {
-            tester.block_on_dangerous(tester.harness.chain.recompute_head_at_current_slot())?;
-            // Bid fixtures override finalization after producing their block and state files, so
-            // replaying the blocks yields a head state whose finalized checkpoint (used by
-            // `is_active_builder`) differs from the one the fixture was generated with.
-            if case.meta.topic == Topic::ExecutionPayloadBid
-                && let Some(checkpoint) = finalized_checkpoint
-            {
-                tester
-                    .harness
-                    .chain
-                    .canonical_head
-                    .testing_set_cached_head_state_finalized_checkpoint(checkpoint);
-            }
+        tester.block_on_dangerous(tester.harness.chain.recompute_head_at_current_slot())?;
+        // Bid fixtures override finalization after producing their block and state files, so
+        // replaying the blocks yields a head state whose finalized checkpoint (used by
+        // `is_active_builder`) differs from the one the fixture was generated with.
+        if case.meta.topic == Topic::ExecutionPayloadBid
+            && let Some(checkpoint) = finalized_checkpoint
+        {
+            tester
+                .harness
+                .chain
+                .canonical_head
+                .testing_set_cached_head_state_finalized_checkpoint(checkpoint);
         }
 
         Ok(tester)
@@ -547,6 +542,7 @@ impl<E: EthSpec> GossipTester<E> {
                     message_meta,
                     message_id,
                     peer_id,
+                    fork_name,
                 );
             }
             Topic::ExecutionPayloadBid => {
@@ -640,10 +636,13 @@ impl<E: EthSpec> GossipTester<E> {
         message_meta: &MessageMeta,
         message_id: MessageId,
         peer_id: PeerId,
+        fork_name: ForkName,
     ) -> Result<MessageAcceptance, Error> {
         let bytes = snappy_decode_file(&path.join(format!("{}.ssz_snappy", message_meta.message)))?;
         // The network rejects malformed SSZ, including oversized lists, before gossip processing.
-        let Ok(envelope) = SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes(&bytes) else {
+        let Ok(envelope) =
+            SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes_by_fork(&bytes, fork_name)
+        else {
             return Ok(MessageAcceptance::Reject);
         };
         let seen_duration = self.set_message_time(message_meta)?;
@@ -882,10 +881,14 @@ impl<E: EthSpec> GossipTester<E> {
             .message
             .starts_with("execution_payload_envelope_")
         {
-            let envelope: SignedExecutionPayloadEnvelope<E> =
-                ssz_decode_file(&path.join(format!("{}.ssz_snappy", message_meta.message)))?;
+            let envelope = ssz_decode_file_with(
+                &path.join(format!("{}.ssz_snappy", message_meta.message)),
+                |bytes| {
+                    SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes_by_fork(bytes, fork_name)
+                },
+            )?;
             self.set_message_time(message_meta)?;
-            let payload = &envelope.message.payload;
+            let payload = envelope.payload();
             self.harness
                 .chain
                 .observed_execution_payloads
@@ -1139,7 +1142,14 @@ impl<E: EthSpec> GossipTester<E> {
             BlockImportSource::Lookup,
             || Ok(()),
         ))?;
-        self.configure_payload_status_for_default();
+        self.restore_default_payload_status(
+            payload_status,
+            block
+                .message()
+                .execution_payload()
+                .ok()
+                .map(|p| p.block_hash()),
+        );
 
         match result {
             Ok(_) => {
@@ -1181,8 +1191,13 @@ impl<E: EthSpec> GossipTester<E> {
         block: &SignedBeaconBlock<E>,
         payload: &str,
     ) -> Result<(), Error> {
-        let envelope: SignedExecutionPayloadEnvelope<E> =
-            ssz_decode_file(&path.join(format!("{payload}.ssz_snappy")))?;
+        let envelope =
+            ssz_decode_file_with(&path.join(format!("{payload}.ssz_snappy")), |bytes| {
+                SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes_by_fork(
+                    bytes,
+                    block.fork_name_unchecked(),
+                )
+            })?;
         let block_root = envelope.beacon_block_root();
         if block.canonical_root() != block_root {
             return Err(Error::FailedToParseTest(format!(
@@ -1191,7 +1206,7 @@ impl<E: EthSpec> GossipTester<E> {
             )));
         }
 
-        let execution_payload = &envelope.message.payload;
+        let execution_payload = envelope.payload();
         // Only replayed envelope messages populate the observed payload cache, which lets
         // `ignore_parent_block_hash_unknown` import a parent payload whose hash is not yet known.
         self.harness
@@ -1239,8 +1254,13 @@ impl<E: EthSpec> GossipTester<E> {
         payload: &str,
         payload_status: Option<PayloadStatus>,
     ) -> Result<(), Error> {
-        let envelope: SignedExecutionPayloadEnvelope<E> =
-            ssz_decode_file(&path.join(format!("{payload}.ssz_snappy")))?;
+        let envelope =
+            ssz_decode_file_with(&path.join(format!("{payload}.ssz_snappy")), |bytes| {
+                SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes_by_fork(
+                    bytes,
+                    block.fork_name_unchecked(),
+                )
+            })?;
         let block_root = envelope.beacon_block_root();
         if block.canonical_root() != block_root {
             return Err(Error::FailedToParseTest(format!(
@@ -1248,7 +1268,7 @@ impl<E: EthSpec> GossipTester<E> {
                 block.canonical_root()
             )));
         }
-        let payload_block_hash = envelope.message.payload.block_hash;
+        let payload_block_hash = envelope.payload().block_hash;
 
         // Setup payloads are preconditions, not under test, and have a zero block hash that fails
         // gossip verification. Skip it and import them directly.
@@ -1276,7 +1296,7 @@ impl<E: EthSpec> GossipTester<E> {
                 BlockImportSource::Lookup,
                 || Ok(()),
             ))?;
-        self.configure_payload_status_for_default();
+        self.restore_default_payload_status(payload_status, Some(payload_block_hash));
         result.map_err(|e| {
             Error::InternalError(format!(
                 "setup payload for block {block_root:?} failed import: {e:?}"
@@ -1332,8 +1352,26 @@ impl<E: EthSpec> GossipTester<E> {
         }
     }
 
-    fn configure_payload_status_for_default(&self) {
+    fn restore_default_payload_status(
+        &self,
+        payload_status: Option<PayloadStatus>,
+        block_hash: Option<ExecutionBlockHash>,
+    ) {
         if let Some(mock_execution_layer) = self.harness.mock_execution_layer.as_ref() {
+            // A head recomputation can send an FCU before the fixture's first gossip message.
+            // Keep the attested payload optimistic if its execution validation is still pending.
+            if payload_status == Some(PayloadStatus::NotValidated)
+                && let Some(hash) = block_hash
+            {
+                mock_execution_layer.server.set_fcu_payload_status(
+                    hash,
+                    PayloadStatusV1 {
+                        status: PayloadStatusV1Status::Syncing,
+                        latest_valid_hash: None,
+                        validation_error: None,
+                    },
+                );
+            }
             mock_execution_layer.server.all_payloads_valid();
         }
     }
@@ -1649,8 +1687,5 @@ fn synthetic_anchor<E: EthSpec>(
         .update_tree_hash_cache()
         .map_err(|error| Error::InternalError(format!("unable to hash anchor state: {error:?}")))?;
 
-    Ok((
-        state,
-        SignedBeaconBlock::from_block(block, Signature::empty()),
-    ))
+    Ok((state, SignedBeaconBlock::with_empty_signature(block)))
 }

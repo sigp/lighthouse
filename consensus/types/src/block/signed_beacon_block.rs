@@ -219,6 +219,11 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> SignedBeaconBlock<E, Payload> 
         }
     }
 
+    /// Create a new `SignedBeaconBlock` with an empty signature, for a block that is not signed.
+    pub fn with_empty_signature(block: BeaconBlock<E, Payload>) -> Self {
+        Self::from_block(block, Signature::empty())
+    }
+
     /// Deconstruct the `SignedBeaconBlock` into a `BeaconBlock` and `Signature`.
     ///
     /// This is necessary to get a `&BeaconBlock` from a `SignedBeaconBlock` because
@@ -374,8 +379,8 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> SignedBeaconBlock<E, Payload> 
             .or_else(|_| {
                 self.message()
                     .body()
-                    .signed_execution_payload_bid()
-                    .map(|bid| bid.message.blob_kzg_commitments.len())
+                    .execution_payload_bid()
+                    .map(|bid| bid.blob_kzg_commitments.len())
             })
             .unwrap_or(0)
     }
@@ -395,8 +400,8 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> SignedBeaconBlock<E, Payload> 
     pub fn payload_bid_block_hash(&self) -> Result<ExecutionBlockHash, BeaconStateError> {
         self.message()
             .body()
-            .signed_execution_payload_bid()
-            .map(|bid| bid.message.block_hash)
+            .execution_payload_bid()
+            .map(|bid| bid.block_hash)
     }
 
     /// Convenience accessor for the block's bid's `parent_block_hash`.
@@ -405,8 +410,8 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> SignedBeaconBlock<E, Payload> 
     pub fn payload_bid_parent_block_hash(&self) -> Result<ExecutionBlockHash, BeaconStateError> {
         self.message()
             .body()
-            .signed_execution_payload_bid()
-            .map(|bid| bid.message.parent_block_hash)
+            .execution_payload_bid()
+            .map(|bid| bid.parent_block_hash)
     }
 
     /// Check if the `parent_hash` in this block's `signed_payload_bid` matches `parent_block_hash`.
@@ -418,11 +423,11 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> SignedBeaconBlock<E, Payload> 
     ///
     /// This function returns `false` for all blocks prior to Gloas.
     pub fn is_parent_block_full(&self, parent_block_hash: ExecutionBlockHash) -> bool {
-        let Ok(signed_payload_bid) = self.message().body().signed_execution_payload_bid() else {
+        let Ok(signed_payload_bid) = self.message().body().execution_payload_bid() else {
             // Prior to Gloas.
             return false;
         };
-        signed_payload_bid.message.parent_block_hash == parent_block_hash
+        signed_payload_bid.parent_block_hash == parent_block_hash
     }
 }
 
@@ -764,20 +769,16 @@ mod test {
         type E = Spec;
 
         let spec = &ForkName::Bellatrix.make_genesis_spec(E::default_spec());
-        let sig = Signature::empty();
         let blocks = vec![
-            SignedBeaconBlock::<E>::from_block(
-                BeaconBlock::Base(BeaconBlockBase::empty(spec)),
-                sig.clone(),
-            ),
-            SignedBeaconBlock::from_block(
-                BeaconBlock::Altair(BeaconBlockAltair::empty(spec)),
-                sig.clone(),
-            ),
-            SignedBeaconBlock::from_block(
-                BeaconBlock::Bellatrix(BeaconBlockBellatrix::empty(spec)),
-                sig,
-            ),
+            SignedBeaconBlock::<E>::with_empty_signature(BeaconBlock::Base(
+                BeaconBlockBase::empty(spec),
+            )),
+            SignedBeaconBlock::with_empty_signature(BeaconBlock::Altair(BeaconBlockAltair::empty(
+                spec,
+            ))),
+            SignedBeaconBlock::with_empty_signature(BeaconBlock::Bellatrix(
+                BeaconBlockBellatrix::empty(spec),
+            )),
         ];
 
         for block in blocks {
@@ -822,45 +823,37 @@ mod test {
         type E = Spec;
 
         let spec = &spec_with_all_forks_enabled::<E>();
-        let sig = Signature::empty();
         let blocks = vec![
-            SignedBeaconBlock::<E>::from_block(
-                BeaconBlock::Base(BeaconBlockBase::empty(spec)),
-                sig.clone(),
-            ),
-            SignedBeaconBlock::from_block(
-                BeaconBlock::Altair(BeaconBlockAltair::empty(spec)),
-                sig.clone(),
-            ),
-            SignedBeaconBlock::from_block(
-                BeaconBlock::Bellatrix(BeaconBlockBellatrix::empty(spec)),
-                sig.clone(),
-            ),
-            SignedBeaconBlock::from_block(
-                BeaconBlock::Capella(BeaconBlockCapella::empty(spec)),
-                sig.clone(),
-            ),
-            SignedBeaconBlock::from_block(
-                BeaconBlock::Deneb(BeaconBlockDeneb::empty(spec)),
-                sig.clone(),
-            ),
-            SignedBeaconBlock::from_block(
-                BeaconBlock::Electra(BeaconBlockElectra::empty(spec)),
-                sig.clone(),
-            ),
-            SignedBeaconBlock::from_block(
-                BeaconBlock::Fulu(BeaconBlockFulu::empty(spec)),
-                sig.clone(),
-            ),
-            SignedBeaconBlock::from_block(
-                BeaconBlock::Gloas(BeaconBlockGloas::empty(spec)),
-                sig.clone(),
-            ),
-            SignedBeaconBlock::from_block(
-                BeaconBlock::Heze(BeaconBlockHeze::empty(spec)),
-                sig.clone(),
-            ),
-            SignedBeaconBlock::from_block(BeaconBlock::Izar(BeaconBlockIzar::empty(spec)), sig),
+            SignedBeaconBlock::<E>::with_empty_signature(BeaconBlock::Base(
+                BeaconBlockBase::empty(spec),
+            )),
+            SignedBeaconBlock::with_empty_signature(BeaconBlock::Altair(BeaconBlockAltair::empty(
+                spec,
+            ))),
+            SignedBeaconBlock::with_empty_signature(BeaconBlock::Bellatrix(
+                BeaconBlockBellatrix::empty(spec),
+            )),
+            SignedBeaconBlock::with_empty_signature(BeaconBlock::Capella(
+                BeaconBlockCapella::empty(spec),
+            )),
+            SignedBeaconBlock::with_empty_signature(BeaconBlock::Deneb(BeaconBlockDeneb::empty(
+                spec,
+            ))),
+            SignedBeaconBlock::with_empty_signature(BeaconBlock::Electra(
+                BeaconBlockElectra::empty(spec),
+            )),
+            SignedBeaconBlock::with_empty_signature(BeaconBlock::Fulu(BeaconBlockFulu::empty(
+                spec,
+            ))),
+            SignedBeaconBlock::with_empty_signature(BeaconBlock::Gloas(BeaconBlockGloas::empty(
+                spec,
+            ))),
+            SignedBeaconBlock::with_empty_signature(BeaconBlock::Heze(BeaconBlockHeze::empty(
+                spec,
+            ))),
+            SignedBeaconBlock::with_empty_signature(BeaconBlock::Izar(BeaconBlockIzar::empty(
+                spec,
+            ))),
         ];
 
         for block in blocks {

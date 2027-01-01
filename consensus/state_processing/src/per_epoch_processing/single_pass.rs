@@ -414,6 +414,9 @@ pub fn process_epoch_single_pass<E: EthSpec>(
                     .first()
                     .map(|byte| *byte == spec.bls_withdrawal_prefix_byte)
                     .unwrap_or(false)
+                && spec.heze_fork_epoch.is_some_and(|heze_fork_epoch| {
+                    deposit.slot.epoch(E::slots_per_epoch()) >= heze_fork_epoch
+                })
             {
                 // [New in Heze:EIP8365] Do not create validators with BLS withdrawal credentials.
                 continue;
@@ -1126,7 +1129,7 @@ impl PendingDepositsContext {
             // Support for the former Eth1 bridge deposit mechanism was removed in Fulu.
             if !state.fork_name_unchecked().fulu_enabled()
                 && deposit.slot > spec.genesis_slot
-                && state.eth1_deposit_index() < state.deposit_requests_start_index()?
+                && state.eth1_deposit_index()? < state.deposit_requests_start_index()?
             {
                 break;
             }

@@ -1,37 +1,179 @@
-use crate::execution::{ExecutionPayloadGloas, ExecutionRequestsGloas};
-use crate::{EthSpec, ForkName, Hash256, SignedRoot, Slot};
-use context_deserialize::context_deserialize;
+use crate::execution::{
+    ExecutionPayloadGloas, ExecutionRequests, ExecutionRequestsGloas, ExecutionRequestsHeze,
+    ExecutionRequestsIzar, ExecutionRequestsRef,
+};
+use crate::{
+    ChainSpec, EthSpec, ForkName, ForkVersionDecode, Hash256, InconsistentFork, SignedRoot, Slot,
+};
+use context_deserialize::{ContextDeserialize, context_deserialize};
 use educe::Educe;
 use fixed_bytes::FixedBytesExtended;
-use serde::{Deserialize, Serialize};
-use ssz::{BYTES_PER_LENGTH_OFFSET, Encode as SszEncode};
+use serde::{Deserialize, Deserializer, Serialize};
+use ssz::{BYTES_PER_LENGTH_OFFSET, Decode, Encode as SszEncode};
 use ssz_derive::{Decode, Encode};
+use superstruct::superstruct;
 use tree_hash_derive::TreeHash;
 
+#[superstruct(
+    variants(Gloas, Heze, Izar),
+    variant_attributes(
+        derive(Debug, Clone, Serialize, Deserialize, Encode, Decode, TreeHash, Educe),
+        educe(PartialEq, Hash(bound(E: EthSpec))),
+        serde(bound = "E: EthSpec"),
+        cfg_attr(
+            feature = "arbitrary",
+            derive(arbitrary::Arbitrary),
+            arbitrary(bound = "E: EthSpec"),
+        ),
+        context_deserialize(ForkName),
+        tree_hash(
+            struct_behaviour = "progressive_container",
+            active_fields(1, 1, 1, 1, 1)
+        ),
+    ),
+    ref_attributes(
+        derive(Debug, PartialEq, TreeHash),
+        tree_hash(enum_behaviour = "transparent")
+    )
+)]
 #[cfg_attr(
     feature = "arbitrary",
     derive(arbitrary::Arbitrary),
     arbitrary(bound = "E: EthSpec")
 )]
-#[derive(Debug, Clone, Serialize, Encode, Decode, Deserialize, TreeHash, Educe)]
+#[derive(Debug, Clone, Serialize, Encode, TreeHash, Educe)]
 #[educe(PartialEq, Hash(bound(E: EthSpec)))]
-#[context_deserialize(ForkName)]
-#[serde(bound = "E: EthSpec")]
-#[tree_hash(
-    struct_behaviour = "progressive_container",
-    active_fields(1, 1, 1, 1, 1)
-)]
+#[serde(bound = "E: EthSpec", untagged)]
+#[ssz(enum_behaviour = "transparent")]
+#[tree_hash(enum_behaviour = "transparent")]
 pub struct ExecutionPayloadEnvelope<E: EthSpec> {
     pub payload: ExecutionPayloadGloas<E>,
     // [Modified in Gloas:EIP7688]
-    pub execution_requests: ExecutionRequestsGloas<E>,
+    // [Modified in Heze:EIP8483]
+    #[superstruct(flatten)]
+    pub execution_requests: ExecutionRequests<E>,
     #[serde(with = "serde_utils::quoted_u64")]
+    #[superstruct(getter(copy))]
     pub builder_index: u64,
+    #[superstruct(getter(copy))]
     pub beacon_block_root: Hash256,
+    #[superstruct(getter(copy))]
     pub parent_beacon_block_root: Hash256,
 }
 
 impl<E: EthSpec> ExecutionPayloadEnvelope<E> {
+    /// An envelope for a block of `fork`. The variant follows the type of `execution_requests`,
+    /// which must be the type that `fork` uses.
+    pub fn new(
+        fork: ForkName,
+        payload: ExecutionPayloadGloas<E>,
+        execution_requests: ExecutionRequests<E>,
+        builder_index: u64,
+        beacon_block_root: Hash256,
+        parent_beacon_block_root: Hash256,
+    ) -> Result<Self, InconsistentFork> {
+        if !execution_requests.to_ref().matches_fork(fork) {
+            return Err(InconsistentFork {
+                fork_at_slot: fork,
+                object_fork: execution_requests.to_ref().fork_name_unchecked(),
+            });
+        }
+        Ok(match execution_requests {
+            ExecutionRequests::Electra(_) => {
+                return Err(InconsistentFork {
+                    fork_at_slot: fork,
+                    object_fork: ForkName::Electra,
+                });
+            }
+            ExecutionRequests::Gloas(execution_requests) => {
+                Self::Gloas(ExecutionPayloadEnvelopeGloas {
+                    payload,
+                    execution_requests,
+                    builder_index,
+                    beacon_block_root,
+                    parent_beacon_block_root,
+                })
+            }
+            ExecutionRequests::Heze(execution_requests) => {
+                Self::Heze(ExecutionPayloadEnvelopeHeze {
+                    payload,
+                    execution_requests,
+                    builder_index,
+                    beacon_block_root,
+                    parent_beacon_block_root,
+                })
+            }
+            ExecutionRequests::Izar(execution_requests) => {
+                Self::Izar(ExecutionPayloadEnvelopeIzar {
+                    payload,
+                    execution_requests,
+                    builder_index,
+                    beacon_block_root,
+                    parent_beacon_block_root,
+                })
+            }
+        })
+    }
+
+    pub fn slot(&self) -> Slot {
+        self.to_ref().slot()
+    }
+
+    pub fn execution_requests(&self) -> ExecutionRequestsRef<'_, E> {
+        self.to_ref().execution_requests()
+    }
+
+    /// Returns the name of the fork pertaining to `self`.
+    ///
+    /// Does not check that the fork is consistent with the slot.
+    pub fn fork_name_unchecked(&self) -> ForkName {
+        self.to_ref().fork_name_unchecked()
+    }
+}
+
+impl<'a, E: EthSpec> ExecutionPayloadEnvelopeRef<'a, E> {
+    pub fn slot(&self) -> Slot {
+        self.payload().slot_number
+    }
+
+    /// The execution requests as a fork-agnostic reference.
+    pub fn execution_requests(&self) -> ExecutionRequestsRef<'a, E> {
+        match self {
+            Self::Gloas(inner) => ExecutionRequestsRef::Gloas(&inner.execution_requests),
+            Self::Heze(inner) => ExecutionRequestsRef::Heze(&inner.execution_requests),
+            Self::Izar(inner) => ExecutionRequestsRef::Izar(&inner.execution_requests),
+        }
+    }
+
+    /// Returns the name of the fork pertaining to `self`.
+    ///
+    /// Returns an `Err` if the variant of `self` differs from the fork of `self.slot()`.
+    pub fn fork_name(&self, spec: &ChainSpec) -> Result<ForkName, InconsistentFork> {
+        let fork_at_slot = spec.fork_name_at_slot::<E>(self.slot());
+        let object_fork = self.fork_name_unchecked();
+        if fork_at_slot == object_fork {
+            Ok(object_fork)
+        } else {
+            Err(InconsistentFork {
+                fork_at_slot,
+                object_fork,
+            })
+        }
+    }
+
+    /// Returns the name of the fork pertaining to `self`.
+    ///
+    /// Does not check that the fork is consistent with the slot.
+    pub fn fork_name_unchecked(&self) -> ForkName {
+        match self {
+            ExecutionPayloadEnvelopeRef::Gloas(_) => ForkName::Gloas,
+            ExecutionPayloadEnvelopeRef::Heze(_) => ForkName::Heze,
+            ExecutionPayloadEnvelopeRef::Izar(_) => ForkName::Izar,
+        }
+    }
+}
+
+impl<E: EthSpec> ExecutionPayloadEnvelopeGloas<E> {
     /// Returns an empty envelope with all fields zeroed. Used for SSZ size calculations.
     pub fn empty() -> Self {
         Self {
@@ -66,18 +208,106 @@ impl<E: EthSpec> ExecutionPayloadEnvelope<E> {
             + (E::max_consolidation_requests_per_payload()
                 * <crate::ConsolidationRequest as SszEncode>::ssz_fixed_len())
     }
-
-    pub fn slot(&self) -> Slot {
-        self.payload.slot_number
-    }
 }
 
 impl<E: EthSpec> SignedRoot for ExecutionPayloadEnvelope<E> {}
+impl<E: EthSpec> SignedRoot for ExecutionPayloadEnvelopeRef<'_, E> {}
+
+impl<E: EthSpec> ForkVersionDecode for ExecutionPayloadEnvelope<E> {
+    fn from_ssz_bytes_by_fork(bytes: &[u8], fork_name: ForkName) -> Result<Self, ssz::DecodeError> {
+        match fork_name {
+            ForkName::Base
+            | ForkName::Altair
+            | ForkName::Bellatrix
+            | ForkName::Capella
+            | ForkName::Deneb
+            | ForkName::Electra
+            | ForkName::Fulu => Err(ssz::DecodeError::BytesInvalid(format!(
+                "unsupported fork for ExecutionPayloadEnvelope: {fork_name}"
+            ))),
+            ForkName::Gloas => {
+                ExecutionPayloadEnvelopeGloas::from_ssz_bytes(bytes).map(Self::Gloas)
+            }
+            ForkName::Heze => ExecutionPayloadEnvelopeHeze::from_ssz_bytes(bytes).map(Self::Heze),
+            ForkName::Izar => ExecutionPayloadEnvelopeIzar::from_ssz_bytes(bytes).map(Self::Izar),
+        }
+    }
+}
+
+impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for ExecutionPayloadEnvelope<E> {
+    fn context_deserialize<D>(deserializer: D, context: ForkName) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(match context {
+            ForkName::Base
+            | ForkName::Altair
+            | ForkName::Bellatrix
+            | ForkName::Capella
+            | ForkName::Deneb
+            | ForkName::Electra
+            | ForkName::Fulu => {
+                return Err(serde::de::Error::custom(format!(
+                    "ExecutionPayloadEnvelope failed to deserialize: unsupported fork '{}'",
+                    context
+                )));
+            }
+            ForkName::Gloas => Self::Gloas(Deserialize::deserialize(deserializer)?),
+            ForkName::Heze => Self::Heze(Deserialize::deserialize(deserializer)?),
+            ForkName::Izar => Self::Izar(Deserialize::deserialize(deserializer)?),
+        })
+    }
+}
+
+#[cfg(test)]
+mod gloas_tests {
+    use super::*;
+    use crate::Spec;
+
+    ssz_and_tree_hash_tests!(ExecutionPayloadEnvelopeGloas<Spec>);
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Spec;
+    use crate::MainnetEthSpec;
 
-    ssz_and_tree_hash_tests!(ExecutionPayloadEnvelope<Spec>);
+    type E = MainnetEthSpec;
+
+    fn new_envelope(
+        fork: ForkName,
+        requests: ExecutionRequests<E>,
+    ) -> Result<ExecutionPayloadEnvelope<E>, InconsistentFork> {
+        ExecutionPayloadEnvelope::new(
+            fork,
+            ExecutionPayloadGloas::default(),
+            requests,
+            0,
+            Hash256::ZERO,
+            Hash256::ZERO,
+        )
+    }
+
+    #[test]
+    fn new_picks_the_variant_of_the_requests() {
+        for fork in [ForkName::Gloas, ForkName::Heze, ForkName::Izar] {
+            let requests = ExecutionRequests::empty(fork).unwrap();
+            assert_eq!(
+                new_envelope(fork, requests).unwrap().fork_name_unchecked(),
+                fork
+            );
+        }
+    }
+
+    #[test]
+    fn new_rejects_requests_of_another_fork() {
+        let requests = ExecutionRequests::empty(ForkName::Gloas).unwrap();
+        assert_eq!(
+            new_envelope(ForkName::Heze, requests),
+            Err(InconsistentFork {
+                fork_at_slot: ForkName::Heze,
+                object_fork: ForkName::Gloas,
+            })
+        );
+    }
 }
