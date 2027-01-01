@@ -26,14 +26,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use types::{
     AttesterSlashing, BeaconBlock, BeaconState, BlobSchedule, BlockImportSource, ChainSpec,
-    Checkpoint, DataColumnSidecar, DataColumnSubnetId, EthSpec, ExecPayload, ForkName,
-    ForkVersionDecode, Hash256, PartialDataColumn, PartialDataColumnFulu, PartialDataColumnGloas,
-    PartialDataColumnGroupId, PartialDataColumnHeader, PartialDataColumnSidecarFulu,
-    PartialDataColumnSidecarGloas, PayloadAttestationMessage, ProposerSlashing,
-    SignedAggregateAndProof, SignedAggregateAndProofElectra, SignedAggregateAndProofGloas,
-    SignedBeaconBlock, SignedBlsToExecutionChange, SignedContributionAndProof,
-    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
-    SignedVoluntaryExit, SingleAttestation, Slot, SubnetId, SyncCommitteeMessage, SyncSubnetId,
+    Checkpoint, DataColumnSidecar, DataColumnSubnetId, EthSpec, ExecPayload, ExecutionBlockHash,
+    ForkName, ForkVersionDecode, Hash256, PartialDataColumn, PartialDataColumnFulu,
+    PartialDataColumnGloas, PartialDataColumnGroupId, PartialDataColumnHeader,
+    PartialDataColumnSidecarFulu, PartialDataColumnSidecarGloas, PayloadAttestationMessage,
+    ProposerSlashing, SignedAggregateAndProof, SignedAggregateAndProofElectra,
+    SignedAggregateAndProofGloas, SignedBeaconBlock, SignedBlsToExecutionChange,
+    SignedContributionAndProof, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
+    SignedProposerPreferences, SignedVoluntaryExit, SingleAttestation, Slot, SubnetId,
+    SyncCommitteeMessage, SyncSubnetId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -269,23 +270,18 @@ impl<E: EthSpec> GossipTester<E> {
         tester.seed_partial_data_column_headers(case)?;
         let finalized_checkpoint = case.finalized_checkpoint(&blocks)?;
         tester.set_finalized_checkpoint(finalized_checkpoint);
-        if matches!(
-            case.meta.topic,
-            Topic::ExecutionPayloadBid | Topic::ProposerPreferences | Topic::ExecutionPayload
-        ) {
-            tester.block_on_dangerous(tester.harness.chain.recompute_head_at_current_slot())?;
-            // Bid fixtures override finalization after producing their block and state files, so
-            // replaying the blocks yields a head state whose finalized checkpoint (used by
-            // `is_active_builder`) differs from the one the fixture was generated with.
-            if case.meta.topic == Topic::ExecutionPayloadBid
-                && let Some(checkpoint) = finalized_checkpoint
-            {
-                tester
-                    .harness
-                    .chain
-                    .canonical_head
-                    .testing_set_cached_head_state_finalized_checkpoint(checkpoint);
-            }
+        tester.block_on_dangerous(tester.harness.chain.recompute_head_at_current_slot())?;
+        // Bid fixtures override finalization after producing their block and state files, so
+        // replaying the blocks yields a head state whose finalized checkpoint (used by
+        // `is_active_builder`) differs from the one the fixture was generated with.
+        if case.meta.topic == Topic::ExecutionPayloadBid
+            && let Some(checkpoint) = finalized_checkpoint
+        {
+            tester
+                .harness
+                .chain
+                .canonical_head
+                .testing_set_cached_head_state_finalized_checkpoint(checkpoint);
         }
 
         Ok(tester)
@@ -1146,7 +1142,14 @@ impl<E: EthSpec> GossipTester<E> {
             BlockImportSource::Lookup,
             || Ok(()),
         ))?;
-        self.configure_payload_status_for_default();
+        self.restore_default_payload_status(
+            payload_status,
+            block
+                .message()
+                .execution_payload()
+                .ok()
+                .map(|p| p.block_hash()),
+        );
 
         match result {
             Ok(_) => {
@@ -1293,7 +1296,7 @@ impl<E: EthSpec> GossipTester<E> {
                 BlockImportSource::Lookup,
                 || Ok(()),
             ))?;
-        self.configure_payload_status_for_default();
+        self.restore_default_payload_status(payload_status, Some(payload_block_hash));
         result.map_err(|e| {
             Error::InternalError(format!(
                 "setup payload for block {block_root:?} failed import: {e:?}"
@@ -1349,8 +1352,26 @@ impl<E: EthSpec> GossipTester<E> {
         }
     }
 
-    fn configure_payload_status_for_default(&self) {
+    fn restore_default_payload_status(
+        &self,
+        payload_status: Option<PayloadStatus>,
+        block_hash: Option<ExecutionBlockHash>,
+    ) {
         if let Some(mock_execution_layer) = self.harness.mock_execution_layer.as_ref() {
+            // A head recomputation can send an FCU before the fixture's first gossip message.
+            // Keep the attested payload optimistic if its execution validation is still pending.
+            if payload_status == Some(PayloadStatus::NotValidated)
+                && let Some(hash) = block_hash
+            {
+                mock_execution_layer.server.set_fcu_payload_status(
+                    hash,
+                    PayloadStatusV1 {
+                        status: PayloadStatusV1Status::Syncing,
+                        latest_valid_hash: None,
+                        validation_error: None,
+                    },
+                );
+            }
             mock_execution_layer.server.all_payloads_valid();
         }
     }
