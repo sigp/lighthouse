@@ -4,6 +4,7 @@ pub use clap::{FromArgMatches, Parser};
 use clap_utils::FLAG_HEADER;
 use clap_utils::get_color_style;
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use types::Address;
 
@@ -373,12 +374,12 @@ pub struct ValidatorClient {
         long,
         value_name = "SECONDS",
         requires = "monitoring_endpoint",
-        default_value_t = 60,
+        default_value_t = monitoring_api::DEFAULT_UPDATE_DURATION,
         help = "Defines how many seconds to wait between each message sent to \
                 the monitoring-endpoint.",
         display_order = 0
     )]
-    pub monitoring_endpoint_period: u64,
+    pub monitoring_endpoint_period: NonZeroUsize,
 
     #[clap(
         long,
