@@ -435,9 +435,14 @@ pub enum ValidatorStatus {
 }
 
 impl ValidatorStatus {
-    pub fn from_validator(validator: &Validator, epoch: Epoch, far_future_epoch: Epoch) -> Self {
+    pub fn from_validator(
+        validator: &Validator,
+        balance: u64,
+        epoch: Epoch,
+        far_future_epoch: Epoch,
+    ) -> Self {
         if validator.is_withdrawable_at(epoch) {
-            if validator.effective_balance == 0 {
+            if balance == 0 {
                 ValidatorStatus::WithdrawalDone
             } else {
                 ValidatorStatus::WithdrawalPossible
@@ -3146,5 +3151,76 @@ mod tests {
         )
         .expect("should decode BlockAndBlobSidecars");
         assert!(matches!(decoded, PublishBlockRequest::BlockContents(_)));
+    }
+
+    #[test]
+    fn withdrawal_status_decided_by_balance() {
+        let far_future = Epoch::new(u64::MAX);
+        let epoch = Epoch::new(100);
+        let make_validator = |effective_balance, exit_epoch, withdrawable_epoch| Validator {
+            pubkey: PublicKeyBytes::empty(),
+            withdrawal_credentials: Hash256::repeat_byte(0x01),
+            effective_balance,
+            slashed: false,
+            activation_eligibility_epoch: Epoch::new(0),
+            activation_epoch: Epoch::new(1),
+            exit_epoch,
+            withdrawable_epoch,
+        };
+
+        let withdrawable_high_eb = make_validator(32_000_000_000, Epoch::new(50), epoch);
+        let withdrawable_zero_eb = make_validator(0, Epoch::new(50), epoch);
+
+        // Full withdrawal in this epoch: balance is 0, effective_balance stays 32 ETH until epoch end.
+        let after_full_withdrawal =
+            ValidatorStatus::from_validator(&withdrawable_high_eb, 0, epoch, far_future);
+        assert_eq!(after_full_withdrawal, ValidatorStatus::WithdrawalDone);
+        assert_eq!(
+            after_full_withdrawal.superstatus(),
+            ValidatorStatus::Withdrawal
+        );
+
+        // Exited validator credited 0.5 ETH: balance > 0, effective_balance stays 0.
+        let after_small_credit =
+            ValidatorStatus::from_validator(&withdrawable_zero_eb, 500_000_000, epoch, far_future);
+        assert_eq!(after_small_credit, ValidatorStatus::WithdrawalPossible);
+        assert_eq!(
+            after_small_credit.superstatus(),
+            ValidatorStatus::Withdrawal
+        );
+
+        // Consistency after withdrawable_epoch for both zero and non-zero balances.
+        assert_eq!(
+            ValidatorStatus::from_validator(&withdrawable_zero_eb, 0, epoch + 1, far_future),
+            ValidatorStatus::WithdrawalDone
+        );
+        assert_eq!(
+            ValidatorStatus::from_validator(&withdrawable_high_eb, 1, epoch + 1, far_future),
+            ValidatorStatus::WithdrawalPossible
+        );
+
+        // Slashed withdrawable validators also transition based on balance.
+        let mut slashed_withdrawable = make_validator(32_000_000_000, Epoch::new(50), epoch);
+        slashed_withdrawable.slashed = true;
+        assert_eq!(
+            ValidatorStatus::from_validator(&slashed_withdrawable, 0, epoch, far_future),
+            ValidatorStatus::WithdrawalDone
+        );
+        assert_eq!(
+            ValidatorStatus::from_validator(&slashed_withdrawable, 1, epoch, far_future),
+            ValidatorStatus::WithdrawalPossible
+        );
+
+        // Non-withdrawable statuses do not depend on balance.
+        let exited = make_validator(0, Epoch::new(50), epoch + 1);
+        assert_eq!(
+            ValidatorStatus::from_validator(&exited, 0, epoch, far_future),
+            ValidatorStatus::ExitedUnslashed
+        );
+        let active = make_validator(0, far_future, far_future);
+        assert_eq!(
+            ValidatorStatus::from_validator(&active, 0, epoch, far_future),
+            ValidatorStatus::ActiveOngoing
+        );
     }
 }
