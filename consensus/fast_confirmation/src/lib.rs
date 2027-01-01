@@ -1521,7 +1521,7 @@ fn compute_start_slot_at_epoch<E: EthSpec>(epoch: Epoch) -> Slot {
 }
 
 /// Spec: `block_should_be_finalized`.
-fn block_should_be_finalized<E: EthSpec>(
+pub fn block_should_be_finalized<E: EthSpec>(
     block_slot: Slot,
     current_slot: Slot,
 ) -> Result<bool, Error> {
