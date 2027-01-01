@@ -12,7 +12,6 @@ use cli::{Compact, Inspect};
 use environment::{Environment, RuntimeContext};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
 use store::KeyValueStore;
 use store::{
@@ -202,21 +201,9 @@ pub fn inspect_db<E: EthSpec>(
                     hex::encode(&key)
                 ));
 
-                let write_result = fs::OpenOptions::new()
-                    .create(true)
-                    .truncate(true)
-                    .write(true)
-                    .open(&file_path)
-                    .map_err(|e| format!("Failed to open file: {:?}", e))
-                    .map(|mut file| {
-                        file.write_all(&value)
-                            .map_err(|e| format!("Failed to write file: {:?}", e))
-                    });
-                if let Err(e) = write_result {
-                    println!("Error writing values to file {:?}: {:?}", file_path, e);
-                } else {
-                    println!("Successfully saved values to file: {:?}", file_path);
-                }
+                fs::write(&file_path, &value)
+                    .map_err(|e| format!("Failed to write {}: {e}", file_path.display()))?;
+                println!("Successfully saved values to file: {file_path:?}");
             }
         }
         total += value.len();
