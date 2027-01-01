@@ -59,7 +59,8 @@ fn verifies_the_lean_xmss_known_answer() {
     }
 }
 
-/// Public keys and SHA-256 digests of signatures and caches from py-lean-pq 0.26.0.
+/// Public keys and SHA-256 digests of signatures and caches from the Python package eth-xmss-vrf
+/// 0.8.0. py-lean-pq 0.26.0 gives the same keys and signatures.
 #[test]
 fn matches_python_bindings() {
     let vectors = [
@@ -68,15 +69,22 @@ fn matches_python_bindings() {
             3,
             "0x13bb80d0acbf1419e2bc24cc8770229036f262b06852db0526b7f3fe67601bc02cf56bb642ccd43e",
             "9c47332a8b83a735bcfc4820752430841dd68eeef5d59a040ff13d6977add341",
-            "68a3779a9e4117f550d06fe3fa4dc8a819291da7afe90916ae8156b774904a36",
+            "997ad5fe6adaa471d9b2ba57a5c277ec7abce3255c2cc95c06ae01f252859399",
         ),
-        // A key that spans two of the subtrees that a signature recomputes.
         (
             11,
             1024,
             "0xb301c72c6ef85f2fd13b6311971de296d7c46854b8175023797697dbc1353a11b4d06170f59c0379",
             "30090b3c1265d95db8e0877dafacdeeb67fa900a41b48e68fb9c669bc82d20a8",
-            "68a546bfa62877382298c4f2e356f8f73eafaeeb25f03c4b8ef67eebc6269afc",
+            "f48adbe020828a38a7c11cd33776639c34e45ba35effcf7d80281c7a682ecb08",
+        ),
+        // A key that spans two of the subtrees that a signature recomputes.
+        (
+            14,
+            8192,
+            "0xe8735ff193cfb38798bfcf618209b9cd0b1ad4305a3c4fabc3f1fe352e30f90821dd2490fac883eb",
+            "1c8ea3f65f32743acd91188c3b10755dd984832a642ba95f742ce998d7d65ee5",
+            "f2ad0330a1186d7a99930694becdba2eecb49be5abc2a480fdc89233edc06ccd",
         ),
     ];
     let digest = |bytes: &[u8]| hex::encode(ethereum_hashing::hash_fixed(bytes));
@@ -91,7 +99,7 @@ fn matches_python_bindings() {
 
 #[test]
 fn cache_reloads_the_key() {
-    let key = XmssSecretKey::from_seed_pruned(&SEED, 11).unwrap();
+    let key = XmssSecretKey::from_seed_pruned(&SEED, 14).unwrap();
     let public_key = key.public_key();
     let bytes = key.cache_to_bytes();
 
@@ -99,7 +107,7 @@ fn cache_reloads_the_key() {
     assert_eq!(restored.public_key(), public_key);
     assert_eq!(restored.leaf_indices(), key.leaf_indices());
     // Either side of the boundary between the two cached subtrees.
-    for leaf in [1023, 1024] {
+    for leaf in [8191, 8192] {
         assert_eq!(
             restored.sign(&MESSAGE, leaf).unwrap(),
             key.sign(&MESSAGE, leaf).unwrap()
@@ -117,6 +125,16 @@ fn cache_reloads_the_key() {
     ] {
         assert!(XmssSecretKey::from_cache_bytes(&seed, public_key, bytes).is_none());
     }
+}
+
+/// A cache of py-lean-pq 0.26.0 holds level 10 of the tree, not level 13. For a key of at most
+/// 2^10 leaves it has the same length as ours, so only the root tells them apart.
+#[test]
+fn refuses_a_level_10_cache() {
+    let key = XmssSecretKey::from_seed_pruned(&SEED, 4).unwrap();
+    let bytes = hex::decode("000000000f000000ee69f2eb6ea4f29f4bd201f82f0abe10f3dc4107").unwrap();
+    assert_eq!(bytes.len(), key.cache_to_bytes().len());
+    assert!(XmssSecretKey::from_cache_bytes(&SEED, key.public_key(), &bytes).is_none());
 }
 
 #[test]

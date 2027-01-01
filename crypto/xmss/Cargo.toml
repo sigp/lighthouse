@@ -8,10 +8,10 @@ arbitrary = ["dep:arbitrary"]
 
 [dependencies]
 arbitrary = { workspace = true, optional = true }
+eth-xmss-vrf = { workspace = true }
 ethereum_ssz = { workspace = true }
 ethereum_ssz_derive = { workspace = true }
 hex = { workspace = true }
-lean_xmss = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tree_hash = { workspace = true }

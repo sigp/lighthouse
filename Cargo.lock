@@ -1704,6 +1704,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -3083,6 +3084,7 @@ dependencies = [
  "const-oid 0.10.2",
  "crypto-common 0.2.2",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -3577,6 +3579,17 @@ checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "eth-xmss-vrf"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7a5be55167793c321b55557a7d80e672eb3e4d20aecd30ffc3f9ed3b53cf3a8"
+dependencies = [
+ "keccak",
+ "sha3 0.11.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -5480,6 +5493,7 @@ checksum = "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
+ "hybrid-array",
 ]
 
 [[package]]
@@ -5502,11 +5516,6 @@ dependencies = [
  "primitive-types",
  "tiny-keccak",
 ]
-
-[[package]]
-name = "keccak256"
-version = "0.1.0"
-source = "git+https://github.com/leanEthereum/leanVM?rev=5693a0f899bf77f02e59c567e88c8ac22302555a#5693a0f899bf77f02e59c567e88c8ac22302555a"
 
 [[package]]
 name = "konst"
@@ -5587,14 +5596,6 @@ dependencies = [
  "types",
  "validator_dir",
  "yaml_serde",
-]
-
-[[package]]
-name = "lean_xmss"
-version = "0.1.0"
-source = "git+https://github.com/leanEthereum/leanVM?rev=5693a0f899bf77f02e59c567e88c8ac22302555a#5693a0f899bf77f02e59c567e88c8ac22302555a"
-dependencies = [
- "keccak256",
 ]
 
 [[package]]
@@ -11456,11 +11457,11 @@ version = "0.1.0"
 dependencies = [
  "arbitrary",
  "criterion",
+ "eth-xmss-vrf",
  "ethereum_hashing",
  "ethereum_ssz",
  "ethereum_ssz_derive",
  "hex",
- "lean_xmss",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
