@@ -2,7 +2,7 @@
 
 use beacon_chain::{
     BeaconChain, BeaconChainTypes, ChainConfig,
-    chain_config::FastConfirmationMode,
+    chain_config::{FORK_CHOICE_LOOKAHEAD_FACTOR, FastConfirmationMode},
     test_utils::{
         AttestationStrategy, BeaconChainHarness, BlockStrategy, DiskHarnessType,
         fork_name_from_env, test_spec,
@@ -854,4 +854,49 @@ async fn falls_back_to_finalized_after_a_long_downtime() {
         finalized(&rig.node.chain),
         "a stale pre-restart root must not be used"
     );
+}
+
+/// The lookahead must not run the update for a slot that has not started.
+#[tokio::test]
+async fn lookahead_does_not_run_the_next_slot_update() {
+    if pre_bellatrix() {
+        return;
+    }
+    let db = tempdir().unwrap();
+    let harness = harness(store(&db));
+    harness.extend_slots(WARMUP_SLOTS as usize).await;
+    let chain = &harness.chain;
+    let fcr_state = || {
+        let guard = chain
+            .canonical_head
+            .fast_confirmation
+            .as_ref()
+            .unwrap()
+            .lock();
+        (guard.fcr.last_update_slot(), guard.roots.announced_root)
+    };
+
+    let slot = chain.slot().unwrap();
+    let before = fcr_state();
+    assert_eq!(before.0, Some(slot));
+    assert_ne!(before.1, finalized(chain));
+
+    let next_slot = slot + 1;
+    let lookahead = chain.slot_clock.slot_duration() / FORK_CHOICE_LOOKAHEAD_FACTOR;
+    harness.advance_to_slot_lookahead(next_slot, lookahead);
+    chain.recompute_head_at_slot(next_slot).await;
+    assert_eq!(fcr_state(), before, "the lookahead must not run FCR");
+
+    chain.recompute_head_at_current_slot().await;
+    assert_eq!(
+        fcr_state(),
+        before,
+        "FCR must not run while fork choice is ahead of the wall clock"
+    );
+
+    chain
+        .slot_clock
+        .set_current_time(chain.slot_clock.start_of(next_slot).unwrap());
+    chain.recompute_head_at_current_slot().await;
+    assert_eq!(fcr_state().0, Some(next_slot));
 }
