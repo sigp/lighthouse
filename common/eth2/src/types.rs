@@ -13,7 +13,7 @@ use bls::{PublicKeyBytes, SecretKey, Signature, SignatureBytes};
 use context_deserialize::{ContextDeserialize, context_deserialize};
 #[cfg(feature = "network")]
 use enr::{CombinedKey, Enr};
-use fork_choice::PayloadStatus;
+use fork_choice::{ExecutionVerdict, PayloadStatus};
 #[cfg(feature = "network")]
 use libp2p::multiaddr::Multiaddr;
 use lighthouse_version::{COMMIT_PREFIX, client_name};
@@ -1350,7 +1350,8 @@ impl<'de> ContextDeserialize<'de, ForkName> for SsePayloadAttributes {
             | ForkName::Electra
             | ForkName::Fulu
             | ForkName::Gloas
-            | ForkName::Heze => {
+            | ForkName::Heze
+            | ForkName::Izar => {
                 Self::V3(Deserialize::deserialize(deserializer).map_err(convert_err)?)
             }
         })
@@ -1833,6 +1834,56 @@ pub struct ForkChoiceExtraData {
     pub best_descendant: Option<Hash256>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ForkChoiceV2 {
+    pub justified_checkpoint: Checkpoint,
+    pub finalized_checkpoint: Checkpoint,
+    pub fork_choice_nodes: Vec<ForkChoiceNodeV2>,
+    pub extra_data: ForkChoiceExtraDataV2,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ForkChoiceExtraDataV2 {
+    pub head_root: Hash256,
+    pub head_payload_status: PayloadStatus,
+    pub proposer_boost_root: Hash256,
+    pub unrealized_justified_checkpoint: Checkpoint,
+    pub unrealized_finalized_checkpoint: Checkpoint,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ForkChoiceNodeV2 {
+    pub slot: Slot,
+    pub block_root: Hash256,
+    pub payload_status: PayloadStatus,
+    pub parent_root: Hash256,
+    pub parent_payload_status: Option<PayloadStatus>,
+    pub justified_checkpoint: Checkpoint,
+    pub finalized_checkpoint: Checkpoint,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub weight: u64,
+    // v1 reports the block's raw `ExecutionStatus` whereas `ExecutionVerdict` is the validity of
+    // the node's chain as resolved by fork choice
+    pub validity: ExecutionVerdict,
+    pub execution_block_hash: ExecutionBlockHash,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub payload_attester_count: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub payload_availability_yes_count: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub payload_data_availability_yes_count: u64,
+    pub extra_data: ForkChoiceNodeExtraDataV2,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ForkChoiceNodeExtraDataV2 {
+    pub target_root: Hash256,
+    pub state_root: Hash256,
+    pub unrealized_justified_checkpoint: Option<Checkpoint>,
+    pub unrealized_finalized_checkpoint: Option<Checkpoint>,
+    pub execution_status: String,
+}
+
 #[derive(Copy, Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BroadcastValidation {
@@ -1889,86 +1940,6 @@ pub mod serde_status_code {
     {
         let status_code = u16::deserialize(de)?;
         StatusCode::try_from(status_code).map_err(D::Error::custom)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ssz::Encode;
-
-    #[test]
-    fn query_vec() {
-        assert_eq!(
-            QueryVec::try_from("0,1,2".to_string()).unwrap(),
-            QueryVec {
-                values: vec![0_u64, 1, 2]
-            }
-        );
-    }
-
-    #[test]
-    fn parse_accept_header_content() {
-        assert_eq!(
-            Accept::from_str("application/json; charset=utf-8").unwrap(),
-            Accept::Json
-        );
-
-        assert_eq!(
-            Accept::from_str("text/plain,application/octet-stream;q=0.3,application/json;q=0.9")
-                .unwrap(),
-            Accept::Json
-        );
-
-        assert_eq!(
-            Accept::from_str("text/plain"),
-            Err("accept header is not supported".to_string())
-        );
-
-        assert_eq!(
-            Accept::from_str("application/json;message=\"Hello, world!\";q=0.3,*/*;q=0.6").unwrap(),
-            Accept::Any
-        );
-    }
-
-    #[test]
-    fn ssz_signed_block_contents_pre_deneb() {
-        type E = Spec;
-        let spec = ForkName::Capella.make_genesis_spec(E::default_spec());
-
-        let block: PublishBlockRequest<E> = Arc::new(SignedBeaconBlock::from_block(
-            BeaconBlock::<E>::Capella(BeaconBlockCapella::empty(&spec)),
-            Signature::empty(),
-        ))
-        .try_into()
-        .expect("should convert into signed block contents");
-
-        let decoded: PublishBlockRequest<E> =
-            PublishBlockRequest::from_ssz_bytes(&block.as_ssz_bytes(), ForkName::Capella)
-                .expect("should decode Block");
-        assert!(matches!(decoded, PublishBlockRequest::Block(_)));
-    }
-
-    #[test]
-    fn ssz_signed_block_contents_with_blobs() {
-        type E = Spec;
-        let spec = ForkName::Deneb.make_genesis_spec(E::default_spec());
-
-        let block = SignedBeaconBlock::from_block(
-            BeaconBlock::<E>::Deneb(BeaconBlockDeneb::empty(&spec)),
-            Signature::empty(),
-        );
-        let blobs = BlobsList::<E>::try_from(vec![Blob::<E>::default()]).unwrap();
-        let kzg_proofs = KzgProofs::<E>::try_from(vec![KzgProof::empty()]).unwrap();
-        let signed_block_contents =
-            PublishBlockRequest::new(Arc::new(block), Some((kzg_proofs, blobs)));
-
-        let decoded: PublishBlockRequest<E> = PublishBlockRequest::from_ssz_bytes(
-            &signed_block_contents.as_ssz_bytes(),
-            ForkName::Deneb,
-        )
-        .expect("should decode BlockAndBlobSidecars");
-        assert!(matches!(decoded, PublishBlockRequest::BlockContents(_)));
     }
 }
 
@@ -2061,7 +2032,7 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for BlockAndEnvelope<E> 
         #[serde(bound = "E: EthSpec")]
         struct Helper<E: EthSpec> {
             block: serde_json::Value,
-            execution_payload_envelope: ExecutionPayloadEnvelope<E>,
+            execution_payload_envelope: serde_json::Value,
             kzg_proofs: KzgProofs<E>,
             #[serde(with = "ssz_types::serde_utils::list_of_hex_fixed_vec")]
             blobs: BlobsList<E>,
@@ -2070,10 +2041,15 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for BlockAndEnvelope<E> 
 
         let block = BeaconBlock::context_deserialize(helper.block, context)
             .map_err(serde::de::Error::custom)?;
+        let execution_payload_envelope = ExecutionPayloadEnvelope::context_deserialize(
+            helper.execution_payload_envelope,
+            context,
+        )
+        .map_err(serde::de::Error::custom)?;
 
         Ok(Self {
             block,
-            execution_payload_envelope: helper.execution_payload_envelope,
+            execution_payload_envelope,
             kzg_proofs: helper.kzg_proofs,
             blobs: helper.blobs,
         })
@@ -2086,14 +2062,16 @@ impl<E: EthSpec> BlockAndEnvelope<E> {
         let mut builder = ssz::SszDecoderBuilder::new(bytes);
 
         builder.register_anonymous_variable_length_item()?;
-        builder.register_type::<ExecutionPayloadEnvelope<E>>()?;
+        builder.register_anonymous_variable_length_item()?;
         builder.register_type::<KzgProofs<E>>()?;
         builder.register_type::<BlobsList<E>>()?;
 
         let mut decoder = builder.build()?;
         let block = decoder
             .decode_next_with(|bytes| BeaconBlock::from_ssz_bytes_for_fork(bytes, fork_name))?;
-        let execution_payload_envelope = decoder.decode_next()?;
+        let execution_payload_envelope = decoder.decode_next_with(|bytes| {
+            ExecutionPayloadEnvelope::from_ssz_bytes_by_fork(bytes, fork_name)
+        })?;
         let kzg_proofs = decoder.decode_next()?;
         let blobs = decoder.decode_next()?;
 
@@ -2135,13 +2113,62 @@ impl<E: EthSpec> ProduceBlockV4Response<E> {
 /// A signed execution payload envelope bundled with blobs and KZG proofs for stateless
 /// publishing via `POST beacon/execution_payload_envelopes`, used when the receiving beacon node
 /// does not have the blobs cached.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Serialize, Encode)]
 #[serde(bound = "E: EthSpec")]
 pub struct SignedExecutionPayloadEnvelopeContents<E: EthSpec> {
     pub signed_execution_payload_envelope: SignedExecutionPayloadEnvelope<E>,
     pub kzg_proofs: KzgProofs<E>,
     #[serde(with = "ssz_types::serde_utils::list_of_hex_fixed_vec")]
     pub blobs: BlobsList<E>,
+}
+
+impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName>
+    for SignedExecutionPayloadEnvelopeContents<E>
+{
+    fn context_deserialize<D>(deserializer: D, context: ForkName) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(bound = "E: EthSpec")]
+        struct Helper<E: EthSpec> {
+            signed_execution_payload_envelope: serde_json::Value,
+            kzg_proofs: KzgProofs<E>,
+            #[serde(with = "ssz_types::serde_utils::list_of_hex_fixed_vec")]
+            blobs: BlobsList<E>,
+        }
+        let helper = Helper::<E>::deserialize(deserializer).map_err(serde::de::Error::custom)?;
+
+        Ok(Self {
+            signed_execution_payload_envelope: SignedExecutionPayloadEnvelope::context_deserialize(
+                helper.signed_execution_payload_envelope,
+                context,
+            )
+            .map_err(serde::de::Error::custom)?,
+            kzg_proofs: helper.kzg_proofs,
+            blobs: helper.blobs,
+        })
+    }
+}
+
+impl<E: EthSpec> SignedExecutionPayloadEnvelopeContents<E> {
+    /// SSZ decode with fork variant passed in explicitly (the envelope is fork-versioned).
+    pub fn from_ssz_bytes_for_fork(bytes: &[u8], fork_name: ForkName) -> Result<Self, DecodeError> {
+        let mut builder = ssz::SszDecoderBuilder::new(bytes);
+
+        builder.register_anonymous_variable_length_item()?;
+        builder.register_type::<KzgProofs<E>>()?;
+        builder.register_type::<BlobsList<E>>()?;
+
+        let mut decoder = builder.build()?;
+        Ok(Self {
+            signed_execution_payload_envelope: decoder.decode_next_with(|bytes| {
+                SignedExecutionPayloadEnvelope::from_ssz_bytes_by_fork(bytes, fork_name)
+            })?,
+            kzg_proofs: decoder.decode_next()?,
+            blobs: decoder.decode_next()?,
+        })
+    }
 }
 
 impl<E: EthSpec> FullBlockContents<E> {
@@ -2931,6 +2958,7 @@ mod test {
             ExecutionPayload::Fulu(ExecutionPayloadFulu::<Spec>::arbitrary(&mut u).unwrap()),
             ExecutionPayload::Gloas(ExecutionPayloadGloas::<Spec>::arbitrary(&mut u).unwrap()),
             ExecutionPayload::Heze(ExecutionPayloadHeze::<Spec>::arbitrary(&mut u).unwrap()),
+            ExecutionPayload::Izar(ExecutionPayloadIzar::<Spec>::arbitrary(&mut u).unwrap()),
         ];
         let merged_forks = &ForkName::list_all()[2..];
         assert_eq!(
@@ -3002,6 +3030,16 @@ mod test {
                     blobs_bundle,
                 }
             },
+            {
+                let execution_payload = ExecutionPayload::Izar(
+                    ExecutionPayloadIzar::<Spec>::arbitrary(&mut u).unwrap(),
+                );
+                let blobs_bundle = BlobsBundle::<Spec>::arbitrary(&mut u).unwrap();
+                ExecutionPayloadAndBlobs {
+                    execution_payload,
+                    blobs_bundle,
+                }
+            },
         ];
         let blob_forks = &ForkName::list_all()[4..];
 
@@ -3030,5 +3068,83 @@ mod test {
     ) {
         let roundtrip = O::context_deserialize::<D>(deserializer, fork_name).unwrap();
         assert_eq!(original, roundtrip);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ssz::Encode;
+
+    #[test]
+    fn query_vec() {
+        assert_eq!(
+            QueryVec::try_from("0,1,2".to_string()).unwrap(),
+            QueryVec {
+                values: vec![0_u64, 1, 2]
+            }
+        );
+    }
+
+    #[test]
+    fn parse_accept_header_content() {
+        assert_eq!(
+            Accept::from_str("application/json; charset=utf-8").unwrap(),
+            Accept::Json
+        );
+
+        assert_eq!(
+            Accept::from_str("text/plain,application/octet-stream;q=0.3,application/json;q=0.9")
+                .unwrap(),
+            Accept::Json
+        );
+
+        assert_eq!(
+            Accept::from_str("text/plain"),
+            Err("accept header is not supported".to_string())
+        );
+
+        assert_eq!(
+            Accept::from_str("application/json;message=\"Hello, world!\";q=0.3,*/*;q=0.6").unwrap(),
+            Accept::Any
+        );
+    }
+
+    #[test]
+    fn ssz_signed_block_contents_pre_deneb() {
+        type E = Spec;
+        let spec = ForkName::Capella.make_genesis_spec(E::default_spec());
+
+        let block: PublishBlockRequest<E> = Arc::new(SignedBeaconBlock::with_empty_signature(
+            BeaconBlock::<E>::Capella(BeaconBlockCapella::empty(&spec)),
+        ))
+        .try_into()
+        .expect("should convert into signed block contents");
+
+        let decoded: PublishBlockRequest<E> =
+            PublishBlockRequest::from_ssz_bytes(&block.as_ssz_bytes(), ForkName::Capella)
+                .expect("should decode Block");
+        assert!(matches!(decoded, PublishBlockRequest::Block(_)));
+    }
+
+    #[test]
+    fn ssz_signed_block_contents_with_blobs() {
+        type E = Spec;
+        let spec = ForkName::Deneb.make_genesis_spec(E::default_spec());
+
+        let block = SignedBeaconBlock::with_empty_signature(BeaconBlock::<E>::Deneb(
+            BeaconBlockDeneb::empty(&spec),
+        ));
+        let blobs = BlobsList::<E>::try_from(vec![Blob::<E>::default()]).unwrap();
+        let kzg_proofs = KzgProofs::<E>::try_from(vec![KzgProof::empty()]).unwrap();
+        let signed_block_contents =
+            PublishBlockRequest::new(Arc::new(block), Some((kzg_proofs, blobs)));
+
+        let decoded: PublishBlockRequest<E> = PublishBlockRequest::from_ssz_bytes(
+            &signed_block_contents.as_ssz_bytes(),
+            ForkName::Deneb,
+        )
+        .expect("should decode BlockAndBlobSidecars");
+        assert!(matches!(decoded, PublishBlockRequest::BlockContents(_)));
     }
 }

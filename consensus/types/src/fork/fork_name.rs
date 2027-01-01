@@ -6,7 +6,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use ssz_derive::{Decode, Encode};
 
-use crate::core::{ChainSpec, Epoch};
+use crate::core::{ChainSpec, Epoch, GasLimitSchedule};
 
 #[derive(
     Debug, Clone, Copy, Decode, Encode, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
@@ -24,6 +24,7 @@ pub enum ForkName {
     Fulu,
     Gloas,
     Heze,
+    Izar,
 }
 
 impl ForkName {
@@ -38,6 +39,7 @@ impl ForkName {
             ForkName::Fulu,
             ForkName::Gloas,
             ForkName::Heze,
+            ForkName::Izar,
         ]
     }
 
@@ -73,7 +75,9 @@ impl ForkName {
                 spec.electra_fork_epoch = None;
                 spec.fulu_fork_epoch = None;
                 spec.gloas_fork_epoch = None;
+                spec.gas_limit_schedule = GasLimitSchedule::default();
                 spec.heze_fork_epoch = None;
+                spec.izar_fork_epoch = None;
                 spec
             }
             ForkName::Altair => {
@@ -84,7 +88,9 @@ impl ForkName {
                 spec.electra_fork_epoch = None;
                 spec.fulu_fork_epoch = None;
                 spec.gloas_fork_epoch = None;
+                spec.gas_limit_schedule = GasLimitSchedule::default();
                 spec.heze_fork_epoch = None;
+                spec.izar_fork_epoch = None;
                 spec
             }
             ForkName::Bellatrix => {
@@ -95,7 +101,9 @@ impl ForkName {
                 spec.electra_fork_epoch = None;
                 spec.fulu_fork_epoch = None;
                 spec.gloas_fork_epoch = None;
+                spec.gas_limit_schedule = GasLimitSchedule::default();
                 spec.heze_fork_epoch = None;
+                spec.izar_fork_epoch = None;
                 spec
             }
             ForkName::Capella => {
@@ -106,7 +114,9 @@ impl ForkName {
                 spec.electra_fork_epoch = None;
                 spec.fulu_fork_epoch = None;
                 spec.gloas_fork_epoch = None;
+                spec.gas_limit_schedule = GasLimitSchedule::default();
                 spec.heze_fork_epoch = None;
+                spec.izar_fork_epoch = None;
                 spec
             }
             ForkName::Deneb => {
@@ -117,7 +127,9 @@ impl ForkName {
                 spec.electra_fork_epoch = None;
                 spec.fulu_fork_epoch = None;
                 spec.gloas_fork_epoch = None;
+                spec.gas_limit_schedule = GasLimitSchedule::default();
                 spec.heze_fork_epoch = None;
+                spec.izar_fork_epoch = None;
                 spec
             }
             ForkName::Electra => {
@@ -128,7 +140,9 @@ impl ForkName {
                 spec.electra_fork_epoch = Some(Epoch::new(0));
                 spec.fulu_fork_epoch = None;
                 spec.gloas_fork_epoch = None;
+                spec.gas_limit_schedule = GasLimitSchedule::default();
                 spec.heze_fork_epoch = None;
+                spec.izar_fork_epoch = None;
                 spec
             }
             ForkName::Fulu => {
@@ -139,7 +153,9 @@ impl ForkName {
                 spec.electra_fork_epoch = Some(Epoch::new(0));
                 spec.fulu_fork_epoch = Some(Epoch::new(0));
                 spec.gloas_fork_epoch = None;
+                spec.gas_limit_schedule = GasLimitSchedule::default();
                 spec.heze_fork_epoch = None;
+                spec.izar_fork_epoch = None;
                 spec
             }
             ForkName::Gloas => {
@@ -151,6 +167,7 @@ impl ForkName {
                 spec.fulu_fork_epoch = Some(Epoch::new(0));
                 spec.gloas_fork_epoch = Some(Epoch::new(0));
                 spec.heze_fork_epoch = None;
+                spec.izar_fork_epoch = None;
                 spec
             }
             ForkName::Heze => {
@@ -162,6 +179,19 @@ impl ForkName {
                 spec.fulu_fork_epoch = Some(Epoch::new(0));
                 spec.gloas_fork_epoch = Some(Epoch::new(0));
                 spec.heze_fork_epoch = Some(Epoch::new(0));
+                spec.izar_fork_epoch = None;
+                spec
+            }
+            ForkName::Izar => {
+                spec.altair_fork_epoch = Some(Epoch::new(0));
+                spec.bellatrix_fork_epoch = Some(Epoch::new(0));
+                spec.capella_fork_epoch = Some(Epoch::new(0));
+                spec.deneb_fork_epoch = Some(Epoch::new(0));
+                spec.electra_fork_epoch = Some(Epoch::new(0));
+                spec.fulu_fork_epoch = Some(Epoch::new(0));
+                spec.gloas_fork_epoch = Some(Epoch::new(0));
+                spec.heze_fork_epoch = Some(Epoch::new(0));
+                spec.izar_fork_epoch = Some(Epoch::new(0));
                 spec
             }
         }
@@ -181,6 +211,7 @@ impl ForkName {
             ForkName::Fulu => Some(ForkName::Electra),
             ForkName::Gloas => Some(ForkName::Fulu),
             ForkName::Heze => Some(ForkName::Gloas),
+            ForkName::Izar => Some(ForkName::Heze),
         }
     }
 
@@ -197,7 +228,8 @@ impl ForkName {
             ForkName::Electra => Some(ForkName::Fulu),
             ForkName::Fulu => Some(ForkName::Gloas),
             ForkName::Gloas => Some(ForkName::Heze),
-            ForkName::Heze => None,
+            ForkName::Heze => Some(ForkName::Izar),
+            ForkName::Izar => None,
         }
     }
 
@@ -231,6 +263,10 @@ impl ForkName {
 
     pub fn heze_enabled(self) -> bool {
         self >= ForkName::Heze
+    }
+
+    pub fn izar_enabled(self) -> bool {
+        self >= ForkName::Izar
     }
 
     pub fn fork_ascii(self) {
@@ -288,6 +324,7 @@ impl FromStr for ForkName {
             "fulu" => ForkName::Fulu,
             "gloas" => ForkName::Gloas,
             "heze" => ForkName::Heze,
+            "izar" => ForkName::Izar,
             _ => return Err(format!("unknown fork name: {}", fork_name)),
         })
     }
@@ -305,6 +342,7 @@ impl Display for ForkName {
             ForkName::Fulu => "fulu".fmt(f),
             ForkName::Gloas => "gloas".fmt(f),
             ForkName::Heze => "heze".fmt(f),
+            ForkName::Izar => "izar".fmt(f),
         }
     }
 }

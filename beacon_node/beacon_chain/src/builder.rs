@@ -22,7 +22,6 @@ use crate::validator_pubkey_cache::ValidatorPubkeyCache;
 use crate::{
     BeaconChain, BeaconChainTypes, BeaconForkChoiceStore, BeaconSnapshot, ServerSentEventHandler,
 };
-use bls::Signature;
 use builder_client::Builders;
 use execution_layer::ExecutionLayer;
 use fixed_bytes::FixedBytesExtended;
@@ -1450,12 +1449,9 @@ fn make_genesis_block<E: EthSpec>(
         .update_tree_hash_cache()
         .map_err(|e| format!("Error hashing genesis state: {:?}", e))?;
 
-    Ok(SignedBeaconBlock::from_block(
-        block,
-        // Empty signature, which should NEVER be read. This isn't to-spec, but makes the genesis
-        // block consistent with every other block.
-        Signature::empty(),
-    ))
+    // Empty signature, which should NEVER be read. This isn't to-spec, but makes the genesis
+    // block consistent with every other block.
+    Ok(SignedBeaconBlock::with_empty_signature(block))
 }
 
 // Helper function to return more useful errors when reading from the database.
@@ -1642,7 +1638,7 @@ mod test {
         .expect("should build state");
 
         assert_eq!(
-            state.eth1_data().block_hash,
+            state.eth1_data().unwrap().block_hash,
             Hash256::from_slice(&[0x42; 32]),
             "eth1 block hash should be co-ordinated junk"
         );

@@ -18,7 +18,9 @@ use types::execution::{
     ExecutionProof, ExecutionProofEnvelope, NewPayloadRequest, PublicInput,
     STATELESS_INPUT_SCHEMA_ID, SignedExecutionProofEnvelope, VersionedHashes,
 };
-use types::{ChainSpec, Domain, EthSpec, Hash256, SignedRoot, Slot};
+use types::{
+    ChainSpec, Domain, EthSpec, ForkName, Hash256, SignedExecutionPayloadEnvelope, SignedRoot, Slot,
+};
 
 pub struct GossipVerificationContext<'a, T: BeaconChainTypes> {
     pub chain: &'a Arc<BeaconChain<T>>,
@@ -68,6 +70,12 @@ impl GossipVerifiedExecutionProof {
                 beacon_block_root: block_root,
             })?;
         let block_slot = proto_block.slot;
+
+        // TODO(EIP8025): EIP-8025 is only specified on Gloas.
+        let fork_name = ctx.spec.fork_name_at_slot::<T::EthSpec>(block_slot);
+        if fork_name != ForkName::Gloas {
+            return Err(Error::UnsupportedFork { fork_name });
+        }
 
         // [IGNORE] Deduplication rules, checked before any expensive work.
         match ctx
@@ -121,7 +129,6 @@ impl GossipVerifiedExecutionProof {
         }
 
         // [REJECT] The signature is valid with respect to the validator's public key.
-        let fork_name = ctx.spec.fork_name_at_slot::<T::EthSpec>(block_slot);
         let domain = ctx.spec.compute_domain(
             Domain::ExecutionProof,
             ctx.spec.fork_version_for_name(fork_name),
@@ -236,14 +243,18 @@ fn get_execution_proof<T: BeaconChainTypes>(
     proof_envelope: &ExecutionProofEnvelope,
     block_root: Hash256,
 ) -> Result<ExecutionProof, Error> {
-    let payload_envelope = chain
+    let signed_envelope = chain
         .store
         .get_signed_payload_envelope(&block_root)
         .map_err(|e| Error::BeaconChainError(Box::new(e.into())))?
         .ok_or(Error::PayloadUnavailable {
             beacon_block_root: block_root,
-        })?
-        .message;
+        })?;
+    let fork_name = signed_envelope.message().fork_name_unchecked();
+    let SignedExecutionPayloadEnvelope::Gloas(signed_envelope) = signed_envelope else {
+        return Err(Error::UnsupportedFork { fork_name });
+    };
+    let payload_envelope = signed_envelope.message;
 
     // Commitments live on the bid, not the envelope.
     let bid = load_gloas_payload_bid(block_root, chain)
@@ -253,8 +264,7 @@ fn get_execution_proof<T: BeaconChainTypes>(
         })?;
 
     let versioned_hashes = VersionedHashes::<T::EthSpec>::new(
-        bid.message
-            .blob_kzg_commitments
+        bid.blob_kzg_commitments
             .iter()
             .map(kzg_commitment_to_versioned_hash)
             .collect(),

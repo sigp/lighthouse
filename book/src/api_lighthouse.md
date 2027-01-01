@@ -196,6 +196,42 @@ There are two possible outcomes, depending on whether the beacon node is syncing
    }
    ```
 
+## `/lighthouse/attestation_weight`
+
+Returns the attestation weight per block for the current and next slot: the justified effective balance of the validators whose votes the beacon node has imported. Each validator counts once per slot, whether its vote came on its own or in an aggregate. The weight is computed when the route is called, from the votes fork choice has queued for slots it hasn't ticked past yet.
+
+```bash
+curl -X GET "http://localhost:5052/lighthouse/attestation_weight" -H  "accept: application/json" | jq
+```
+
+```json
+{
+  "data": {
+    "committee_weight_gwei": "1100000000000000",
+    "slots": [
+      {
+        "slot": "11495845",
+        "voters": "30712",
+        "equivocating_weight_gwei": "0",
+        "weights": [
+          {
+            "block_root": "0x26f8999d270dd4677c2a1c815361707157a531f6c599f78fa942c98b545e1799",
+            "payload_present": null,
+            "weight_gwei": "982784000000000"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+`committee_weight_gwei` is the justified total effective balance divided by slots per epoch. Spec thresholds are percentages of it, e.g. the `REORG_HEAD_WEIGHT_THRESHOLD` cut-off is 20% of it. From Gloas, `payload_present` splits the votes by whether they say the block's payload is present (`data.index == 1`). Votes for the block of their own slot always have index 0, so for those it says nothing about the payload.
+
+The weight is the beacon node's local view: it counts the votes this node imported. To see unaggregated attestations from every subnet early in the slot, run the beacon node with `--subscribe-all-subnets --import-all-attestations`; without them, most of the weight arrives with the aggregates. Fork choice ticks to the next slot about 500 ms before that slot starts on mainnet (1/24 of a slot). From then on the slot that's ending has no entry in the response, and its votes are no longer served. Votes for a block the node has not imported yet are only counted if the node imports the block and verifies them again before fork choice ticks past their slot. Validators that fork choice knows to have equivocated are not counted in `voters` or `weights`.
+
+`equivocating_weight_gwei` is the justified effective balance of the equivocating validators that voted in the slot, each counted once, including validators already slashed in the justified state. The spec's `is_head_weak` adds the equivocating validators of the head slot's committees to the head's weight before comparing it with the cut-off. To follow the spec for the block proposed in that slot, add `equivocating_weight_gwei` to its weight. It can be lower than the spec's figure, as it only counts equivocating validators that were active at the justified epoch and whose vote for the slot the node imported. Lighthouse's own proposer re-org check compares the block's weight alone. From Gloas, Lighthouse's proposer boost check adds the equivocating validators whose vote it was counting for the block when it learned of the equivocation, where the spec adds those in the head slot's committees.
+
 ## `/lighthouse/peers`
 
 ```bash

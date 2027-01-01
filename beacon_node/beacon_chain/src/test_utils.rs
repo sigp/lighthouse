@@ -805,6 +805,10 @@ pub fn mock_execution_layer_from_parts<E: EthSpec>(
         HARNESS_GENESIS_TIME
             + (spec.get_slot_duration().as_secs()) * E::slots_per_epoch() * epoch.as_u64()
     });
+    let izar_time = spec.izar_fork_epoch.map(|epoch| {
+        HARNESS_GENESIS_TIME
+            + (spec.get_slot_duration().as_secs()) * E::slots_per_epoch() * epoch.as_u64()
+    });
 
     let kzg = get_kzg(&spec);
 
@@ -816,6 +820,7 @@ pub fn mock_execution_layer_from_parts<E: EthSpec>(
         osaka_time,
         amsterdam_time,
         heze_time,
+        izar_time,
         Some(JwtKey::from_slice(&DEFAULT_JWT_SECRET).unwrap()),
         spec,
         Some(kzg),
@@ -1373,7 +1378,11 @@ where
             execution_payment: 0,
             blob_kzg_commitments: Default::default(),
             // Commit to empty execution requests so an envelope answering this bid can exist.
-            execution_requests_root: ExecutionRequestsGloas::<E>::default().tree_hash_root(),
+            execution_requests_root: ExecutionRequests::<E>::empty(
+                self.spec.fork_name_at_slot::<E>(slot),
+            )
+            .expect("Gloas bids use post-Electra requests")
+            .tree_hash_root(),
         };
 
         let builder_pubkey = state
@@ -1433,13 +1442,16 @@ where
             slot_number: post_state.slot(),
             ..Default::default()
         };
-        let envelope = ExecutionPayloadEnvelope {
+        let fork_name = block.fork_name_unchecked();
+        let envelope = ExecutionPayloadEnvelope::new(
+            fork_name,
             payload,
-            execution_requests: ExecutionRequestsGloas::default(),
-            builder_index: bid.builder_index,
-            beacon_block_root: block.canonical_root(),
-            parent_beacon_block_root: post_state.latest_block_header().parent_root,
-        };
+            ExecutionRequests::empty(fork_name).expect("Gloas and later forks have requests"),
+            bid.builder_index,
+            block.canonical_root(),
+            post_state.latest_block_header().parent_root,
+        )
+        .expect("empty requests match the block's fork");
 
         let builder_pubkey = post_state
             .get_builder(bid.builder_index)
@@ -1458,10 +1470,7 @@ where
             post_state.genesis_validators_root(),
         );
         let signature = keypair.sk.sign(envelope.signing_root(domain));
-        SignedExecutionPayloadEnvelope {
-            message: envelope,
-            signature,
-        }
+        SignedExecutionPayloadEnvelope::from_envelope(envelope, signature)
     }
 
     /// Insert a gossip bid from `builder_index` into the chain's bid cache and produce a block
@@ -1493,9 +1502,8 @@ where
                 .0
                 .message()
                 .body()
-                .signed_execution_payload_bid()
+                .execution_payload_bid()
                 .expect("Gloas block should carry a bid")
-                .message
                 .builder_index,
             builder_index,
             "the external bid should have won block production"
@@ -1638,10 +1646,10 @@ where
                 );
                 let message = envelope.signing_root(domain);
                 let signature = self.validator_keypairs[proposer_index].sk.sign(message);
-                SignedExecutionPayloadEnvelope {
-                    message: Arc::unwrap_or_clone(envelope),
+                SignedExecutionPayloadEnvelope::from_envelope(
+                    Arc::unwrap_or_clone(envelope),
                     signature,
-                }
+                )
             });
 
         let block_contents: SignedBlockContentsTuple<E> = (signed_block, None);
@@ -1815,7 +1823,7 @@ where
             state_root: Hash256::zero(),
             body: BeaconBlockBodyBellatrix {
                 randao_reveal,
-                eth1_data: state.eth1_data().clone(),
+                eth1_data: state.eth1_data().unwrap().clone(),
                 graffiti: Graffiti::default(),
                 proposer_slashings: VariableList::empty(),
                 attester_slashings: VariableList::empty(),
@@ -3272,9 +3280,9 @@ where
         let deposit_data_list = VariableList::<_, U4294967296>::try_from(leaves.clone()).unwrap();
 
         // Setting the deposit_root to be the tree_hash_root of the VarList
-        state.eth1_data_mut().deposit_root = deposit_data_list.tree_hash_root();
-        state.eth1_data_mut().deposit_count = num_deposits as u64;
-        *state.eth1_deposit_index_mut() = 0;
+        state.eth1_data_mut().unwrap().deposit_root = deposit_data_list.tree_hash_root();
+        state.eth1_data_mut().unwrap().deposit_count = num_deposits as u64;
+        *state.eth1_deposit_index_mut().unwrap() = 0;
 
         // Building the merkle tree used for generating proofs
         let tree = MerkleTree::create(&leaves[..], self.spec.deposit_contract_tree_depth as usize);
@@ -3416,7 +3424,7 @@ where
             slot = %signed_envelope.slot(),
             "Processing execution payload envelope"
         );
-        let payload_block_hash = signed_envelope.message.payload.block_hash;
+        let payload_block_hash = signed_envelope.payload().block_hash;
 
         state_processing::envelope_processing::verify_execution_payload_envelope(
             state,
@@ -3435,12 +3443,11 @@ where
             .expect("should read block from store")
             .expect("block should exist in store");
 
-        let bid = &block
+        let bid = block
             .message()
             .body()
-            .signed_execution_payload_bid()
-            .expect("Gloas block should have a payload bid")
-            .message;
+            .execution_payload_bid()
+            .expect("Gloas block should have a payload bid");
 
         let versioned_hashes = bid
             .blob_kzg_commitments
@@ -3449,10 +3456,10 @@ where
             .collect();
 
         let request = NewPayloadRequest::Gloas(NewPayloadRequestGloas {
-            execution_payload: &signed_envelope.message.payload,
+            execution_payload: signed_envelope.payload(),
             versioned_hashes,
             parent_beacon_block_root: block.message().parent_root(),
-            execution_requests: &signed_envelope.message.execution_requests,
+            execution_requests: signed_envelope.execution_requests(),
         });
 
         self.chain
@@ -3528,7 +3535,7 @@ where
         // handles both shapes.
         let has_blobs = block.num_expected_blobs() > 0;
         if !has_blobs {
-            return if let Ok(bid) = block.message().body().signed_execution_payload_bid() {
+            return if let Ok(bid) = block.message().body().execution_payload_bid() {
                 let envelope = self
                     .chain
                     .get_payload_envelope(&block_root)
@@ -3560,7 +3567,7 @@ where
                 .unwrap()
                 .unwrap();
             let custody_columns = columns.into_iter().collect::<Vec<_>>();
-            if let Ok(bid) = block.message().body().signed_execution_payload_bid() {
+            if let Ok(bid) = block.message().body().execution_payload_bid() {
                 let envelope = self
                     .chain
                     .get_payload_envelope(&block_root)
@@ -3601,7 +3608,7 @@ where
         blob_items: Option<(KzgProofs<E>, BlobsList<E>)>,
     ) -> Result<RangeSyncBlock<E>, BlockError> {
         let block_root = block.canonical_root();
-        if let Ok(bid) = block.message().body().signed_execution_payload_bid() {
+        if let Ok(bid) = block.message().body().execution_payload_bid() {
             let columns = blob_items
                 .map(|_| generate_data_column_sidecars_from_block(&block, &self.spec))
                 .unwrap_or_default();
@@ -4557,9 +4564,8 @@ pub fn generate_data_column_sidecars_from_block<E: EthSpec>(
         let kzg_commitments = &block
             .message()
             .body()
-            .signed_execution_payload_bid()
+            .execution_payload_bid()
             .expect("Gloas block should have a payload bid")
-            .message
             .blob_kzg_commitments;
         if kzg_commitments.is_empty() {
             return vec![];

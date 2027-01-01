@@ -228,15 +228,14 @@ async fn gloas_block_production_parent_root_with_unadvanced_state() {
         assert_eq!(
             block
                 .body()
-                .signed_execution_payload_bid()
+                .execution_payload_bid()
                 .unwrap()
-                .message
                 .parent_block_hash,
             parent_bid.parent_block_hash,
         );
         let (envelope, _, _) = payload_contents.unwrap();
-        assert_eq!(envelope.parent_beacon_block_root, parent_root);
-        assert_eq!(envelope.payload.parent_hash, parent_bid.parent_block_hash);
+        assert_eq!(envelope.parent_beacon_block_root(), parent_root);
+        assert_eq!(envelope.payload().parent_hash, parent_bid.parent_block_hash);
     }
 }
 
@@ -900,7 +899,7 @@ async fn prepare_payload_generic(
     let mut unadvanced_full_state = unadvanced_empty_state.clone();
     apply_parent_execution_payload(
         &mut unadvanced_full_state,
-        &envelope.message.execution_requests,
+        envelope.execution_requests(),
         &spec,
     )
     .unwrap();
@@ -908,7 +907,7 @@ async fn prepare_payload_generic(
     let mut advanced_full_state = advanced_empty_state.clone();
     apply_parent_execution_payload(
         &mut advanced_full_state,
-        &envelope.message.execution_requests,
+        envelope.execution_requests(),
         &spec,
     )
     .unwrap();
@@ -1072,27 +1071,26 @@ async fn prepare_payload_generic(
     };
     let produced_execution_parent_hash = produced_block
         .body()
-        .signed_execution_payload_bid()
+        .execution_payload_bid()
         .unwrap()
-        .message
         .parent_block_hash;
     assert_eq!(
         produced_execution_parent_hash, expected_execution_parent_hash,
         "block production should independently select the {parent_payload_status:?} parent"
     );
 
-    assert_eq!(local_envelope.parent_beacon_block_root, head_root);
+    assert_eq!(local_envelope.parent_beacon_block_root(), head_root);
     assert_eq!(
-        local_envelope.beacon_block_root,
+        local_envelope.beacon_block_root(),
         produced_block.canonical_root()
     );
     assert_eq!(
-        local_envelope.payload.parent_hash,
+        local_envelope.payload().parent_hash,
         expected_execution_parent_hash
     );
-    assert_eq!(local_envelope.payload.slot_number, prepare_slot);
+    assert_eq!(local_envelope.payload().slot_number, prepare_slot);
 
-    let block_production_withdrawals = local_envelope.payload.withdrawals.to_vec();
+    let block_production_withdrawals = local_envelope.payload().withdrawals.to_vec();
     assert_eq!(
         block_production_withdrawals, payload_attributes_withdrawals,
         "block production and payload attributes should use identical withdrawals for the \
@@ -1383,7 +1381,7 @@ async fn gloas_block_production_caches_blobs_for_column_publishing() {
         Some(GraffitiPolicy::PreserveUserGraffiti),
     );
 
-    let (block, _post_state, _value, _payload_value, _payload_contents, _builder_url) = harness
+    let (block, _post_state, _value, _payload_value, payload_contents, _builder_url) = harness
         .chain
         .produce_block_on_state_gloas(
             state,
@@ -1400,7 +1398,7 @@ async fn gloas_block_production_caches_blobs_for_column_publishing() {
         .await
         .unwrap();
 
-    // The envelope + blobs should now be in the pending cache, keyed by the block root.
+    // The envelope, blobs and proofs should now be in the pending cache, keyed by the block root.
     let block_root = block.canonical_root();
     assert!(
         harness
@@ -1412,33 +1410,41 @@ async fn gloas_block_production_caches_blobs_for_column_publishing() {
         "Pending cache should contain an envelope for the produced block"
     );
 
-    // Take the blobs from the cache — this is what publish_execution_payload_envelope does.
-    let blobs = harness
+    // Take the blobs and proofs from the cache — this is what publish_execution_payload_envelope
+    // does.
+    let blobs_and_proofs = harness
         .chain
         .pending_payload_envelopes
         .write()
-        .take_blobs(block_root);
+        .take_blobs_and_proofs(block_root);
 
     assert!(
-        blobs.is_some(),
-        "Blobs should be cached alongside the envelope"
+        blobs_and_proofs.is_some(),
+        "Blobs and proofs should be cached alongside the envelope"
     );
 
-    let blobs = blobs.unwrap();
+    let (blobs, kzg_proofs) = blobs_and_proofs.unwrap();
     assert!(
         !blobs.is_empty(),
         "Blobs should be non-empty when min_blob_count >= 1"
     );
 
-    // Verify take_blobs is consume-once.
+    let (_, expected_proofs, _) =
+        payload_contents.expect("self-build should return the payload contents");
+    assert_eq!(
+        kzg_proofs, expected_proofs,
+        "Cached proofs should match the ones returned by block production"
+    );
+
+    // Verify take_blobs_and_proofs is consume-once.
     let second_take = harness
         .chain
         .pending_payload_envelopes
         .write()
-        .take_blobs(block_root);
+        .take_blobs_and_proofs(block_root);
     assert!(
         second_take.is_none(),
-        "Blobs should only be consumable once"
+        "Blobs and proofs should only be consumable once"
     );
 
     // The envelope should still be in the cache after taking blobs.
@@ -1641,7 +1647,7 @@ async fn self_built_payload_uses_preferred_fee_recipient() {
     let (_, envelope, _) = harness.make_block_with_envelope(state, proposal_slot).await;
     let envelope = envelope.expect("Gloas block should have an envelope");
     assert_eq!(
-        envelope.message.payload.fee_recipient,
+        envelope.message().payload().fee_recipient,
         preferred_fee_recipient
     );
 }

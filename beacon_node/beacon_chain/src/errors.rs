@@ -79,6 +79,7 @@ pub enum BeaconChainError {
     SyncCommitteeMessageValidationError(SyncCommitteeMessageValidationError),
     ExitValidationError(ExitValidationError),
     ProposerSlashingValidationError(ProposerSlashingValidationError),
+    AttesterSlashingsDisabled,
     AttesterSlashingValidationError(AttesterSlashingValidationError),
     BlsExecutionChangeValidationError(BlsExecutionChangeValidationError),
     MissingFinalizedStateRoot(Slot),
@@ -296,6 +297,7 @@ easy_from_to!(AttestationError, BeaconChainError);
 
 #[derive(Debug)]
 pub enum BlockProductionError {
+    InconsistentFork(InconsistentFork),
     UnableToGetBlockRootFromState,
     UnableToReadSlot,
     /// No viable payload bid was available (no local build and no eligible external bid).
@@ -342,6 +344,7 @@ pub enum BlockProductionError {
     GloasNotImplemented(String),
     // TODO(heze): Remove this once Heze is implemented
     HezeNotImplemented(String),
+    IzarNotImplemented(String),
 }
 
 easy_from_to!(BlockProcessingError, BlockProductionError);

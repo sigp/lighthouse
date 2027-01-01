@@ -462,13 +462,10 @@ pub fn blobs_to_partial_data_columns<E: EthSpec>(
             build_partial_data_columns_fulu(header, blob_cells_and_proofs_vec, spec)
                 .map_err(DataColumnSidecarError::BuildSidecarFailed)
         }
-        PartialHeaderOrBid::Bid(bid) => build_partial_data_columns_gloas(
-            block_root,
-            bid.message.slot,
-            blob_cells_and_proofs_vec,
-            spec,
-        )
-        .map_err(DataColumnSidecarError::BuildSidecarFailed),
+        PartialHeaderOrBid::Bid(bid) => {
+            build_partial_data_columns_gloas(block_root, bid.slot, blob_cells_and_proofs_vec, spec)
+                .map_err(DataColumnSidecarError::BuildSidecarFailed)
+        }
     }
 }
 
@@ -959,7 +956,6 @@ mod test {
         reconstruct_blob_sidecars, reconstruct_data_columns,
         validate_data_columns_with_commitments, validate_full_data_columns,
     };
-    use bls::Signature;
     use eth2::types::BlobsBundle;
     use execution_layer::test_utils::generate_blobs;
     use kzg::{Kzg, KzgCommitment, trusted_setup::get_trusted_setup};
@@ -1348,7 +1344,7 @@ mod test {
             KzgCommitments::<E>::new(vec![KzgCommitment::empty_for_testing(); num_of_blobs])
                 .unwrap();
 
-        let mut signed_block = SignedBeaconBlock::from_block(block, Signature::empty());
+        let mut signed_block = SignedBeaconBlock::with_empty_signature(block);
         let fork = signed_block.fork_name_unchecked();
         let (blobs_bundle, _) = generate_blobs::<E>(num_of_blobs, fork).unwrap();
         let BlobsBundle {

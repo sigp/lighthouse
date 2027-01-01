@@ -22,8 +22,7 @@
 use sensitive_url::SensitiveUrl;
 use std::sync::Arc;
 use types::{
-    EthSpec, ExecutionPayloadGloas, ExecutionRequestsGloas, SignedExecutionPayloadBid, Slot,
-    Uint256,
+    EthSpec, ExecutionPayloadGloas, ExecutionRequests, SignedExecutionPayloadBid, Slot, Uint256,
 };
 
 const GWEI_TO_WEI: u64 = 1_000_000_000;
@@ -39,11 +38,11 @@ fn gwei_to_wei(gwei: u64) -> Uint256 {
 /// Data needed to construct an `ExecutionPayloadEnvelope`, carried by the local candidate and
 /// materialized only if it wins.
 ///
-/// Fork-coupling seam: `payload`/`execution_requests` are concrete Gloas types. Selection never
-/// inspects them.
+/// Fork-coupling seam: `payload` is a concrete Gloas type. Selection never inspects `payload` or
+/// `execution_requests`.
 pub struct ExecutionPayloadData<E: EthSpec> {
     pub payload: ExecutionPayloadGloas<E>,
-    pub execution_requests: ExecutionRequestsGloas<E>,
+    pub execution_requests: ExecutionRequests<E>,
     pub builder_index: u64,
     pub slot: Slot,
     pub blobs_and_proofs: (types::BlobsList<E>, types::KzgProofs<E>),
@@ -272,7 +271,7 @@ mod tests {
     use super::*;
     use bls::Signature;
     use ssz_types::VariableList;
-    use types::{ExecutionPayloadBid, SignedExecutionPayloadBid, Spec};
+    use types::{ExecutionPayloadBid, ExecutionRequestsGloas, SignedExecutionPayloadBid, Spec};
 
     type TestSpec = Spec;
 
@@ -356,7 +355,7 @@ mod tests {
             },
             ExecutionPayloadData {
                 payload: ExecutionPayloadGloas::default(),
-                execution_requests: ExecutionRequestsGloas::default(),
+                execution_requests: ExecutionRequests::Gloas(ExecutionRequestsGloas::default()),
                 builder_index: LOCAL_BUILDER,
                 slot: Slot::new(0),
                 blobs_and_proofs: (VariableList::empty(), VariableList::empty()),

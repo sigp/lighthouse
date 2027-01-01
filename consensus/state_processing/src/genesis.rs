@@ -6,7 +6,7 @@ use crate::common::DepositDataTree;
 use crate::upgrade::electra::upgrade_state_to_electra;
 use crate::upgrade::{
     upgrade_to_altair, upgrade_to_bellatrix, upgrade_to_capella, upgrade_to_deneb, upgrade_to_fulu,
-    upgrade_to_gloas, upgrade_to_heze,
+    upgrade_to_gloas, upgrade_to_heze, upgrade_to_izar,
 };
 use fixed_bytes::FixedBytesExtended;
 use safe_arith::{ArithError, SafeArith};
@@ -40,7 +40,7 @@ pub fn initialize_beacon_state_from_eth1<E: EthSpec>(
         deposit_tree
             .push_leaf(deposit.data.tree_hash_root())
             .map_err(BlockProcessingError::MerkleTreeError)?;
-        state.eth1_data_mut().deposit_root = deposit_tree.root();
+        state.eth1_data_mut()?.deposit_root = deposit_tree.root();
         let Deposit { proof, data } = deposit;
         apply_deposit(&mut state, data, Some(proof), true, spec)?;
     }
@@ -189,10 +189,29 @@ pub fn initialize_beacon_state_from_eth1<E: EthSpec>(
         state.fork_mut().previous_version = spec.heze_fork_version;
     }
 
+    // Upgrade to izar if configured from genesis.
+    if spec
+        .izar_fork_epoch
+        .is_some_and(|fork_epoch| fork_epoch == E::genesis_epoch())
+    {
+        upgrade_to_izar(&mut state, spec)?;
+
+        // Remove intermediate Heze fork from `state.fork`.
+        state.fork_mut().previous_version = spec.izar_fork_version;
+    }
+
     // From Gloas onwards the genesis block body embeds `state.latest_execution_payload_bid`
     // (see `genesis_block`), so `latest_block_header.body_root` must be computed against the
     // final genesis fork, after every upgrade has run
-    if state.fork_name_unchecked().gloas_enabled() {
+    let fork_name = state.fork_name_unchecked();
+    if fork_name.gloas_enabled() {
+        // The upgrades keep the bid of the Gloas genesis state, with the root of empty Gloas requests.
+        let empty_requests = ExecutionRequests::<E>::empty(fork_name)
+            .map_err(BlockProcessingError::InconsistentStateFork)?;
+        state
+            .latest_execution_payload_bid_mut()?
+            .execution_requests_root = empty_requests.tree_hash_root();
+
         let genesis_body_root = genesis_block(&state, spec)?.body_root();
         state.latest_block_header_mut().body_root = genesis_body_root;
     }

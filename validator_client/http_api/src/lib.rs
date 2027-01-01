@@ -301,7 +301,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                     version: version_with_platform(),
                 }))
             })
-        });
+        })
+        .boxed();
 
     // GET lighthouse/health
     let get_lighthouse_health = warp::path("lighthouse")
@@ -313,7 +314,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                     .map(api_types::GenericResponse::from)
                     .map_err(warp_utils::reject::custom_bad_request)
             })
-        });
+        })
+        .boxed();
 
     // GET lighthouse/spec
     let get_lighthouse_spec = warp::path("lighthouse")
@@ -325,7 +327,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                 let config = ConfigAndPreset::from_chain_spec::<E>(&spec);
                 Ok(api_types::GenericResponse::from(config))
             })
-        });
+        })
+        .boxed();
 
     // GET lighthouse/validators
     let get_lighthouse_validators = warp::path("lighthouse")
@@ -348,7 +351,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
 
                 Ok(api_types::GenericResponse::from(validators))
             })
-        });
+        })
+        .boxed();
 
     // GET lighthouse/validators/{validator_pubkey}
     let get_lighthouse_validators_pubkey = warp::path("lighthouse")
@@ -380,7 +384,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                     Ok(api_types::GenericResponse::from(validator))
                 })
             },
-        );
+        )
+        .boxed();
 
     // GET lighthouse/ui/health
     let get_lighthouse_ui_health = warp::path("lighthouse")
@@ -397,7 +402,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                     sysinfo, val_dir, app_uptime,
                 )))
             })
-        });
+        })
+        .boxed();
 
     let get_lighthouse_ui_graffiti = warp::path("lighthouse")
         .and(warp::path("ui"))
@@ -428,7 +434,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                     Ok(api_types::GenericResponse::from(result))
                 })
             },
-        );
+        )
+        .boxed();
 
     // GET lighthouse/beacon/health
     let get_lighthouse_beacon_health = warp::path("lighthouse")
@@ -464,7 +471,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
 
                 blocking_json_task(move || Ok(api_types::GenericResponse::from(result))).await
             },
-        );
+        )
+        .boxed();
 
     // POST lighthouse/validators/
     let post_validators = warp::path("lighthouse")
@@ -508,7 +516,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                     }
                 })
             },
-        );
+        )
+        .boxed();
 
     // POST lighthouse/validators/mnemonic
     let post_validators_mnemonic = warp::path("lighthouse")
@@ -556,7 +565,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                     }
                 })
             },
-        );
+        )
+        .boxed();
 
     // POST lighthouse/validators/keystore
     let post_validators_keystore = warp::path("lighthouse")
@@ -646,7 +656,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                     }))
                 })
             },
-        );
+        )
+        .boxed();
 
     // POST lighthouse/validators/web3signer
     let post_validators_web3signer = warp::path("lighthouse")
@@ -698,7 +709,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                     }
                 })
             },
-        );
+        )
+        .boxed();
 
     // PATCH lighthouse/validators/{validator_pubkey}
     let patch_validators = warp::path("lighthouse")
@@ -819,7 +831,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                     }
                 })
             },
-        );
+        )
+        .boxed();
 
     // GET /lighthouse/auth
     let get_auth = warp::path("lighthouse").and(warp::path("auth").and(warp::path::end()));
@@ -831,7 +844,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                     token_path: token_path.display().to_string(),
                 })
             })
-        });
+        })
+        .boxed();
 
     // DELETE /lighthouse/keystores
     let delete_lighthouse_keystores = warp::path("lighthouse")
@@ -850,7 +864,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                     ))
                 }
             })
-        });
+        })
+        .boxed();
 
     // POST /lighthouse/beacon/update
     let post_lighthouse_beacon_update = warp::path("lighthouse")
@@ -907,7 +922,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
 
                 blocking_json_task(move || Ok(api_types::GenericResponse::from(response))).await
             },
-        );
+        )
+        .boxed();
 
     // Standard key-manager endpoints.
     let eth_v1 = warp::path("eth").and(warp::path("v1"));
@@ -950,7 +966,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                         })
                 })
             },
-        );
+        )
+        .boxed();
 
     // POST /eth/v1/validator/{pubkey}/feerecipient
     let post_fee_recipient = eth_v1
@@ -989,7 +1006,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                 })
             },
         )
-        .map(|reply| warp::reply::with_status(reply, warp::http::StatusCode::ACCEPTED));
+        .map(|reply| warp::reply::with_status(reply, warp::http::StatusCode::ACCEPTED))
+        .boxed();
 
     // DELETE /eth/v1/validator/{pubkey}/feerecipient
     let delete_fee_recipient = eth_v1
@@ -1025,7 +1043,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                 })
             },
         )
-        .map(|reply| warp::reply::with_status(reply, warp::http::StatusCode::NO_CONTENT));
+        .map(|reply| warp::reply::with_status(reply, warp::http::StatusCode::NO_CONTENT))
+        .boxed();
 
     // GET /eth/v1/validator/{pubkey}/builder_config
     let get_builder_config = eth_v1
@@ -1044,7 +1063,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                         .map(GenericResponse::from)
                 })
             },
-        );
+        )
+        .boxed();
 
     // POST /eth/v1/validator/{pubkey}/builder_config
     let post_builder_config = eth_v1
@@ -1072,7 +1092,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                     })
                 })
             },
-        );
+        )
+        .boxed();
 
     // DELETE /eth/v1/validator/{pubkey}/builder_config
     let delete_builder_config = eth_v1
@@ -1096,7 +1117,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                         })
                 })
             },
-        );
+        )
+        .boxed();
 
     // GET /eth/v1/validator/{pubkey}/gas_limit
     let get_gas_limit = eth_v1
@@ -1126,7 +1148,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                     }))
                 })
             },
-        );
+        )
+        .boxed();
 
     // POST /eth/v1/validator/{pubkey}/gas_limit
     let post_gas_limit = eth_v1
@@ -1165,7 +1188,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                 })
             },
         )
-        .map(|reply| warp::reply::with_status(reply, warp::http::StatusCode::ACCEPTED));
+        .map(|reply| warp::reply::with_status(reply, warp::http::StatusCode::ACCEPTED))
+        .boxed();
 
     // DELETE /eth/v1/validator/{pubkey}/gas_limit
     let delete_gas_limit = eth_v1
@@ -1201,7 +1225,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                 })
             },
         )
-        .map(|reply| warp::reply::with_status(reply, warp::http::StatusCode::NO_CONTENT));
+        .map(|reply| warp::reply::with_status(reply, warp::http::StatusCode::NO_CONTENT))
+        .boxed();
 
     // POST /eth/v1/validator/{pubkey}/voluntary_exit
     let post_validators_voluntary_exits = eth_v1
@@ -1236,7 +1261,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                     }
                 })
             },
-        );
+        )
+        .boxed();
 
     // GET /eth/v1/validator/{pubkey}/graffiti
     let get_graffiti = eth_v1
@@ -1258,7 +1284,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                     }))
                 })
             },
-        );
+        )
+        .boxed();
 
     // POST /eth/v1/validator/{pubkey}/graffiti
     let post_graffiti = eth_v1
@@ -1285,7 +1312,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                 })
             },
         )
-        .map(|reply| warp::reply::with_status(reply, warp::http::StatusCode::ACCEPTED));
+        .map(|reply| warp::reply::with_status(reply, warp::http::StatusCode::ACCEPTED))
+        .boxed();
 
     // DELETE /eth/v1/validator/{pubkey}/graffiti
     let delete_graffiti = eth_v1
@@ -1310,14 +1338,16 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                 })
             },
         )
-        .map(|reply| warp::reply::with_status(reply, warp::http::StatusCode::NO_CONTENT));
+        .map(|reply| warp::reply::with_status(reply, warp::http::StatusCode::NO_CONTENT))
+        .boxed();
 
     // GET /eth/v1/keystores
-    let get_std_keystores = std_keystores.and(validator_store_filter.clone()).then(
-        |validator_store: Arc<LighthouseValidatorStore<T, E>>| {
+    let get_std_keystores = std_keystores
+        .and(validator_store_filter.clone())
+        .then(|validator_store: Arc<LighthouseValidatorStore<T, E>>| {
             blocking_json_task(move || Ok(keystores::list(validator_store)))
-        },
-    );
+        })
+        .boxed();
 
     // POST /eth/v1/keystores
     let post_std_keystores = std_keystores
@@ -1339,7 +1369,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                     )
                 })
             },
-        );
+        )
+        .boxed();
 
     // DELETE /eth/v1/keystores
     let delete_std_keystores = std_keystores
@@ -1348,14 +1379,16 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
         .and(task_executor_filter.clone())
         .then(|request, validator_store, task_executor| {
             blocking_json_task(move || keystores::delete(request, validator_store, task_executor))
-        });
+        })
+        .boxed();
 
     // GET /eth/v1/remotekeys
-    let get_std_remotekeys = std_remotekeys.and(validator_store_filter.clone()).then(
-        |validator_store: Arc<LighthouseValidatorStore<T, E>>| {
+    let get_std_remotekeys = std_remotekeys
+        .and(validator_store_filter.clone())
+        .then(|validator_store: Arc<LighthouseValidatorStore<T, E>>| {
             blocking_json_task(move || Ok(remotekeys::list(validator_store)))
-        },
-    );
+        })
+        .boxed();
 
     // POST /eth/v1/remotekeys
     let post_std_remotekeys = std_remotekeys
@@ -1366,7 +1399,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
             blocking_json_task(move || {
                 remotekeys::import::<_, E>(request, validator_store, task_executor)
             })
-        });
+        })
+        .boxed();
 
     // DELETE /eth/v1/remotekeys
     let delete_std_remotekeys = std_remotekeys
@@ -1375,7 +1409,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
         .and(task_executor_filter)
         .then(|request, validator_store, task_executor| {
             blocking_json_task(move || remotekeys::delete(request, validator_store, task_executor))
-        });
+        })
+        .boxed();
 
     // Subscribe to get VC logs via Server side events
     // /lighthouse/logs
@@ -1420,7 +1455,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                     ))
                 }
             })
-        });
+        })
+        .boxed();
 
     let routes = warp::any()
         .and(authorization_header_filter)
@@ -1476,7 +1512,7 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                 )),
         )
         // The auth route and logs  are the only routes that are allowed to be accessed without the API token.
-        .or(warp::get().and(get_auth.or(get_log_events.boxed())))
+        .or(warp::get().and(get_auth.or(get_log_events)))
         // Maps errors into HTTP responses.
         .recover(warp_utils::reject::handle_rejection)
         // Add a `Server` header.

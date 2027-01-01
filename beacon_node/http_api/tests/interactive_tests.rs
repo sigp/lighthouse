@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use types::{
     Address, BlobsList, Epoch, EthSpec, ExecPayload, ExecutionBlockHash, ForkName, Hash256,
-    ProposerPreparationData, Slot, Spec,
+    KzgProofs, ProposerPreparationData, Slot, Spec,
 };
 
 type E = Spec;
@@ -1433,8 +1433,11 @@ async fn http_published_gloas_block_fetches_columns(
             .pending_payload_envelopes
             .write()
             .insert(PendingEnvelopeData {
-                envelope: Arc::new(envelope.message),
-                blobs: Some(Arc::new(BlobsList::<E>::default())),
+                envelope: Arc::new(envelope.deconstruct().0),
+                blobs_and_proofs: Some((
+                    Arc::new(BlobsList::<E>::default()),
+                    KzgProofs::<E>::default(),
+                )),
             });
     }
 
@@ -1530,9 +1533,8 @@ async fn envelope_publishes_retrieved_columns_awaiting_publication() {
     let commitments = block
         .message()
         .body()
-        .signed_execution_payload_bid()
+        .execution_payload_bid()
         .expect("Gloas block should have a bid")
-        .message
         .blob_kzg_commitments
         .clone();
     let blobs_bundle = harness

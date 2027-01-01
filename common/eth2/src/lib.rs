@@ -180,6 +180,17 @@ impl fmt::Display for BeaconNodeHttpClient {
     }
 }
 
+/// Parse the `Eth-Consensus-Version` header of a response.
+fn consensus_version_from_headers(headers: &HeaderMap) -> Result<ForkName, Error> {
+    headers
+        .get(CONSENSUS_VERSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<ForkName>().ok())
+        .ok_or_else(|| {
+            Error::InvalidHeaders("missing or invalid Eth-Consensus-Version header".into())
+        })
+}
+
 impl BeaconNodeHttpClient {
     pub fn new(server: SensitiveUrl, timeouts: Timeouts) -> Self {
         Self {
@@ -2816,9 +2827,21 @@ impl BeaconNodeHttpClient {
         self.get(path).await
     }
 
-    /// `GET v1/debug/fork_choice`
-    pub async fn get_debug_fork_choice(&self) -> Result<ForkChoice, Error> {
+    /// `GET v1/debug/fork_choice`(DEPRECATED POST-GLOAS)
+    pub async fn get_debug_fork_choice_v1(&self) -> Result<ForkChoice, Error> {
         let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("debug")
+            .push("fork_choice");
+
+        self.get(path).await
+    }
+
+    /// `GET v2/debug/fork_choice`
+    pub async fn get_debug_fork_choice(&self) -> Result<GenericResponse<ForkChoiceV2>, Error> {
+        let mut path = self.eth_path(V2)?;
 
         path.path_segments_mut()
             .map_err(|()| Error::InvalidUrl(self.server.clone()))?
@@ -3378,6 +3401,7 @@ impl BeaconNodeHttpClient {
         &self,
         slot: Slot,
         beacon_block_root: Hash256,
+        fork_name: ForkName,
     ) -> Result<ExecutionPayloadEnvelope<E>, Error> {
         let mut path = self.eth_path(V1)?;
 
@@ -3394,7 +3418,8 @@ impl BeaconNodeHttpClient {
 
         let response_bytes = opt_response.ok_or(Error::StatusCode(StatusCode::NOT_FOUND))?;
 
-        ExecutionPayloadEnvelope::from_ssz_bytes(&response_bytes).map_err(Error::InvalidSsz)
+        ExecutionPayloadEnvelope::from_ssz_bytes_by_fork(&response_bytes, fork_name)
+            .map_err(Error::InvalidSsz)
     }
 
     /// Path for `v1/beacon/execution_payload_envelopes`
@@ -3627,15 +3652,18 @@ impl BeaconNodeHttpClient {
         block_id: BlockId,
     ) -> Result<Option<SignedExecutionPayloadEnvelope<E>>, Error> {
         let path = self.get_beacon_execution_payload_envelopes_path(block_id)?;
-        let opt_response = self
-            .get_bytes_opt_accept_header(path, Accept::Ssz, self.timeouts.get_beacon_blocks_ssz)
-            .await?;
-        match opt_response {
-            Some(bytes) => SignedExecutionPayloadEnvelope::from_ssz_bytes(&bytes)
-                .map(Some)
-                .map_err(Error::InvalidSsz),
-            None => Ok(None),
-        }
+        self.get_response_with_response_headers(
+            path,
+            Accept::Ssz,
+            self.timeouts.get_beacon_blocks_ssz,
+            |response, headers| async move {
+                let fork_name = consensus_version_from_headers(&headers)?;
+                let bytes = response.bytes().await?;
+                SignedExecutionPayloadEnvelope::from_ssz_bytes_by_fork(&bytes, fork_name)
+                    .map_err(Error::InvalidSsz)
+            },
+        )
+        .await
     }
 
     /// `GET v2/validator/blocks/{slot}` in ssz format
@@ -3961,15 +3989,7 @@ impl BeaconNodeHttpClient {
             Accept::Ssz,
             self.timeouts.attestation,
             |response, headers| async move {
-                let fork_name = headers
-                    .get(CONSENSUS_VERSION_HEADER)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<ForkName>().ok())
-                    .ok_or_else(|| {
-                        Error::InvalidHeaders(
-                            "missing or invalid Eth-Consensus-Version header".into(),
-                        )
-                    })?;
+                let fork_name = consensus_version_from_headers(&headers)?;
                 let bytes = response.bytes().await?.into_iter().collect::<Vec<_>>();
                 let attestation = if fork_name.electra_enabled() {
                     AttestationElectra::<E>::from_ssz_bytes(&bytes)

@@ -319,10 +319,7 @@ fn builder_bid_timeout_default() {
     CommandLineTest::new()
         .run_with_zero_port()
         .with_config(|config| {
-            assert_eq!(
-                config.chain.builder_bid_timeout,
-                Duration::from_millis(1000)
-            )
+            assert_eq!(config.chain.builder_bid_timeout, Duration::from_millis(500))
         });
 }
 
@@ -2521,6 +2518,45 @@ fn disable_proposer_re_orgs() {
         .run_with_zero_port()
         // When --disable-proposer-reorg is used, the field in ChainConfig should become true
         .with_config(|config| assert!(config.chain.disable_proposer_reorg));
+}
+
+#[test]
+fn attester_slashings_default() {
+    CommandLineTest::new()
+        .run_with_zero_port()
+        .with_config_and_spec::<MainnetEthSpec, _>(|config, spec| {
+            assert_eq!(config.chain.attester_slashings_disabled_epoch, None);
+            assert_eq!(spec.attester_slashings_disabled_epoch, Epoch::new(501248));
+        });
+}
+
+#[test]
+fn attester_slashings_disabled_epoch_flag() {
+    CommandLineTest::new()
+        .flag("attester-slashings-disabled-epoch", Some("1234"))
+        .run_with_zero_port()
+        .with_config(|config| {
+            assert_eq!(
+                config.chain.attester_slashings_disabled_epoch,
+                Some(Epoch::new(1234))
+            )
+        });
+}
+
+#[test]
+fn attester_slashings_disabled_epoch_flag_opt_out() {
+    CommandLineTest::new()
+        .flag(
+            "attester-slashings-disabled-epoch",
+            Some("18446744073709551615"),
+        )
+        .run_with_zero_port()
+        .with_config(|config| {
+            assert_eq!(
+                config.chain.attester_slashings_disabled_epoch,
+                Some(Epoch::max_value())
+            )
+        });
 }
 
 #[test]

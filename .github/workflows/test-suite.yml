@@ -471,10 +471,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v7
-    - name: Get latest version of nightly Rust
+    - name: Get pinned version of nightly Rust
       uses: moonrepo/setup-rust@v1
       with:
-          channel: nightly
+          channel: nightly-2026-12-27
           bins: cargo-udeps
           cache: false
       env:

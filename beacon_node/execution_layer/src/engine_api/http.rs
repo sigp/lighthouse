@@ -914,7 +914,8 @@ impl HttpJsonRpc {
             ),
             new_payload_request_gloas.versioned_hashes,
             new_payload_request_gloas.parent_beacon_block_root,
-            types::ExecutionRequestsRef::Gloas(new_payload_request_gloas.execution_requests)
+            new_payload_request_gloas
+                .execution_requests
                 .get_execution_requests_list(),
         ]);
 
@@ -1082,7 +1083,7 @@ impl HttpJsonRpc {
         match fork_name {
             // TODO(heze): deliberately reusing the Gloas response containers while the Heze
             // payload is identical to the Gloas one. Switch to the Heze types if it diverges
-            ForkName::Gloas | ForkName::Heze => {
+            ForkName::Gloas | ForkName::Heze | ForkName::Izar => {
                 let response: JsonGetPayloadResponseGloas<E> = self
                     .rpc_request(
                         ENGINE_GET_PAYLOAD_V6,
@@ -1090,8 +1091,8 @@ impl HttpJsonRpc {
                         ENGINE_GET_PAYLOAD_TIMEOUT * self.execution_timeout_multiplier,
                     )
                     .await?;
-                JsonGetPayloadResponse::Gloas(response)
-                    .try_into()
+                response
+                    .into_get_payload_response(fork_name)
                     .map_err(Error::BadResponse)
             }
             _ => Err(Error::UnsupportedForkVariant(format!(
@@ -1441,6 +1442,9 @@ impl HttpJsonRpc {
             NewPayloadRequest::Heze(_) => Err(Error::UnsupportedForkVariant(
                 "newPayload not implemented for Heze".to_string(),
             )),
+            NewPayloadRequest::Izar(_) => Err(Error::UnsupportedForkVariant(
+                "newPayload not implemented for Izar".to_string(),
+            )),
         }
     }
 
@@ -1483,7 +1487,7 @@ impl HttpJsonRpc {
                     Err(Error::RequiredMethodUnsupported("engine_getPayloadv5"))
                 }
             }
-            ForkName::Gloas | ForkName::Heze => {
+            ForkName::Gloas | ForkName::Heze | ForkName::Izar => {
                 if engine_capabilities.get_payload_v6 {
                     self.get_payload_v6(fork_name, payload_id).await
                 } else {

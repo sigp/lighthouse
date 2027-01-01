@@ -465,7 +465,7 @@ impl<E: EthSpec> RangeBlockComponentsRequest<E> {
                 let bid = block
                     .message()
                     .body()
-                    .signed_execution_payload_bid()
+                    .execution_payload_bid()
                     // this really should never fail
                     .map_err(|_| AvailabilityCheckError::MissingBid(block_root))?;
                 let available_envelope = envelope
@@ -553,8 +553,9 @@ mod tests {
     use tracing::Span;
     use tree_hash::TreeHash;
     use types::{
-        ChainSpec, DataColumnSidecarList, Epoch, ExecutionPayloadEnvelope, ExecutionRequestsGloas,
-        ForkName, SignedBeaconBlock, SignedExecutionPayloadEnvelope, Spec as E,
+        ChainSpec, DataColumnSidecarList, Epoch, ExecutionPayloadEnvelopeGloas,
+        ExecutionRequestsGloas, ForkName, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
+        SignedExecutionPayloadEnvelopeGloas, Spec as E,
     };
 
     fn components_id() -> ComponentsByRangeRequestId {
@@ -614,14 +615,13 @@ mod tests {
     }
 
     fn matching_envelope(block: &SignedBeaconBlock<E>) -> Arc<SignedExecutionPayloadEnvelope<E>> {
-        let bid = &block
+        let bid = block
             .message()
             .body()
-            .signed_execution_payload_bid()
-            .expect("Gloas block should have payload bid")
-            .message;
-        let mut envelope = SignedExecutionPayloadEnvelope {
-            message: ExecutionPayloadEnvelope::empty(),
+            .execution_payload_bid()
+            .expect("Gloas block should have payload bid");
+        let mut envelope = SignedExecutionPayloadEnvelopeGloas {
+            message: ExecutionPayloadEnvelopeGloas::empty(),
             signature: Signature::empty(),
         };
         envelope.message.beacon_block_root = block.canonical_root();
@@ -632,7 +632,7 @@ mod tests {
         envelope.message.payload.block_hash = bid.block_hash;
         envelope.message.payload.prev_randao = bid.prev_randao;
         envelope.message.payload.gas_limit = bid.gas_limit;
-        Arc::new(envelope)
+        Arc::new(SignedExecutionPayloadEnvelope::Gloas(envelope))
     }
 
     #[allow(clippy::type_complexity)]
@@ -995,7 +995,7 @@ mod tests {
         } = setup_gloas_coupling(1);
 
         let mut bad_envelope = (*blocks[0].2).clone();
-        bad_envelope.message.payload.slot_number += 1;
+        bad_envelope.message_mut().payload_mut().slot_number += 1;
         info.add_payload_envelopes(payloads_req_id, vec![Arc::new(bad_envelope)])
             .unwrap();
 

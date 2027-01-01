@@ -8,22 +8,25 @@ mod signed_attestation;
 mod signed_block;
 mod slashing_database;
 pub mod test_utils;
+mod xmss_interchange_tests;
+mod xmss_leaf_tests;
 
 pub mod interchange {
-    pub use eip_3076::{Interchange, InterchangeMetadata};
+    pub use eip_3076::{Interchange, InterchangeMetadata, InterchangeV5, InterchangeV6};
 }
 
 pub use crate::signed_attestation::{InvalidAttestation, SignedAttestation};
 pub use crate::signed_block::{InvalidBlock, SignedBlock};
 pub use crate::slashing_database::{
     CheckSlashability, InterchangeError, InterchangeImportOutcome,
-    SUPPORTED_INTERCHANGE_FORMAT_VERSION, SlashingDatabase,
+    SUPPORTED_INTERCHANGE_FORMAT_VERSION, SlashingDatabase, ValidatorKey,
 };
 use bls::PublicKeyBytes;
 use rusqlite::Error as SQLError;
 use std::fmt::Display;
 use std::io::{Error as IOError, ErrorKind};
 use types::Hash256;
+use xmss::XmssPublicKey;
 
 /// The filename within the `validators` directory that contains the slashing protection DB.
 pub const SLASHING_PROTECTION_FILENAME: &str = "slashing_protection.sqlite";
@@ -34,6 +37,15 @@ pub const SLASHING_PROTECTION_FILENAME: &str = "slashing_protection.sqlite";
 #[derive(PartialEq, Debug, Clone)]
 pub enum NotSafe {
     UnregisteredValidator(PublicKeyBytes),
+    UnregisteredXmssKey(XmssPublicKey),
+    DisabledXmssKey(XmssPublicKey),
+    XmssKeyOutOfLeaves(XmssPublicKey),
+    /// A disabled key needs a floor past its counter to be enabled.
+    XmssFloorTooLow {
+        key: XmssPublicKey,
+        floor: u64,
+        counter: u64,
+    },
     DisabledValidator(PublicKeyBytes),
     InvalidBlock(InvalidBlock),
     InvalidAttestation(InvalidAttestation),

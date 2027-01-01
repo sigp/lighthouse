@@ -2,7 +2,7 @@ use super::Error;
 use crate::beacon_chain::BeaconStore;
 use crate::canonical_head::CanonicalHead;
 use crate::observed_attesters::ObservedPayloadAttesters;
-use crate::shuffling_cache::{ShufflingCache, with_cached_shuffling};
+use crate::shuffling_cache::{ShufflingCache, with_cached_shuffling_id};
 use crate::validator_pubkey_cache::{HeadPubkeys, ValidatorPubkeyCache};
 use crate::{BeaconChain, BeaconChainError, BeaconChainTypes, metrics};
 use bls::AggregateSignature;
@@ -13,7 +13,8 @@ use slot_clock::SlotClock;
 use state_processing::builder_deposits_cache::OnboardBuildersCache;
 use state_processing::per_block_processing::signature_sets::indexed_payload_attestation_signature_set_from_pubkeys;
 use types::{
-    ChainSpec, EthSpec, Hash256, IndexedPayloadAttestation, PTC, PayloadAttestationMessage, Slot,
+    AttestationShufflingId, ChainSpec, EthSpec, Hash256, IndexedPayloadAttestation, PTC,
+    PayloadAttestationMessage, Slot,
 };
 
 pub struct GossipVerificationContext<'a, T: BeaconChainTypes> {
@@ -80,9 +81,8 @@ impl<T: BeaconChainTypes> VerifiedPayloadAttestationMessage<T> {
         // 2. Blocks we've seen that are invalid (REJECT).
         // Presently both cases return IGNORE.
         let beacon_block_root = payload_attestation_message.data.beacon_block_root;
-        let block = ctx
-            .canonical_head
-            .fork_choice_read_lock()
+        let fork_choice = ctx.canonical_head.fork_choice_read_lock();
+        let block = fork_choice
             .get_block(&beacon_block_root)
             .ok_or(Error::UnknownHeadBlock { beacon_block_root })?;
 
@@ -98,14 +98,32 @@ impl<T: BeaconChainTypes> VerifiedPayloadAttestationMessage<T> {
         }
 
         let message_epoch = slot.epoch(T::EthSpec::slots_per_epoch());
-        let ptc = with_cached_shuffling(
+        // Fork-epoch PTCs depend on the last pre-Gloas block on the voted branch.
+        // Two branches can share an attester shuffling but have different PTCs.
+        let mut shuffling_id = block.current_epoch_shuffling_id.clone();
+        if ctx.spec.gloas_fork_epoch == Some(message_epoch) && message_epoch.as_u64() > 0 {
+            let fork_slot = message_epoch.start_slot(T::EthSpec::slots_per_epoch());
+            let dependent_root = fork_choice
+                .proto_array()
+                .iter_block_roots(&beacon_block_root)
+                .find(|(_, slot)| *slot < fork_slot)
+                .map(|(root, _)| root)
+                // If history is pruned or the entire preceding epoch was skipped,
+                // avoid reusing a potentially stale entry under the attester key.
+                .filter(|root| *root != shuffling_id.shuffling_decision_block)
+                .unwrap_or(beacon_block_root);
+            shuffling_id = AttestationShufflingId::from_components(message_epoch, dependent_root);
+        }
+        drop(fork_choice);
+
+        let ptc = with_cached_shuffling_id(
             ctx.canonical_head,
             ctx.shuffling_cache,
             ctx.store,
             ctx.builder_onboarding_cache,
             ctx.spec,
-            beacon_block_root,
-            message_epoch,
+            block,
+            shuffling_id,
             |cached_shuffling, _| cached_shuffling.ptc_for_slot(slot),
         )?;
 

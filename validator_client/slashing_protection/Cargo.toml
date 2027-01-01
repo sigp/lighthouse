@@ -24,8 +24,11 @@ serde_json = { workspace = true }
 tempfile = { workspace = true }
 tracing = { workspace = true }
 types = { workspace = true, features = ["sqlite"] }
+xmss = { workspace = true }
+xmss_leaf_counter = { workspace = true }
 
 [dev-dependencies]
+proptest = { workspace = true }
 rayon = { workspace = true }
 
 [[test]]

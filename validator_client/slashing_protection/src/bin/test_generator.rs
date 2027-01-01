@@ -1,4 +1,6 @@
-use eip_3076::{Interchange, InterchangeData, InterchangeMetadata, SignedAttestation, SignedBlock};
+use eip_3076::{
+    InterchangeDataV5, InterchangeMetadata, InterchangeV5, SignedAttestation, SignedBlock,
+};
 use fixed_bytes::FixedBytesExtended;
 use slashing_protection::SUPPORTED_INTERCHANGE_FORMAT_VERSION;
 use slashing_protection::interchange_test::{MultiTestCase, TestCase};
@@ -21,7 +23,7 @@ type TestBlocksWithRoots = Vec<(u64, Option<u64>)>;
 type TestAttestations = Vec<(u64, u64)>;
 type TestAttestationsWithRoots = Vec<(u64, u64, Option<u64>)>;
 
-fn interchange(data: Vec<(TestPubkey, TestBlocks, TestAttestations)>) -> Interchange {
+fn interchange(data: Vec<(TestPubkey, TestBlocks, TestAttestations)>) -> InterchangeV5 {
     let data = data
         .into_iter()
         .map(|(pk, blocks, attestations)| {
@@ -40,10 +42,10 @@ fn interchange(data: Vec<(TestPubkey, TestBlocks, TestAttestations)>) -> Interch
 
 fn interchange_with_signing_roots(
     data: Vec<(TestPubkey, TestBlocksWithRoots, TestAttestationsWithRoots)>,
-) -> Interchange {
+) -> InterchangeV5 {
     let data = data
         .into_iter()
-        .map(|(pk, blocks, attestations)| InterchangeData {
+        .map(|(pk, blocks, attestations)| InterchangeDataV5 {
             pubkey: pubkey(pk),
             signed_blocks: blocks
                 .into_iter()
@@ -62,7 +64,7 @@ fn interchange_with_signing_roots(
                 .collect(),
         })
         .collect();
-    Interchange {
+    InterchangeV5 {
         metadata: metadata(DEFAULT_GENESIS_VALIDATORS_ROOT),
         data,
     }

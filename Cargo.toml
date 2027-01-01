@@ -63,6 +63,7 @@ members = [
     "crypto/eth2_keystore",
     "crypto/eth2_wallet",
     "crypto/kzg",
+    "crypto/xmss",
     "database_manager",
     "lcli",
     "lighthouse",
@@ -89,13 +90,14 @@ members = [
     "validator_client/slashing_protection",
     "validator_client/validator_metrics",
     "validator_client/validator_services",
+    "validator_client/xmss_leaf_counter",
     "validator_manager",
 ]
 resolver = "2"
 
 [workspace.package]
 edition = "2024"
-version = "8.4.0-rc.2"
+version = "9.0.0"
 
 [workspace.dependencies]
 account_utils = { path = "common/account_utils" }
@@ -151,7 +153,7 @@ eth2_keystore = { path = "crypto/eth2_keystore" }
 eth2_network_config = { path = "common/eth2_network_config" }
 eth2_wallet = { path = "crypto/eth2_wallet" }
 ethereum_hashing = "0.8.0"
-ethereum_serde_utils = "0.8.1"
+ethereum_serde_utils = "0.8.2"
 ethereum_ssz = { version = "0.10.0", features = ["context_deserialize"] }
 ethereum_ssz_derive = "0.10.0"
 execution_layer = { path = "beacon_node/execution_layer" }
@@ -174,6 +176,8 @@ initialized_validators = { path = "validator_client/initialized_validators" }
 int_to_bytes = { path = "consensus/int_to_bytes" }
 itertools = "0.14"
 kzg = { path = "crypto/kzg" }
+# leanVM bindings-v0.26.0
+lean_xmss = { git = "https://github.com/leanEthereum/leanVM", rev = "5693a0f899bf77f02e59c567e88c8ac22302555a" }
 libp2p = { git = "https://github.com/libp2p/rust-libp2p", rev = "9eb8691cd760418305baab4d87c8f4e23573222f", default-features = false, features = ["identify", "yamux", "noise", "dns", "tcp", "tokio", "secp256k1", "macros", "metrics", "quic", "upnp", "gossipsub", "gossipsub-partial-messages"] }
 libp2p-mplex = { git = "https://github.com/libp2p/rust-libp2p", rev = "9eb8691cd760418305baab4d87c8f4e23573222f" }
 lighthouse_network = { path = "beacon_node/lighthouse_network" }
@@ -279,10 +283,19 @@ warp_utils = { path = "common/warp_utils" }
 webpki-roots = "1"
 workspace_members = { path = "common/workspace_members" }
 xdelta3 = { git = "https://github.com/sigp/xdelta3-rs", rev = "fe3906605c87b6c0515bd7c8fc671f47875e3ccc" }
+xmss = { path = "crypto/xmss" }
+xmss_leaf_counter = { path = "validator_client/xmss_leaf_counter" }
 yaml_serde = "0.10"
 zeroize = { version = "1", features = ["zeroize_derive", "serde"] }
 zip = { version = "9.0", default-features = false, features = ["deflate"] }
 zstd = "0.14"
+
+# Keep key generation and signing practical in debug builds and tests.
+[profile.dev.package.keccak256]
+opt-level = 3
+
+[profile.dev.package.lean_xmss]
+opt-level = 3
 
 [profile.maxperf]
 inherits = "release"

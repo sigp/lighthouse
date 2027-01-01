@@ -123,6 +123,16 @@ pub trait ValidatorStore: Send + Sync {
     /// - Else return `None` to indicate no preference between builder and local payloads.
     fn determine_builder_boost_factor(&self, validator_pubkey: &PublicKeyBytes) -> Option<u64>;
 
+    /// Return the boost factor set for this validator in `validator_definitions.yml`, if any.
+    /// - If `prefer_builder_proposals` is true, return `u64::MAX`.
+    /// - Else return `builder_boost_factor`.
+    ///
+    /// Process-level flags are not used.
+    fn validator_definitions_builder_boost_factor(
+        &self,
+        validator_pubkey: &PublicKeyBytes,
+    ) -> Option<u64>;
+
     fn randao_reveal(
         &self,
         validator_pubkey: PublicKeyBytes,
