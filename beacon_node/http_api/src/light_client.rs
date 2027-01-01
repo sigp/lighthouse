@@ -179,7 +179,7 @@ fn map_light_client_update_to_json_response<T: BeaconChainTypes>(
 ) -> BeaconResponse<LightClientUpdate<T::EthSpec>> {
     let fork_name = chain
         .spec
-        .fork_name_at_slot::<T::EthSpec>(*light_client_update.signature_slot());
+        .fork_name_at_slot::<T::EthSpec>(light_client_update.attested_header_slot());
 
     beacon_response(ResponseIncludesVersion::Yes(fork_name), light_client_update)
 }

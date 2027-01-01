@@ -1869,7 +1869,7 @@ pub async fn serve<T: BeaconChainTypes>(
 
                     let fork_name = chain
                         .spec
-                        .fork_name_at_slot::<T::EthSpec>(update.signature_slot());
+                        .fork_name_at_slot::<T::EthSpec>(update.get_attested_header_slot());
                     match accept_header {
                         Some(api_types::Accept::Ssz) => Builder::new()
                             .status(200)
