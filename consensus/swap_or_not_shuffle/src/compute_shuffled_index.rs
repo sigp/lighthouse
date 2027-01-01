@@ -1,4 +1,4 @@
-use crate::Hash256;
+use crate::{Hash256, list_too_large};
 use ethereum_hashing::{Context, Sha256Context};
 use std::cmp::max;
 
@@ -16,7 +16,7 @@ use std::cmp::max;
 /// Returns `None` under any of the following conditions:
 ///  - `list_size == 0`
 ///  - `index >= list_size`
-///  - `list_size > 2**24`
+///  - `list_size > 2**40`
 ///  - `list_size > usize::MAX / 2`
 pub fn compute_shuffled_index(
     index: usize,
@@ -24,11 +24,7 @@ pub fn compute_shuffled_index(
     seed: &[u8],
     shuffle_round_count: u8,
 ) -> Option<usize> {
-    if list_size == 0
-        || index >= list_size
-        || list_size > usize::MAX / 2
-        || list_size > 2_usize.pow(24)
-    {
+    if list_size == 0 || index >= list_size || list_too_large(list_size) {
         return None;
     }
 
@@ -55,8 +51,9 @@ fn hash_with_round_and_position(seed: &[u8], round: u8, position: usize) -> Hash
     context.update(seed);
     context.update(&[round]);
     /*
-     * Note: the specification has an implicit assertion in `int_to_bytes4` that `position / 256 <
-     * 2**24`. For efficiency, we do not check for that here as it is checked in `compute_shuffled_index`.
+     * Note: the specification encodes `position // 256` in 4 bytes, which implicitly requires
+     * `position < 2**40`. For efficiency, we do not check for that here as it is
+     * checked in `compute_shuffled_index`.
      */
     context.update(&(position / 256).to_le_bytes()[0..4]);
 
@@ -87,8 +84,10 @@ mod tests {
 
     #[test]
     #[ignore]
+    #[cfg(target_pointer_width = "64")]
     fn fuzz_test() {
-        let max_list_size = 2_usize.pow(24);
+        // `compute_shuffled_index` does not allocate, so the full spec limit can be tested.
+        let max_list_size = crate::MAX_LIST_SIZE as usize;
         let test_runs = 1000;
 
         // Test at max list_size with the end index.
@@ -130,6 +129,21 @@ mod tests {
     #[test]
     fn returns_none_for_out_of_bounds_index() {
         assert_eq!(None, compute_shuffled_index(100, 100, &[42, 42], 90));
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn accepts_lists_up_to_the_spec_limit() {
+        let max = crate::MAX_LIST_SIZE as usize;
+        // Lists above the old 2**24 limit are valid in the spec.
+        for list_size in [(1 << 24) + 1, max] {
+            for index in [0, list_size / 2, list_size - 1] {
+                let shuffled = compute_shuffled_index(index, list_size, &[42; 32], 90)
+                    .expect("list within the spec limit");
+                assert!(shuffled < list_size);
+            }
+        }
+        assert_eq!(None, compute_shuffled_index(0, max + 1, &[42; 32], 90));
     }
 
     #[test]

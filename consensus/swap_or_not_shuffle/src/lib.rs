@@ -21,3 +21,14 @@ pub use compute_shuffled_index::compute_shuffled_index;
 pub use shuffle_list::shuffle_list;
 
 type Hash256 = fixed_bytes::Hash256;
+
+/// The largest list the specification can shuffle.
+///
+/// `compute_shuffled_index` encodes `position // 256` in 4 bytes, so positions must stay below
+/// `2**40`. On 32-bit targets the `usize::MAX / 2` check is the effective limit instead.
+pub(crate) const MAX_LIST_SIZE: u64 = 1 << 40;
+
+/// Returns `true` if a list of this size is too large to shuffle.
+pub(crate) fn list_too_large(list_size: usize) -> bool {
+    list_size > usize::MAX / 2 || list_size as u64 > MAX_LIST_SIZE
+}
