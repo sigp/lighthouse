@@ -15,7 +15,7 @@ use state_processing::{BlockReplayError, BlockReplayer};
 use std::array::IntoIter;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
-use types::{ChainSpec, ForkName, Slot};
+use types::{AttesterSlashing, BeaconBlockBodyRefMut, ChainSpec, ForkName, Slot};
 
 pub const VALIDATOR_COUNT: usize = 64;
 
@@ -282,6 +282,43 @@ async fn test_rewards_electra_slashings() {
     *slashed_balance_2 -= delta_2;
 
     check_all_electra_rewards(&harness, initial_balances).await;
+}
+
+#[tokio::test]
+async fn test_block_reward_overlapping_slashings() {
+    let spec = ForkName::Electra.make_genesis_spec(E::default_spec());
+    let harness = get_electra_harness(spec);
+    harness.extend_slots(E::slots_per_epoch() as usize).await;
+
+    harness.advance_slot();
+    let block_slot = harness.get_current_slot();
+    let ((signed_block, _), mut pre_state) = harness
+        .make_block_return_pre_state(harness.get_current_state(), block_slot)
+        .await;
+    let (mut block, _) = (*signed_block).clone().deconstruct();
+
+    // Validator 1 is in both the proposer slashing and the attester slashing, so the proposer
+    // slashing slashes it and the attester slashing slashes only validator 2.
+    let AttesterSlashing::Electra(attester_slashing) = harness.make_attester_slashing(vec![1, 2])
+    else {
+        panic!("expected an Electra attester slashing");
+    };
+    let BeaconBlockBodyRefMut::Electra(body) = block.body_mut() else {
+        panic!("expected an Electra block");
+    };
+    body.proposer_slashings = vec![harness.make_proposer_slashing(1)].try_into().unwrap();
+    body.attester_slashings = vec![attester_slashing].try_into().unwrap();
+
+    let block_reward = harness
+        .chain
+        .compute_beacon_block_reward(block.to_ref(), &mut pre_state)
+        .unwrap();
+
+    let quotient = pre_state.get_whistleblower_reward_quotient(&harness.spec);
+    let whistleblower_reward =
+        |index: usize| pre_state.get_effective_balance(index).unwrap() / quotient;
+    assert_eq!(block_reward.proposer_slashings, whistleblower_reward(1));
+    assert_eq!(block_reward.attester_slashings, whistleblower_reward(2));
 }
 
 #[tokio::test]
