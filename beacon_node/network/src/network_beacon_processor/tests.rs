@@ -3822,6 +3822,79 @@ async fn test_payload_envelopes_by_range_no_duplicates_with_skip_slots() {
     );
 }
 
+#[tokio::test]
+async fn test_payload_envelopes_by_range_clamps_cross_fork_request() {
+    if test_spec::<E>().fulu_fork_epoch.is_none() {
+        return;
+    }
+
+    let mut spec = test_spec::<E>();
+    spec.shard_committee_period = 2;
+    spec.gloas_fork_epoch = Some(Epoch::new(2));
+
+    let gloas_start_slot = Epoch::new(2).start_slot(E::slots_per_epoch()).as_u64();
+    let mut rig = TestRig::new_parametric(TestRigParams {
+        chain_length: gloas_start_slot + 3,
+        beacon_processor_config: BeaconProcessorConfig::default(),
+        node_custody_type: NodeCustodyType::Fullnode,
+        generate_blobs: true,
+        enable_partial_columns: true,
+        spec,
+    })
+    .await;
+
+    // Request spanning pre-Gloas (Fulu) and post-Gloas slots should clamp rather than error.
+    let start_slot = gloas_start_slot - 2;
+    let count = 5u64;
+    let mut expected_roots = Vec::new();
+    for slot in gloas_start_slot..(start_slot + count) {
+        if let Some(root) = rig
+            .chain
+            .block_root_at_slot(Slot::new(slot), WhenSlotSkipped::None)
+            .unwrap()
+        {
+            expected_roots.push(root);
+        }
+    }
+
+    rig.enqueue_payload_envelopes_by_range_request(start_slot, count);
+
+    let mut actual_roots = Vec::new();
+    while let Some(next) = rig.network_rx.recv().await {
+        match next {
+            NetworkMessage::SendResponse {
+                response: Response::PayloadEnvelopesByRange(Some(env)),
+                ..
+            } => actual_roots.push(env.beacon_block_root()),
+            NetworkMessage::SendResponse {
+                response: Response::PayloadEnvelopesByRange(None),
+                ..
+            } => break,
+            NetworkMessage::SendErrorResponse { error, reason, .. } => {
+                panic!(
+                    "expected clamped empty/partial stream, got error {:?}: {}",
+                    error, reason
+                );
+            }
+            other => panic!("unexpected message {:?}", other),
+        }
+    }
+    assert_eq!(expected_roots, actual_roots);
+
+    // Request wholly before Gloas should return an empty stream without an error response.
+    rig.enqueue_payload_envelopes_by_range_request(0, gloas_start_slot);
+    match rig.network_rx.recv().await {
+        Some(NetworkMessage::SendResponse {
+            response: Response::PayloadEnvelopesByRange(None),
+            ..
+        }) => {}
+        other => panic!(
+            "expected empty stream terminator for pre-Gloas range, got {:?}",
+            other
+        ),
+    }
+}
+
 // TODO(ePBS): Add integration tests for envelope deferral (UnknownBlockForEnvelope):
 //   1. Gossip envelope arrives before its block → queued via UnknownBlockForEnvelope
 //   2. Block imported → envelope released and processed successfully
