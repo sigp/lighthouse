@@ -12,6 +12,9 @@ use beacon_chain::attestation_verification::VerifiedAttestation;
 use beacon_chain::proposer_preferences_verification::ProposerPreferencesError;
 use beacon_chain::{AttestationError, BeaconChain, BeaconChainError, BeaconChainTypes};
 use bls::PublicKeyBytes;
+use builder_client::{
+    BUILDER_CONNECTION_WARMUP_BEFORE_SLOT_BPS, builder_status_timeout, should_warm_builder_slot_now,
+};
 use bytes::Bytes;
 use context_deserialize::ContextDeserialize;
 use eth2::types::{
@@ -941,23 +944,32 @@ pub fn post_validator_builder_preferences<T: BeaconChainTypes>(
                             "Received submit builder preferences request"
                         );
 
-                        // Keep the entries for the bid streams of this node's upcoming proposals. A
-                        // validator client submits the current and next epoch. This is best-effort
-                        // and doesn't hold up the submission to the builders.
-                        if let Some(bid_streams) = builders.bid_streams() {
-                            match chain.slot() {
-                                Ok(current_slot) => {
-                                    let max_slot = current_slot.saturating_add(
-                                        T::EthSpec::slots_per_epoch().saturating_mul(2),
-                                    );
+                        // Keep builder URLs for connection warmup, and the entries for bid
+                        // streams when those are enabled. A validator client submits the current
+                        // and next epoch. This is best-effort and doesn't hold up the submission
+                        // to the builders.
+                        match chain.slot() {
+                            Ok(current_slot) => {
+                                let max_slot = current_slot.saturating_add(
+                                    T::EthSpec::slots_per_epoch().saturating_mul(2),
+                                );
+                                if let Some(bid_streams) = builders.bid_streams() {
                                     bid_streams.store_preferences(&entries, current_slot, max_slot);
                                 }
-                                Err(error) => debug!(
-                                    ?error,
-                                    "Unable to read the slot; not storing builder preferences \
-                                     for bid streams"
-                                ),
+                                let stored_slots =
+                                    builders.store_warmup_urls(&entries, current_slot, max_slot);
+                                spawn_late_builder_warmups(
+                                    &chain,
+                                    &builders,
+                                    current_slot,
+                                    &stored_slots,
+                                );
                             }
+                            Err(error) => debug!(
+                                ?error,
+                                "Unable to read the slot; not storing builder preferences \
+                                 for warmup or bid streams"
+                            ),
                         }
 
                         // Submitting to a builder can be slow (they frequently time out), so the
@@ -1000,6 +1012,65 @@ pub fn post_validator_builder_preferences<T: BeaconChainTypes>(
             },
         )
         .boxed()
+}
+
+/// Warm stored builders now if a preference slot is already inside its warmup window.
+///
+/// The current slot is warmed before the bid deadline. The next slot is warmed once it is within
+/// the warmup lead. Preferences can arrive after the pre-slot timer has already run.
+fn spawn_late_builder_warmups<T: BeaconChainTypes>(
+    chain: &BeaconChain<T>,
+    builders: &Arc<builder_client::Builders<T::EthSpec>>,
+    current_slot: Slot,
+    stored_slots: &[Slot],
+) {
+    let Ok(lead) = chain
+        .spec
+        .compute_slot_component_duration(BUILDER_CONNECTION_WARMUP_BEFORE_SLOT_BPS)
+    else {
+        debug!("Unable to compute the builder warmup lead; skipping late warmup");
+        return;
+    };
+    let Some(start) = chain.slot_clock.start_of(current_slot) else {
+        return;
+    };
+    let Some(now) = chain.slot_clock.now_duration() else {
+        return;
+    };
+    let time_into_current_slot = now.saturating_sub(start);
+    let bid_deadline = chain.spec.get_builder_bid_deadline();
+
+    for &slot in stored_slots {
+        let until_slot = chain.slot_clock.duration_to_slot(slot);
+        if !should_warm_builder_slot_now(
+            current_slot,
+            slot,
+            time_into_current_slot,
+            until_slot,
+            lead,
+            bid_deadline,
+        ) {
+            continue;
+        }
+        let remaining = if slot == current_slot {
+            bid_deadline.saturating_sub(time_into_current_slot)
+        } else {
+            let Some(remaining) = until_slot else {
+                continue;
+            };
+            remaining
+        };
+        let Some(timeout) = builder_status_timeout(remaining) else {
+            continue;
+        };
+        let builders = builders.clone();
+        chain.task_executor.spawn(
+            async move {
+                builders.warm_builders_for_slot(slot, timeout).await;
+            },
+            "builder_connection_warmup",
+        );
+    }
 }
 
 // POST validator/prepare_beacon_proposer

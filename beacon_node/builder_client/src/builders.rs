@@ -5,16 +5,22 @@ use crate::{BidStreams, BuilderHttpClient, Error as BuilderClientError};
 use bls::PublicKeyBytes;
 use eth2::types::{
     BuilderEntry, BuilderPreferenceEntry, BuilderPreferences, BuilderPreferencesRequest,
-    BuilderPubkeys, EthSpec, ExecutionBlockHash, ForkName, Hash256, SignedBeaconBlock,
+    BuilderPubkeys, BuilderUrl, EthSpec, ExecutionBlockHash, ForkName, Hash256, SignedBeaconBlock,
     SignedExecutionPayloadBid, Slot,
 };
 use futures::future::join_all;
+use parking_lot::Mutex;
+use reqwest::StatusCode;
 use sensitive_url::SensitiveUrl;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Display;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
+
+/// Bound on stored `(slot, url)` warmup pairs, across all slots.
+const MAX_STORED_WARMUP_URLS: usize = 8192;
 
 /// A validated direct builder bid, with the provenance and per-builder policy needed to turn it into
 /// a selection candidate.
@@ -74,6 +80,8 @@ pub struct Builders<E: EthSpec> {
     /// Longest wait for a bid request, also sent to the builder as `X-Timeout-Ms`. The bid deadline
     /// can shorten it.
     bid_timeout: Duration,
+    /// Unique builder URLs to warm for each proposal slot, keyed by slot.
+    warmup_urls: Mutex<BTreeMap<Slot, HashSet<BuilderUrl>>>,
 }
 
 /// A single failed builder-preference submission, identified by its position in the submitted list.
@@ -90,6 +98,7 @@ impl<E: EthSpec> Builders<E> {
             client,
             bid_streams: None,
             bid_timeout: Duration::from_millis(DEFAULT_GET_EXECUTION_PAYLOAD_BID_TIMEOUT_MILLIS),
+            warmup_urls: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -370,6 +379,130 @@ impl<E: EthSpec> Builders<E> {
             Err(failures)
         }
     }
+
+    /// Store unique builder URLs from `builder_preferences` for proposals in
+    /// `current_slot..=max_slot`. Slots before `current_slot` are pruned. Malformed or non-`http(s)`
+    /// URLs are skipped. Storage is bounded to [`MAX_STORED_WARMUP_URLS`] `(slot, url)` pairs.
+    ///
+    /// Returns the slots that have at least one URL from these entries, including URLs already
+    /// stored.
+    pub fn store_warmup_urls(
+        &self,
+        entries: &[BuilderPreferenceEntry],
+        current_slot: Slot,
+        max_slot: Slot,
+    ) -> Vec<Slot> {
+        let mut warmup_urls = self.warmup_urls.lock();
+        prune_warmup_urls_locked(&mut warmup_urls, current_slot);
+
+        let mut total: usize = warmup_urls.values().map(HashSet::len).sum();
+        let mut stored_slots = BTreeSet::new();
+        let mut skipped = 0;
+
+        for entry in entries {
+            let slot = entry.auth.message.slot;
+            if slot < current_slot || slot > max_slot {
+                skipped += 1;
+                continue;
+            }
+            let Some(url) = warmup_builder_url(&entry.url) else {
+                skipped += 1;
+                continue;
+            };
+            let slot_urls = warmup_urls.entry(slot).or_default();
+            if slot_urls.contains(&url) {
+                stored_slots.insert(slot);
+                continue;
+            }
+            if total >= MAX_STORED_WARMUP_URLS {
+                skipped += 1;
+                continue;
+            }
+            slot_urls.insert(url);
+            total += 1;
+            stored_slots.insert(slot);
+        }
+
+        if skipped > 0 {
+            debug!(
+                stored_slots = stored_slots.len(),
+                received = entries.len(),
+                skipped,
+                %current_slot,
+                "Ignored builder warmup URLs outside the stored slot range, with an unusable URL, \
+                 or above the storage limit"
+            );
+        }
+
+        stored_slots.into_iter().collect()
+    }
+
+    /// Unique builder URLs stored for `slot`.
+    pub fn warmup_urls_for_slot(&self, slot: Slot) -> Vec<BuilderUrl> {
+        self.warmup_urls
+            .lock()
+            .get(&slot)
+            .map(|urls| urls.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Drop warmup URLs for slots before `current_slot`.
+    pub fn prune_warmup_urls(&self, current_slot: Slot) {
+        prune_warmup_urls_locked(&mut self.warmup_urls.lock(), current_slot);
+    }
+
+    /// Ping `GET /eth/v1/builder/status` for every unique URL stored for `slot`.
+    ///
+    /// Failures are logged and ignored. A completed exchange, including a non-200, leaves a
+    /// connection the later bid request can reuse.
+    pub async fn warm_builders_for_slot(&self, slot: Slot, timeout: Duration) {
+        let urls = self.warmup_urls_for_slot(slot);
+        if urls.is_empty() {
+            return;
+        }
+
+        let pings = urls.into_iter().map(|builder_url| {
+            let client = self.client.clone();
+            async move {
+                let Ok(url) = builder_url.to_sensitive_url() else {
+                    warn!(url = %builder_url, %slot, "Skipping builder warmup for a malformed URL");
+                    return;
+                };
+                match client.get_builder_status(&url, timeout).await {
+                    Ok(status) => {
+                        let outcome = if status == StatusCode::OK {
+                            "success"
+                        } else {
+                            "http_error"
+                        };
+                        metrics::inc_counter_vec(&metrics::BUILDER_STATUS_CHECKS, &[outcome]);
+                        debug!(url = ?url, %status, %slot, "Warmed builder connection");
+                    }
+                    Err(error) => {
+                        metrics::inc_counter_vec(
+                            &metrics::BUILDER_STATUS_CHECKS,
+                            &["transport_error"],
+                        );
+                        warn!(url = ?url, error = %error, %slot, "Builder connection warmup failed");
+                    }
+                }
+            }
+        });
+        join_all(pings).await;
+    }
+}
+
+fn prune_warmup_urls_locked(
+    warmup_urls: &mut BTreeMap<Slot, HashSet<BuilderUrl>>,
+    current_slot: Slot,
+) {
+    *warmup_urls = warmup_urls.split_off(&current_slot);
+}
+
+/// Parse `builder_url` and accept it only if it can be requested over `http` or `https`.
+fn warmup_builder_url(builder_url: &BuilderUrl) -> Option<BuilderUrl> {
+    let url = builder_url.to_sensitive_url().ok()?;
+    matches!(url.expose_full().scheme(), "http" | "https").then(|| builder_url.clone())
 }
 
 /// Validate `signed_bid` as the entry's bid, counting its `source` when it passes.
@@ -436,11 +569,12 @@ mod tests {
     use bls::Signature;
     use eth2::types::beacon_response::EmptyMetadata;
     use eth2::types::{
-        ExecutionPayloadBid, ForkName, ForkVersionedResponse, RequestAuth, RequestAuthData,
-        SignedExecutionPayloadBid, SignedRequestAuth, Spec,
+        BuilderPreferenceEntry, ExecutionPayloadBid, ForkName, ForkVersionedResponse, RequestAuth,
+        RequestAuthData, SignedExecutionPayloadBid, SignedRequestAuth, Spec,
     };
     use eth2::{CONSENSUS_VERSION_HEADER, CONTENT_TYPE_HEADER, JSON_CONTENT_TYPE_HEADER};
     use mockito::{Matcher, Mock, Server, ServerGuard};
+    use std::collections::HashSet;
 
     type E = Spec;
 
@@ -698,5 +832,212 @@ mod tests {
             })
             .await;
         assert!(bids.is_empty());
+    }
+
+    fn preference_entry(url: &str, slot: Slot) -> BuilderPreferenceEntry {
+        BuilderPreferenceEntry {
+            proposer_pubkey: PublicKeyBytes::empty(),
+            url: url.parse().unwrap(),
+            auth: SignedRequestAuth {
+                message: RequestAuth {
+                    data: RequestAuthData::new(url.as_bytes().to_vec()).unwrap(),
+                    slot,
+                },
+                signature: Signature::empty(),
+            },
+            max_execution_payment: 0,
+        }
+    }
+
+    fn stored_urls(builders: &Builders<E>, slot: Slot) -> HashSet<String> {
+        builders
+            .warmup_urls_for_slot(slot)
+            .into_iter()
+            .map(|url| url.to_string())
+            .collect()
+    }
+
+    fn status_mock(server: &mut ServerGuard, status: usize) -> Mock {
+        server
+            .mock("GET", "/eth/v1/builder/status")
+            .with_status(status)
+            .create()
+    }
+
+    #[test]
+    fn store_warmup_urls_deduplicates_per_slot() {
+        let builders = builders();
+        let first = preference_entry("https://builder.example", Slot::new(2));
+        let mut second = preference_entry("https://builder.example", Slot::new(2));
+        second.max_execution_payment = 1;
+
+        let slots = builders.store_warmup_urls(&[first, second], Slot::new(1), Slot::new(10));
+        assert_eq!(slots, vec![Slot::new(2)]);
+        assert_eq!(
+            stored_urls(&builders, Slot::new(2)),
+            HashSet::from(["https://builder.example".to_string()])
+        );
+    }
+
+    #[test]
+    fn store_warmup_urls_prunes_past_and_skips_out_of_range_or_non_http() {
+        let builders = builders();
+        builders.store_warmup_urls(
+            &[preference_entry("https://old.example", Slot::new(1))],
+            Slot::new(1),
+            Slot::new(10),
+        );
+
+        let slots = builders.store_warmup_urls(
+            &[
+                preference_entry("https://keep.example", Slot::new(3)),
+                preference_entry("https://past.example", Slot::new(1)),
+                preference_entry("https://future.example", Slot::new(11)),
+                preference_entry("ftp://builder.example", Slot::new(3)),
+            ],
+            Slot::new(2),
+            Slot::new(10),
+        );
+
+        assert_eq!(slots, vec![Slot::new(3)]);
+        assert!(stored_urls(&builders, Slot::new(1)).is_empty());
+        assert_eq!(
+            stored_urls(&builders, Slot::new(3)),
+            HashSet::from(["https://keep.example".to_string()])
+        );
+        assert!(stored_urls(&builders, Slot::new(11)).is_empty());
+    }
+
+    #[test]
+    fn store_warmup_urls_keeps_more_than_one_proposal_worth_of_urls_in_a_slot() {
+        let builders = builders();
+        let entries: Vec<_> = (0..65)
+            .map(|i| preference_entry(&format!("https://builder-{i}.example"), Slot::new(4)))
+            .collect();
+
+        let slots = builders.store_warmup_urls(&entries, Slot::new(1), Slot::new(10));
+        assert_eq!(slots, vec![Slot::new(4)]);
+        assert_eq!(builders.warmup_urls_for_slot(Slot::new(4)).len(), 65);
+    }
+
+    #[test]
+    fn store_warmup_urls_honours_the_global_cap() {
+        let builders = builders();
+        let entries: Vec<_> = (0..MAX_STORED_WARMUP_URLS + 1)
+            .map(|i| {
+                preference_entry(
+                    &format!("https://builder-{i}.example"),
+                    Slot::new(1 + (i as u64 / 100)),
+                )
+            })
+            .collect();
+
+        builders.store_warmup_urls(&entries, Slot::new(1), Slot::new(200));
+        let stored: usize = (1..=200)
+            .map(|slot| builders.warmup_urls_for_slot(Slot::new(slot)).len())
+            .sum();
+        assert_eq!(stored, MAX_STORED_WARMUP_URLS);
+
+        // Re-storing an already-kept URL still reports its slot after the cap is full.
+        let existing = entries.first().unwrap().clone();
+        let slots = builders.store_warmup_urls(&[existing], Slot::new(1), Slot::new(200));
+        assert_eq!(slots, vec![Slot::new(1)]);
+    }
+
+    #[test]
+    fn prune_warmup_urls_drops_slots_before_current() {
+        let builders = builders();
+        builders.store_warmup_urls(
+            &[
+                preference_entry("https://a.example", Slot::new(2)),
+                preference_entry("https://b.example", Slot::new(3)),
+            ],
+            Slot::new(1),
+            Slot::new(10),
+        );
+
+        builders.prune_warmup_urls(Slot::new(3));
+        assert!(stored_urls(&builders, Slot::new(2)).is_empty());
+        assert_eq!(
+            stored_urls(&builders, Slot::new(3)),
+            HashSet::from(["https://b.example".to_string()])
+        );
+    }
+
+    #[tokio::test]
+    async fn warm_builders_for_slot_pings_every_stored_url() {
+        let mut server_a = Server::new_async().await;
+        let mut server_b = Server::new_async().await;
+        let mock_a = status_mock(&mut server_a, 200).expect(1);
+        let mock_b = status_mock(&mut server_b, 200).expect(1);
+
+        let builders = builders();
+        builders.store_warmup_urls(
+            &[
+                preference_entry(&server_a.url(), Slot::new(5)),
+                preference_entry(&server_a.url(), Slot::new(5)),
+                preference_entry(&server_b.url(), Slot::new(5)),
+            ],
+            Slot::new(1),
+            Slot::new(10),
+        );
+
+        builders
+            .warm_builders_for_slot(Slot::new(5), Duration::from_millis(500))
+            .await;
+        mock_a.assert_async().await;
+        mock_b.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn warm_builders_for_slot_treats_non_success_status_as_completed() {
+        let mut server = Server::new_async().await;
+        let mock = status_mock(&mut server, 404).expect(1);
+
+        let builders = builders();
+        builders.store_warmup_urls(
+            &[preference_entry(&server.url(), Slot::new(5))],
+            Slot::new(1),
+            Slot::new(10),
+        );
+
+        builders
+            .warm_builders_for_slot(Slot::new(5), Duration::from_millis(500))
+            .await;
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn hanging_builder_does_not_stop_other_warmups() {
+        let mut fast = Server::new_async().await;
+        let mock = status_mock(&mut fast, 200).expect(1);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_url = format!("http://{}", listener.local_addr().unwrap());
+        let _slow = tokio::spawn(async move {
+            let mut connections = vec![];
+            while let Ok((stream, _)) = listener.accept().await {
+                connections.push(stream);
+            }
+        });
+
+        let builders = builders();
+        builders.store_warmup_urls(
+            &[
+                preference_entry(&fast.url(), Slot::new(5)),
+                preference_entry(&slow_url, Slot::new(5)),
+            ],
+            Slot::new(1),
+            Slot::new(10),
+        );
+
+        let started = Instant::now();
+        builders
+            .warm_builders_for_slot(Slot::new(5), Duration::from_millis(150))
+            .await;
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "the hanging builder was cut by the status timeout"
+        );
+        mock.assert_async().await;
     }
 }

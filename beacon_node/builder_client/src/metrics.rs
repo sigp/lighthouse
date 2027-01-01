@@ -59,3 +59,11 @@ pub static BUILDER_BID_REQUESTS_PAST_DEADLINE: LazyLock<Result<IntCounter>> = La
          bid deadline",
     )
 });
+
+pub static BUILDER_STATUS_CHECKS: LazyLock<Result<IntCounterVec>> = LazyLock::new(|| {
+    try_create_int_counter_vec(
+        "beacon_builder_status_checks_total",
+        "Count of builder status requests, by outcome",
+        &["outcome"],
+    )
+});
