@@ -1,4 +1,4 @@
-use crate::Hash256;
+use crate::{Hash256, list_too_large};
 use ethereum_hashing::hash_fixed;
 use std::mem;
 
@@ -87,7 +87,7 @@ fn masked_swap(input: &mut [usize], i: usize, j: usize, bit: u8) {
 ///
 /// Returns `None` under any of the following conditions:
 ///  - `list_size == 0`
-///  - `list_size > 2**24`
+///  - `list_size > 2**40`
 ///  - `list_size > usize::MAX / 2`
 pub fn shuffle_list(
     mut input: Vec<usize>,
@@ -97,8 +97,7 @@ pub fn shuffle_list(
 ) -> Option<Vec<usize>> {
     let list_size = input.len();
 
-    if input.is_empty() || list_size > usize::MAX / 2 || list_size > 2_usize.pow(24) || rounds == 0
-    {
+    if input.is_empty() || list_too_large(list_size) || rounds == 0 {
         return None;
     }
 
@@ -191,11 +190,7 @@ mod tests {
     ) -> Option<Vec<usize>> {
         let list_size = input.len();
 
-        if input.is_empty()
-            || list_size > usize::MAX / 2
-            || list_size > 2_usize.pow(24)
-            || rounds == 0
-        {
+        if input.is_empty() || crate::list_too_large(list_size) || rounds == 0 {
             return None;
         }
 
