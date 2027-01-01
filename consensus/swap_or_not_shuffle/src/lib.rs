@@ -21,3 +21,10 @@ pub use compute_shuffled_index::compute_shuffled_index;
 pub use shuffle_list::shuffle_list;
 
 type Hash256 = fixed_bytes::Hash256;
+
+/// The specification encodes `position / 256` as a `uint32`, so `list_size` cannot exceed `2**40`.
+pub(crate) const MAX_SHUFFLE_LIST_SIZE: u64 = 1 << 40;
+
+pub(crate) fn shuffle_list_size_supported(list_size: usize) -> bool {
+    list_size != 0 && list_size <= usize::MAX / 2 && (list_size as u64) <= MAX_SHUFFLE_LIST_SIZE
+}
