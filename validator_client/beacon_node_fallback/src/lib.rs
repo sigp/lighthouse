@@ -16,6 +16,7 @@ use beacon_node_health::{
 use clap::ValueEnum;
 use eth2::{BeaconNodeHttpClient, Timeouts};
 use futures::future;
+use futures::stream::{FuturesUnordered, StreamExt};
 use sensitive_url::SensitiveUrl;
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
 use slot_clock::SlotClock;
@@ -23,6 +24,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::fmt::Debug;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::vec::Vec;
@@ -201,6 +203,49 @@ impl<T> Errors<T> {
     pub fn num_errors(&self) -> usize {
         self.0.len()
     }
+}
+
+type BroadcastFuture<Err> = Pin<Box<dyn Future<Output = Result<(), (String, Error<Err>)>> + Send>>;
+
+/// In-flight broadcasts that still need to complete.
+///
+/// Dropping this value cancels the unfinished requests, so callers must [`Self::finish`] it.
+#[must_use]
+pub struct PendingBroadcast<Err> {
+    remaining: FuturesUnordered<BroadcastFuture<Err>>,
+}
+
+impl<Err> PendingBroadcast<Err> {
+    pub fn empty() -> Self {
+        Self {
+            remaining: FuturesUnordered::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.remaining.is_empty()
+    }
+}
+
+impl<Err: Debug> PendingBroadcast<Err> {
+    /// Wait for every remaining broadcast to finish, logging failures.
+    pub async fn finish(self) {
+        let mut remaining = self.remaining;
+        while let Some(result) = remaining.next().await {
+            if let Err((node, error)) = result {
+                log_broadcast_failure(&node, &error);
+            }
+        }
+    }
+}
+
+fn log_broadcast_failure<Err: Debug>(node: impl AsRef<str>, error: &Error<Err>) {
+    let node = node.as_ref();
+    warn!(
+        node,
+        error = ?error,
+        "Broadcast to beacon node failed"
+    );
 }
 
 /// Reasons why a candidate might not be ready.
@@ -857,6 +902,53 @@ impl<T: SlotClock> BeaconNodeFallback<T> {
         }
     }
 
+    /// Broadcast `func` to every candidate and return as soon as one candidate succeeds.
+    ///
+    /// Remaining requests are returned in [`PendingBroadcast`]. Callers must
+    /// [`PendingBroadcast::finish`] that value so those requests are not cancelled.
+    /// Returns [`Errors`] if every candidate fails.
+    pub async fn broadcast_until_first_success<F, O, Err, R>(
+        &self,
+        func: F,
+    ) -> Result<PendingBroadcast<Err>, Errors<Err>>
+    where
+        F: Fn(BeaconNodeHttpClient) -> R + Clone + Send + 'static,
+        R: Future<Output = Result<O, Err>> + Send + 'static,
+        O: Send + 'static,
+        Err: Debug + Send + 'static,
+    {
+        let candidates = self.candidates.read().await;
+        let mut remaining = FuturesUnordered::new();
+
+        for candidate in candidates.iter() {
+            let client = candidate.beacon_node.clone();
+            let func = func.clone();
+            remaining.push(Box::pin(async move {
+                Self::run_on_candidate(client, func).await.map(|_| ())
+            }) as BroadcastFuture<Err>);
+        }
+        drop(candidates);
+
+        if remaining.is_empty() {
+            return Ok(PendingBroadcast { remaining });
+        }
+
+        let mut errors = vec![];
+        while let Some(result) = remaining.next().await {
+            match result {
+                Ok(()) => {
+                    for (node, error) in &errors {
+                        log_broadcast_failure(node, error);
+                    }
+                    return Ok(PendingBroadcast { remaining });
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+
+        Err(Errors(errors))
+    }
+
     /// Call `func` on first beacon node that returns success or on all beacon nodes
     /// depending on the `topic` and configuration.
     pub async fn request<F, Err, R>(&self, topic: ApiTopic, func: F) -> Result<(), Errors<Err>>
@@ -870,6 +962,30 @@ impl<T: SlotClock> BeaconNodeFallback<T> {
         } else {
             self.first_success(func).await?;
             Ok(())
+        }
+    }
+
+    /// Like [`Self::request`], but returns as soon as one broadcast candidate succeeds.
+    ///
+    /// Remaining broadcasts are returned in [`PendingBroadcast`] and must be finished with
+    /// [`PendingBroadcast::finish`]. If `topic` is not broadcast, this uses
+    /// [`Self::first_success`] and returns an empty [`PendingBroadcast`].
+    pub async fn request_until_first_success<F, O, Err, R>(
+        &self,
+        topic: ApiTopic,
+        func: F,
+    ) -> Result<PendingBroadcast<Err>, Errors<Err>>
+    where
+        F: Fn(BeaconNodeHttpClient) -> R + Clone + Send + 'static,
+        R: Future<Output = Result<O, Err>> + Send + 'static,
+        O: Send + 'static,
+        Err: Debug + Send + 'static,
+    {
+        if self.broadcast_topics.contains(&topic) {
+            self.broadcast_until_first_success(func).await
+        } else {
+            self.first_success(func).await?;
+            Ok(PendingBroadcast::empty())
         }
     }
 }
@@ -925,9 +1041,10 @@ mod tests {
     use bls::Signature;
     use eth2::SensitiveUrl;
     use eth2::Timeouts;
+    use eth2::types::PublishBlockRequest;
     use slot_clock::TestingSlotClock;
     use strum::VariantNames;
-    use types::{BeaconBlockDeneb, ForkName, Slot, Spec};
+    use types::{BeaconBlock, BeaconBlockDeneb, ForkName, SignedBeaconBlock, Slot, Spec};
     use types::{EmptyBlock, SignedBeaconBlockDeneb, SignedBlindedBeaconBlock};
     use validator_test_rig::mock_beacon_node::MockBeaconNode;
 
@@ -1179,6 +1296,156 @@ mod tests {
         let received_blocks_from_bn_2 = mock_beacon_node_2.received_blinded_blocks.lock().unwrap();
         assert_eq!(received_blocks_from_bn_1.len(), 1);
         assert_eq!(received_blocks_from_bn_2.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn broadcast_until_first_success_returns_when_one_node_fails() {
+        let spec = Arc::new(E::default_spec());
+        let (mut mock_beacon_node_1, beacon_node_1) = new_mock_beacon_node(0, &spec).await;
+        let (mut mock_beacon_node_2, beacon_node_2) = new_mock_beacon_node(1, &spec).await;
+
+        let beacon_node_fallback =
+            create_beacon_node_fallback(vec![beacon_node_1, beacon_node_2], vec![], spec);
+
+        let mock_online = mock_beacon_node_1.mock_online_node();
+        let mock_offline = mock_beacon_node_2.mock_offline_node();
+
+        let result = beacon_node_fallback
+            .broadcast_until_first_success(|client| async move { client.get_node_version().await })
+            .await;
+
+        let Ok(pending) = result else {
+            panic!("one successful node should make the broadcast succeed");
+        };
+        pending.finish().await;
+
+        mock_online.expect(1).assert();
+        mock_offline.expect(1).assert();
+    }
+
+    #[tokio::test]
+    async fn broadcast_until_first_success_does_not_wait_for_slow_node() {
+        let spec = Arc::new(E::default_spec());
+        let (mut mock_beacon_node_1, beacon_node_1) = new_mock_beacon_node(0, &spec).await;
+        let (mut mock_beacon_node_2, beacon_node_2) = new_mock_beacon_node(1, &spec).await;
+
+        let beacon_node_fallback = create_beacon_node_fallback(
+            vec![beacon_node_1, beacon_node_2],
+            vec![ApiTopic::Blocks],
+            spec.clone(),
+        );
+
+        let fork_name = spec.fork_name_at_slot::<E>(Slot::new(0));
+        mock_beacon_node_1.mock_post_beacon_blocks_v2_ssz(fork_name);
+        mock_beacon_node_2
+            .mock_post_beacon_blocks_v2_ssz_with_delay(fork_name, Duration::from_millis(400));
+
+        let publish_request = PublishBlockRequest::<E>::Block(Arc::new(
+            SignedBeaconBlock::from_block(BeaconBlock::empty(&spec), Signature::empty()),
+        ));
+
+        let result = beacon_node_fallback
+            .broadcast_until_first_success({
+                let publish_request = publish_request.clone();
+                move |client| {
+                    let publish_request = publish_request.clone();
+                    async move {
+                        client
+                            .post_beacon_blocks_v2_ssz(&publish_request, None, None)
+                            .await
+                    }
+                }
+            })
+            .await;
+
+        let Ok(pending) = result else {
+            panic!("the fast node should make the broadcast succeed");
+        };
+        assert_eq!(
+            mock_beacon_node_1
+                .received_full_blocks
+                .lock()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            mock_beacon_node_2
+                .received_full_blocks
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "slow block post should still be in flight"
+        );
+
+        pending.finish().await;
+
+        assert_eq!(
+            mock_beacon_node_1
+                .received_full_blocks
+                .lock()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            mock_beacon_node_2
+                .received_full_blocks
+                .lock()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn broadcast_until_first_success_errors_when_every_node_fails() {
+        let spec = Arc::new(E::default_spec());
+        let (mut mock_beacon_node_1, beacon_node_1) = new_mock_beacon_node(0, &spec).await;
+        let (mut mock_beacon_node_2, beacon_node_2) = new_mock_beacon_node(1, &spec).await;
+
+        let beacon_node_fallback =
+            create_beacon_node_fallback(vec![beacon_node_1, beacon_node_2], vec![], spec);
+
+        let _mock_offline_1 = mock_beacon_node_1.mock_offline_node();
+        let _mock_offline_2 = mock_beacon_node_2.mock_offline_node();
+
+        let result = beacon_node_fallback
+            .broadcast_until_first_success(|client| async move { client.get_node_version().await })
+            .await;
+
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn request_until_first_success_uses_first_success_when_not_broadcasting() {
+        let spec = Arc::new(E::default_spec());
+        let (mut mock_beacon_node_1, beacon_node_1) = new_mock_beacon_node(0, &spec).await;
+        let (mut mock_beacon_node_2, beacon_node_2) = new_mock_beacon_node(1, &spec).await;
+
+        let beacon_node_fallback =
+            create_beacon_node_fallback(vec![beacon_node_1, beacon_node_2], vec![], spec);
+
+        let mock_offline = mock_beacon_node_1.mock_offline_node();
+        let mock_online = mock_beacon_node_2.mock_online_node();
+
+        let result = beacon_node_fallback
+            .request_until_first_success(ApiTopic::Blocks, |client| async move {
+                client.get_node_version().await
+            })
+            .await;
+
+        let Ok(pending) = result else {
+            panic!("the second node should make first_success succeed");
+        };
+        assert!(
+            pending.is_empty(),
+            "first_success should not leave remaining broadcasts"
+        );
+        pending.finish().await;
+
+        mock_offline.expect(1).assert();
+        mock_online.expect(1).assert();
     }
 
     #[tokio::test]

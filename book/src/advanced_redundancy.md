@@ -105,7 +105,12 @@ from this list:
 - `blocks`: Send proposed blocks to all beacon nodes. This can improve propagation of blocks
   throughout the network, at the cost of slightly increased load on the beacon nodes and increased
   bandwidth between the VC and the BNs. If you are looking to improve performance in a multi-BN
-  setup this is the first option we would recommend enabling.
+  setup this is the first option we would recommend enabling. The block publish succeeds once at
+  least one beacon node accepts the block, and failures from the other nodes are logged. From
+  Gloas, a self-built payload envelope is published after that first successful block post, while
+  the remaining block posts continue. If `--proposer-nodes` is set, the same first-success rule
+  applies to those nodes, and the validator client falls back to `--beacon-nodes` only if every
+  proposer node fails.
 - `sync-committee`: Send sync committee signatures & aggregates to all beacon nodes. This can
   improve propagation of sync committee messages with similar tradeoffs to broadcasting
   attestations, although occurring less often due to the infrequency of sync committee duties.

@@ -1,5 +1,7 @@
 use account_utils::validator_definitions::{PasswordStorage, ValidatorDefinition};
-use beacon_node_fallback::{BeaconNodeFallback, CandidateBeaconNode, Config as BeaconNodeConfig};
+use beacon_node_fallback::{
+    ApiTopic, BeaconNodeFallback, CandidateBeaconNode, Config as BeaconNodeConfig,
+};
 use bls::PublicKeyBytes;
 use eth2_keystore::json_keystore::{Kdf, Scrypt};
 use eth2_keystore::{DKLEN, KeystoreBuilder};
@@ -44,10 +46,31 @@ impl ValidatorClientHarness {
         Self::new_with_spec_and_config(num_validators, default_spec, config).await
     }
 
+    pub async fn new_broadcasting_blocks(num_validators: usize) -> Self {
+        let mut default_spec = E::default_spec();
+        default_spec.gloas_fork_epoch = Some(Epoch::new(0));
+        Self::new_with_spec_config_and_broadcast(
+            num_validators,
+            default_spec,
+            &Default::default(),
+            vec![ApiTopic::Blocks],
+        )
+        .await
+    }
+
     pub async fn new_with_spec_and_config(
         num_validators: usize,
         spec: ChainSpec,
         config: &ValidatorStoreConfig,
+    ) -> Self {
+        Self::new_with_spec_config_and_broadcast(num_validators, spec, config, vec![]).await
+    }
+
+    async fn new_with_spec_config_and_broadcast(
+        num_validators: usize,
+        spec: ChainSpec,
+        config: &ValidatorStoreConfig,
+        broadcast_topics: Vec<ApiTopic>,
     ) -> Self {
         let spec = Arc::new(spec);
         let test_runtime = TestRuntime::default();
@@ -75,7 +98,7 @@ impl ValidatorClientHarness {
         let beacon_nodes = Arc::new(BeaconNodeFallback::new(
             vec![beacon_node_1, beacon_node_2],
             BeaconNodeConfig::default(),
-            vec![],
+            broadcast_topics,
             spec.clone(),
         ));
 
