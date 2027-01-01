@@ -110,3 +110,44 @@ fn eip2335_test_vector_pbkdf() {
     );
     assert_eq!(keystore.path().unwrap(), "m/12381/60/0/0", "path");
 }
+
+/// The low 64 bits of this IV are all ones, so the second AES-128-CTR counter block carries into
+/// the high 64 bits. The keystore was produced with a counter that is incremented over the full
+/// 128-bit block (NIST SP 800-38A, Appendix B.1), as the reference implementation does.
+#[test]
+fn aes_128_ctr_counter_carries_across_the_whole_block() {
+    let vector = r#"
+            {
+            "crypto": {
+                "kdf": {
+                    "function": "pbkdf2",
+                    "params": {
+                        "dklen": 32,
+                        "c": 262144,
+                        "prf": "hmac-sha256",
+                        "salt": "d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"
+                    },
+                    "message": ""
+                },
+                "checksum": {
+                    "function": "sha256",
+                    "params": {},
+                    "message": "892c51dddbf6d8b766501e2e6feecae20c4f7bb4fbe802b5beba2a2373a54b30"
+                },
+                "cipher": {
+                    "function": "aes-128-ctr",
+                    "params": {
+                        "iv": "264daa3f303d7259ffffffffffffffff"
+                    },
+                    "message": "91abea1717263e8736844091c7493f4b0f6cc294378d85634426a42c59734400"
+                }
+            },
+            "pubkey": "9612d7a727c9d0a22e185a1c768478dfe919cada9266988cb32359c11f2b7b27f4ae4040902382ae2910c15e2b420d07",
+            "path": "m/12381/60/0/0",
+            "uuid": "64625def-3331-4eea-ab6f-782f3ed16a83",
+            "version": 4
+        }
+        "#;
+
+    decode_and_check_sk(vector);
+}
