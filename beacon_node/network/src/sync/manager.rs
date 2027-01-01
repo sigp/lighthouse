@@ -453,6 +453,14 @@ impl<T: BeaconChainTypes> SyncManager<T> {
                     }
                 }
             }
+
+            // Range sync waits for synced or advanced peers on all sampling subnets before
+            // sending batches. The custody subnets of this peer may already be known, as its
+            // metadata is received independently of its status, so this peer may be the one
+            // that range sync is waiting for.
+            if !matches!(sync_type, PeerSyncType::Behind) {
+                self.range_sync.resume(&mut self.network);
+            }
         }
 
         self.update_sync_state();
