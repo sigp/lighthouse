@@ -306,29 +306,76 @@ impl<T: BeaconChainTypes> LightClientServerCache<T> {
         Ok(new_value)
     }
 
-    /// Checks if we've already broadcasted the latest finality update.
-    /// If we haven't, update the `latest_broadcasted_finality_update` cache
-    /// and return the latest finality update for broadcasting, else return `None`.
+    /// Returns `true` if `candidate` satisfies the light client finality update forwarding rules
+    /// relative to an already-forwarded `prev` update:
+    /// - `candidate` has a strictly higher `finalized_header.beacon.slot`, or
+    /// - `candidate` has the same `finalized_header.beacon.slot`, `prev` lacked a supermajority
+    ///   (`> 2/3`), and `candidate` has a supermajority (`> 2/3`).
+    pub fn should_forward_finality_update(
+        prev: &LightClientFinalityUpdate<T::EthSpec>,
+        candidate: &LightClientFinalityUpdate<T::EthSpec>,
+    ) -> bool {
+        let prev_finalized_slot = prev.get_finalized_header_slot();
+        let candidate_finalized_slot = candidate.get_finalized_header_slot();
+        candidate_finalized_slot > prev_finalized_slot
+            || (candidate_finalized_slot == prev_finalized_slot
+                && !prev.sync_aggregate().has_supermajority()
+                && candidate.sync_aggregate().has_supermajority())
+    }
+
+    /// Returns `true` if `candidate` satisfies the light client optimistic update forwarding rules
+    /// relative to an already-forwarded `prev` update:
+    /// - `candidate` has a strictly higher `attested_header.beacon.slot`.
+    pub fn should_forward_optimistic_update(
+        prev: &LightClientOptimisticUpdate<T::EthSpec>,
+        candidate: &LightClientOptimisticUpdate<T::EthSpec>,
+    ) -> bool {
+        candidate.get_slot() > prev.get_slot()
+    }
+
+    /// Atomically records `finality_update` as the latest broadcasted finality update if none has
+    /// been recorded yet or `should_forward_finality_update(prev, finality_update)` holds.
+    /// Returns `true` if recorded (eligible to forward/broadcast), or `false` otherwise.
+    pub fn try_record_broadcasted_finality_update(
+        &self,
+        finality_update: &LightClientFinalityUpdate<T::EthSpec>,
+    ) -> bool {
+        let mut latest_broadcasted = self.latest_broadcasted_finality_update.write();
+        match latest_broadcasted.as_ref() {
+            Some(prev) if !Self::should_forward_finality_update(prev, finality_update) => false,
+            _ => {
+                *latest_broadcasted = Some(finality_update.clone());
+                true
+            }
+        }
+    }
+
+    /// Atomically records `optimistic_update` as the latest broadcasted optimistic update if none
+    /// has been recorded yet or `should_forward_optimistic_update(prev, optimistic_update)` holds.
+    /// Returns `true` if recorded (eligible to forward/broadcast), or `false` otherwise.
+    pub fn try_record_broadcasted_optimistic_update(
+        &self,
+        optimistic_update: &LightClientOptimisticUpdate<T::EthSpec>,
+    ) -> bool {
+        let mut latest_broadcasted = self.latest_broadcasted_optimistic_update.write();
+        match latest_broadcasted.as_ref() {
+            Some(prev) if !Self::should_forward_optimistic_update(prev, optimistic_update) => false,
+            _ => {
+                *latest_broadcasted = Some(optimistic_update.clone());
+                true
+            }
+        }
+    }
+
+    /// Checks if the latest finality update should be broadcasted under the light client
+    /// forwarding rules. If so, atomically updates `latest_broadcasted_finality_update`
+    /// and returns it, else returns `None`.
     pub fn should_broadcast_latest_finality_update(
         &self,
     ) -> Option<LightClientFinalityUpdate<T::EthSpec>> {
-        if let Some(latest_finality_update) = self.get_latest_finality_update() {
-            let latest_broadcasted_finality_update = self.get_latest_broadcasted_finality_update();
-            match latest_broadcasted_finality_update {
-                Some(latest_broadcasted_finality_update) => {
-                    if latest_broadcasted_finality_update != latest_finality_update {
-                        self.set_latest_broadcasted_finality_update(latest_finality_update.clone());
-                        return Some(latest_finality_update);
-                    }
-                }
-                None => {
-                    self.set_latest_broadcasted_finality_update(latest_finality_update.clone());
-                    return Some(latest_finality_update);
-                }
-            }
-        }
-
-        None
+        let latest_finality_update = self.get_latest_finality_update()?;
+        self.try_record_broadcasted_finality_update(&latest_finality_update)
+            .then_some(latest_finality_update)
     }
 
     pub fn get_latest_finality_update(&self) -> Option<LightClientFinalityUpdate<T::EthSpec>> {
@@ -361,32 +408,15 @@ impl<T: BeaconChainTypes> LightClientServerCache<T> {
         *self.latest_broadcasted_finality_update.write() = Some(finality_update.clone());
     }
 
-    /// Checks if we've already broadcasted the latest optimistic update.
-    /// If we haven't, update the `latest_broadcasted_optimistic_update` cache
-    /// and return the latest optimistic update for broadcasting, else return `None`.
+    /// Checks if the latest optimistic update should be broadcasted under the light client
+    /// forwarding rules. If so, atomically updates `latest_broadcasted_optimistic_update`
+    /// and returns it, else returns `None`.
     pub fn should_broadcast_latest_optimistic_update(
         &self,
     ) -> Option<LightClientOptimisticUpdate<T::EthSpec>> {
-        if let Some(latest_optimistic_update) = self.get_latest_optimistic_update() {
-            let latest_broadcasted_optimistic_update =
-                self.get_latest_broadcasted_optimistic_update();
-            match latest_broadcasted_optimistic_update {
-                Some(latest_broadcasted_optimistic_update) => {
-                    if latest_broadcasted_optimistic_update != latest_optimistic_update {
-                        self.set_latest_broadcasted_optimistic_update(
-                            latest_optimistic_update.clone(),
-                        );
-                        return Some(latest_optimistic_update);
-                    }
-                }
-                None => {
-                    self.set_latest_broadcasted_optimistic_update(latest_optimistic_update.clone());
-                    return Some(latest_optimistic_update);
-                }
-            }
-        }
-
-        None
+        let latest_optimistic_update = self.get_latest_optimistic_update()?;
+        self.try_record_broadcasted_optimistic_update(&latest_optimistic_update)
+            .then_some(latest_optimistic_update)
     }
 
     pub fn get_latest_optimistic_update(&self) -> Option<LightClientOptimisticUpdate<T::EthSpec>> {
