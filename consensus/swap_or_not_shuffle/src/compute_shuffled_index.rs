@@ -16,7 +16,7 @@ use std::cmp::max;
 /// Returns `None` under any of the following conditions:
 ///  - `list_size == 0`
 ///  - `index >= list_size`
-///  - `list_size > 2**24`
+///  - `list_size > 2**40`
 ///  - `list_size > usize::MAX / 2`
 pub fn compute_shuffled_index(
     index: usize,
@@ -24,11 +24,7 @@ pub fn compute_shuffled_index(
     seed: &[u8],
     shuffle_round_count: u8,
 ) -> Option<usize> {
-    if list_size == 0
-        || index >= list_size
-        || list_size > usize::MAX / 2
-        || list_size > 2_usize.pow(24)
-    {
+    if !crate::shuffle_list_size_supported(list_size) || index >= list_size {
         return None;
     }
 
@@ -55,8 +51,8 @@ fn hash_with_round_and_position(seed: &[u8], round: u8, position: usize) -> Hash
     context.update(seed);
     context.update(&[round]);
     /*
-     * Note: the specification has an implicit assertion in `int_to_bytes4` that `position / 256 <
-     * 2**24`. For efficiency, we do not check for that here as it is checked in `compute_shuffled_index`.
+     * Note: the specification encodes `position / 256` as a `uint32`, so `position / 256 < 2**32`.
+     * For efficiency, we do not check for that here as it is checked in `compute_shuffled_index`.
      */
     context.update(&(position / 256).to_le_bytes()[0..4]);
 
@@ -88,7 +84,7 @@ mod tests {
     #[test]
     #[ignore]
     fn fuzz_test() {
-        let max_list_size = 2_usize.pow(24);
+        let max_list_size = 1usize << 40;
         let test_runs = 1000;
 
         // Test at max list_size with the end index.
@@ -136,7 +132,43 @@ mod tests {
     fn returns_none_for_too_large_list() {
         assert_eq!(
             None,
-            compute_shuffled_index(100, usize::MAX / 2, &[42, 42], 90)
+            compute_shuffled_index(100, usize::MAX / 2 + 1, &[42, 42], 90)
+        );
+    }
+
+    #[test]
+    fn matches_spec_above_old_limit() {
+        let list_size = (1usize << 24) + 1;
+        let seed = [42u8; 32];
+        assert_eq!(
+            Some(4_045_542),
+            compute_shuffled_index(0, list_size, &seed, 90)
+        );
+        assert_eq!(
+            Some(8_456_747),
+            compute_shuffled_index(list_size - 1, list_size, &seed, 90)
+        );
+    }
+
+    #[test]
+    fn matches_spec_at_max_list_size() {
+        let list_size = 1usize << 40;
+        let seed = [42u8; 32];
+        assert_eq!(
+            Some(291_093_751_715),
+            compute_shuffled_index(0, list_size, &seed, 90)
+        );
+        assert_eq!(
+            Some(879_078_579_659),
+            compute_shuffled_index(list_size - 1, list_size, &seed, 90)
+        );
+    }
+
+    #[test]
+    fn returns_none_for_list_size_above_spec_limit() {
+        assert_eq!(
+            None,
+            compute_shuffled_index(0, (1usize << 40) + 1, &[42u8; 32], 90)
         );
     }
 }
