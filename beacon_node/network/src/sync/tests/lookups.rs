@@ -137,6 +137,11 @@ impl SimulateConfig {
         self
     }
 
+    fn return_no_data_n_times(mut self, n: usize) -> Self {
+        self.return_no_data_n_times = n;
+        self
+    }
+
     fn return_wrong_blocks_once(mut self) -> Self {
         self.return_wrong_blocks_n_times = 1;
         self
@@ -2759,6 +2764,87 @@ async fn executed_envelope_awaiting_data_skips_envelope_download() {
             .fork_choice_read_lock()
             .is_payload_received(&block_root)
     );
+}
+
+/// Imports the block at slot 1 without its envelope, then sends `messages` from one new supernode
+/// peer. The peer returns no columns `empty_responses` times.
+async fn envelope_lookup_with_empty_columns_response(
+    messages: &[fn(PeerId, Hash256) -> SyncMessage<E>],
+    empty_responses: usize,
+) -> Option<TestRig> {
+    let mut r = TestRig::new_after_gloas()?;
+    r.build_chain(1).await;
+    let block = r.block_at_slot(1);
+    let block_root = block.canonical_root();
+    r.import_block_to_da_checker(block).await;
+
+    let peer_id = r.new_connected_supernode_peer();
+    for message in messages {
+        r.send_sync_message(message(peer_id, block_root));
+    }
+    r.simulate(SimulateConfig::new().return_no_data_n_times(empty_responses))
+        .await;
+    r.assert_successful_lookup_sync();
+    let column_requests = r
+        .requests_count()
+        .get("DataColumnsByRoot")
+        .copied()
+        .unwrap_or(0);
+    assert!(
+        column_requests > empty_responses,
+        "{:?}",
+        r.requests_count()
+    );
+    Some(r)
+}
+
+#[tokio::test]
+/// A peer that forwarded a payload-present PTC vote may not have the data columns yet. It is not
+/// penalized when it returns none.
+async fn payload_attestation_peer_not_penalized_for_missing_columns() {
+    let Some(mut r) = envelope_lookup_with_empty_columns_response(
+        &[SyncMessage::UnknownPayloadEnvelopeFromPayloadAttestation],
+        1,
+    )
+    .await
+    else {
+        return;
+    };
+    r.assert_no_penalties();
+}
+
+#[tokio::test]
+/// A peer that forwarded an `index == 1` attestation has imported the payload and its data
+/// columns. It is penalized when it returns none.
+async fn index_one_attestation_peer_penalized_for_missing_columns() {
+    let Some(r) = envelope_lookup_with_empty_columns_response(
+        &[SyncMessage::UnknownPayloadEnvelopeFromAttestation],
+        1,
+    )
+    .await
+    else {
+        return;
+    };
+    r.assert_penalties_of_type("NotEnoughResponsesReturned");
+}
+
+#[tokio::test]
+/// A PTC vote from a peer does not hide a later `index == 1` attestation from the same peer. The
+/// first columns request goes out before the attestation and is not enforced. The retry is, so the
+/// peer is penalized when it returns no columns again.
+async fn index_one_attestation_after_payload_attestation_penalized_for_missing_columns() {
+    let Some(r) = envelope_lookup_with_empty_columns_response(
+        &[
+            SyncMessage::UnknownPayloadEnvelopeFromPayloadAttestation,
+            SyncMessage::UnknownPayloadEnvelopeFromAttestation,
+        ],
+        2,
+    )
+    .await
+    else {
+        return;
+    };
+    r.assert_penalties_of_type("NotEnoughResponsesReturned");
 }
 
 macro_rules! fulu_peer_matrix_tests {

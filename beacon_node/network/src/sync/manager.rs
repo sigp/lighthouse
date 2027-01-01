@@ -45,7 +45,7 @@ use crate::network_beacon_processor::{
 };
 use crate::service::NetworkMessage;
 use crate::status::ToStatusMessage;
-use crate::sync::block_lookups::{BlockComponent, DownloadResult};
+use crate::sync::block_lookups::{BlockComponent, DownloadResult, PeerType};
 use crate::sync::custody_backfill_sync::CustodyBackFillSync;
 use crate::sync::network_context::{PeerGroup, RpcResponseResult};
 use beacon_chain::block_verification_types::AsBlock;
@@ -162,10 +162,15 @@ pub enum SyncMessage<E: EthSpec> {
     /// manager to attempt to find the block matching the unknown hash.
     UnknownBlockHashFromAttestation(PeerId, Hash256),
 
-    /// A peer has sent a payload-present attestation (`index == 1`) or PTC vote for a block whose
-    /// execution payload envelope we have not seen. This triggers the manager to fetch the payload envelope
+    /// A peer has sent a payload-present attestation (`index == 1`) for a block whose execution
+    /// payload envelope we have not seen. This triggers the manager to fetch the payload envelope
     /// for `block_root` via `ExecutionPayloadEnvelopesByRoot`.
     UnknownPayloadEnvelopeFromAttestation(PeerId, Hash256),
+
+    /// A peer has sent a payload attestation with `payload_present` for a block whose execution
+    /// payload envelope we have not seen. Same as `UnknownPayloadEnvelopeFromAttestation`, but the
+    /// peer may not hold the data columns, so it is not penalized for missing ones.
+    UnknownPayloadEnvelopeFromPayloadAttestation(PeerId, Hash256),
 
     /// A peer has disconnected.
     Disconnect(PeerId),
@@ -277,6 +282,10 @@ pub struct SyncManager<T: BeaconChainTypes> {
     /// a peer may forward many payload-present attestations for a block whose execution payload
     /// envelope we have not yet seen.
     notified_unknown_payload_roots: LRUTimeCache<(PeerId, Hash256)>,
+    /// Same as `notified_unknown_payload_roots`, for `UnknownPayloadEnvelopeFromPayloadAttestation`.
+    /// Kept apart so a PTC vote does not debounce a later `index == 1` attestation from the same
+    /// peer, which adds the peer to the lookup's column peers.
+    notified_unknown_payload_attestation_roots: LRUTimeCache<(PeerId, Hash256)>,
 }
 
 /// Spawns a new `SyncManager` thread which has a weak reference to underlying beacon
@@ -343,6 +352,10 @@ impl<T: BeaconChainTypes> SyncManager<T> {
             pending_unknown_roots: LruCache::new(MAX_PENDING_UNKNOWN_ROOTS),
             unknown_root_min_peers,
             notified_unknown_payload_roots: LRUTimeCache::new(Duration::from_secs(
+                NOTIFIED_UNKNOWN_ROOT_EXPIRY_SECONDS,
+            )),
+
+            notified_unknown_payload_attestation_roots: LRUTimeCache::new(Duration::from_secs(
                 NOTIFIED_UNKNOWN_ROOT_EXPIRY_SECONDS,
             )),
         }
@@ -936,7 +949,30 @@ impl<T: BeaconChainTypes> SyncManager<T> {
                         ?peer_id,
                         "Received unknown payload envelope from attestation"
                     );
-                    self.handle_unknown_payload_envelope(peer_id, block_root);
+                    self.handle_unknown_payload_envelope(
+                        peer_id,
+                        block_root,
+                        PeerType::PayloadEnvelope,
+                    );
+                }
+            }
+            SyncMessage::UnknownPayloadEnvelopeFromPayloadAttestation(peer_id, block_root) => {
+                if !self
+                    .notified_unknown_payload_attestation_roots
+                    .contains(&(peer_id, block_root))
+                {
+                    self.notified_unknown_payload_attestation_roots
+                        .insert((peer_id, block_root));
+                    debug!(
+                        ?block_root,
+                        ?peer_id,
+                        "Received unknown payload envelope from payload attestation"
+                    );
+                    self.handle_unknown_payload_envelope(
+                        peer_id,
+                        block_root,
+                        PeerType::PayloadPresent,
+                    );
                 }
             }
             SyncMessage::Disconnect(peer_id) => {
@@ -1100,7 +1136,12 @@ impl<T: BeaconChainTypes> SyncManager<T> {
         }
     }
 
-    fn handle_unknown_payload_envelope(&mut self, peer_id: PeerId, block_root: Hash256) {
+    fn handle_unknown_payload_envelope(
+        &mut self,
+        peer_id: PeerId,
+        block_root: Hash256,
+        peer_type: fn(ExecutionBlockHash) -> PeerType,
+    ) {
         let Some(block) = self
             .chain
             .canonical_head
@@ -1130,7 +1171,7 @@ impl<T: BeaconChainTypes> SyncManager<T> {
             Ok(_) => {
                 if self.block_lookups.search_payload_envelope(
                     block_root,
-                    bid_block_hash,
+                    &peer_type(bid_block_hash),
                     &[peer_id],
                     &mut self.network,
                 ) {
