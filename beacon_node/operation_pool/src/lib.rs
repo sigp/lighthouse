@@ -574,9 +574,7 @@ impl<E: EthSpec> OperationPool<E> {
             }
         });
 
-        let max_attester_slashings = if state.fork_name_unchecked().izar_enabled() {
-            E::MaxAttesterSlashingsIzar::to_usize()
-        } else if state.fork_name_unchecked().electra_enabled() {
+        let max_attester_slashings = if state.fork_name_unchecked().electra_enabled() {
             E::max_attester_slashings_electra()
         } else {
             E::MaxAttesterSlashings::to_usize()

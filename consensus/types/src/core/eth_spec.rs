@@ -191,7 +191,6 @@ pub trait EthSpec: 'static + Default + Sync + Send + Clone + Debug + PartialEq +
      * New in Izar
      */
     type MaxAttestationsIzar: Unsigned + Clone + Sync + Send + Debug + PartialEq;
-    type MaxAttesterSlashingsIzar: Unsigned + Clone + Sync + Send + Debug + PartialEq;
 
     fn default_spec() -> ChainSpec;
 
@@ -562,7 +561,6 @@ macro_rules! preset_types {
         type MaxBuilderPqRegistrationRequestsPerPayload =
             U<{ $spec::MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD }>;
         type MaxAttestationsIzar = U<{ $spec::MAX_ATTESTATIONS_IZAR }>;
-        type MaxAttesterSlashingsIzar = U<{ $spec::MAX_ATTESTER_SLASHINGS_IZAR }>;
     };
 }
 

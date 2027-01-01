@@ -393,15 +393,12 @@ impl HezePreset {
 pub struct IzarPreset {
     #[serde(with = "serde_utils::quoted_u64")]
     pub max_attestations_izar: u64,
-    #[serde(with = "serde_utils::quoted_u64")]
-    pub max_attester_slashings_izar: u64,
 }
 
 impl IzarPreset {
     pub fn from_chain_spec<E: EthSpec>(_spec: &ChainSpec) -> Self {
         Self {
             max_attestations_izar: E::MaxAttestationsIzar::to_u64(),
-            max_attester_slashings_izar: E::MaxAttesterSlashingsIzar::to_u64(),
         }
     }
 }

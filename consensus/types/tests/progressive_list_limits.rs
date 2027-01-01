@@ -64,7 +64,11 @@ fn check_limits<E: EthSpec>() {
     let spec = ForkName::Izar.make_genesis_spec(E::default_spec());
     let block = BeaconBlockIzar::<E>::empty(&spec);
     check!(block, body.proposer_slashings, E::MaxProposerSlashings);
-    check!(block, body.attester_slashings, E::MaxAttesterSlashingsIzar);
+    check!(
+        block,
+        body.attester_slashings,
+        E::MaxAttesterSlashingsElectra
+    );
     check!(block, body.attestations, E::MaxAttestationsIzar);
 
     let envelope = ExecutionPayloadEnvelopeGloas::<E>::empty();

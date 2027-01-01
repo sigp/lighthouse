@@ -190,7 +190,7 @@ pub struct BeaconBlockBody<E: EthSpec, Payload: AbstractExecPayload<E> = FullPay
         ProgressiveVariableList<AttesterSlashingGloas<E>, E::MaxAttesterSlashingsElectra>,
     #[superstruct(only(Izar), partial_getter(rename = "attester_slashings_izar"))]
     pub attester_slashings:
-        ProgressiveVariableList<AttesterSlashingIzar<E>, E::MaxAttesterSlashingsIzar>,
+        ProgressiveVariableList<AttesterSlashingIzar<E>, E::MaxAttesterSlashingsElectra>,
     #[superstruct(
         only(Base, Altair, Bellatrix, Capella, Deneb),
         partial_getter(rename = "attestations_base")
