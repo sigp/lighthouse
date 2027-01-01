@@ -751,7 +751,7 @@ mod ssz_static {
                     <Spec as EthSpec>::MaxBuilderPqRegistrationRequestsPerPayload,
                 >,
                 Spec,
-            >::new("BuilderPQRegistrationRequests")
+            >::heze_only("BuilderPQRegistrationRequests")
             .run();
         }
 
@@ -778,7 +778,7 @@ mod ssz_static {
 
         #[test]
         fn deposits() {
-            SszLimitHandler::<Limited<Deposit, typenum::U0>, Spec>::new("Deposits").run();
+            SszLimitHandler::<Limited<Deposit, typenum::U0>, Spec>::gloas_only("Deposits").run();
         }
 
         #[test]
@@ -817,7 +817,7 @@ mod ssz_static {
                     <Spec as EthSpec>::MaxValidatorPqRegistrationRequestsPerPayload,
                 >,
                 Spec,
-            >::new("ValidatorPQRegistrationRequests")
+            >::heze_only("ValidatorPQRegistrationRequests")
             .run();
         }
 

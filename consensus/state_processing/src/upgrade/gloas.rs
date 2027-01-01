@@ -165,7 +165,7 @@ pub fn upgrade_state_to_gloas<E: EthSpec>(
         builder_pending_payments: Vector::from_elem(BuilderPendingPayment::default())?,
         builder_pending_withdrawals: ProgressiveList::default(), // Empty list initially,
         latest_block_hash: pre.latest_execution_payload_header.block_hash,
-        payload_expected_withdrawals: ProgressiveList::default(),
+        payload_expected_withdrawals: ssz_types::ProgressiveVariableList::default(),
         ptc_window: Vector::from_elem(FixedVector::from_elem(0))?, // placeholder, will be initialized below
         // Caches
         total_active_balance: pre.total_active_balance,

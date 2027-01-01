@@ -420,15 +420,29 @@ where
 /// `Attestations`. The spec names these types, so the directory name is given explicitly.
 pub struct SszLimitHandler<T, E> {
     name: &'static str,
+    supported_forks: Vec<ForkName>,
     _phantom: PhantomData<(T, E)>,
 }
 
 impl<T, E> SszLimitHandler<T, E> {
-    pub fn new(name: &'static str) -> Self {
+    pub fn for_forks(name: &'static str, supported_forks: Vec<ForkName>) -> Self {
         Self {
             name,
+            supported_forks,
             _phantom: PhantomData,
         }
+    }
+
+    pub fn new(name: &'static str) -> Self {
+        Self::for_forks(name, vec![ForkName::Gloas, ForkName::Heze])
+    }
+
+    pub fn gloas_only(name: &'static str) -> Self {
+        Self::for_forks(name, vec![ForkName::Gloas])
+    }
+
+    pub fn heze_only(name: &'static str) -> Self {
+        Self::for_forks(name, vec![ForkName::Heze])
     }
 }
 
@@ -452,8 +466,7 @@ where
     }
 
     fn is_enabled_for_fork(&self, fork_name: ForkName) -> bool {
-        matches!(fork_name, ForkName::Gloas | ForkName::Heze)
-            && self.handler_path(&fork_name.to_string()).exists()
+        self.supported_forks.contains(&fork_name)
     }
 }
 

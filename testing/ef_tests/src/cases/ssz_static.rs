@@ -36,12 +36,7 @@ pub struct SszStaticTHC<T> {
     roots: Option<SszStaticRoots>,
     serialized: Vec<u8>,
     value: Option<T>,
-    known_limit_gap: bool,
 }
-
-/// `BeaconState.payload_expected_withdrawals` is a milhouse `ProgressiveList`, which has no
-/// length limit, so its over-limit encoding still decodes.
-const KNOWN_LIMIT_GAP: &str = "BeaconState/ssz_limit/payload_expected_withdrawals_over_limit";
 
 /// Runner for types that require a `ChainSpec` to be decoded (`BeaconBlock`, etc).
 #[derive(Debug, Clone)]
@@ -112,7 +107,6 @@ impl<T: SszStaticType + for<'de> ContextDeserialize<'de, ForkName>> LoadCase for
             roots,
             serialized,
             value,
-            known_limit_gap: path.ends_with(KNOWN_LIMIT_GAP),
         })
     }
 }
@@ -220,9 +214,6 @@ impl<T: SszStaticType + TreeHash + Decode> Case for SszLimit<T> {
 
 impl<E: EthSpec> Case for SszStaticTHC<BeaconState<E>> {
     fn result(&self, _case_index: usize, fork_name: ForkName) -> Result<(), Error> {
-        if self.known_limit_gap {
-            return Err(Error::SkippedKnownFailure);
-        }
         let spec = &testing_spec::<E>(fork_name);
         check_case(
             &self.roots,
