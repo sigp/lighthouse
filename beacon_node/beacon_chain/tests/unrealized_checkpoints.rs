@@ -1,10 +1,10 @@
 #![cfg(not(debug_assertions))]
 
-//! This file contains regression tests for a bug in fork choice whereby the unrealized justified
-//! and finalized checkpoints of a block were assumed to carry over to its child. This is NOT TRUE
-//! in general, as the child block may contain slashings which invalidate the
-//! justification/finalization from the parent. The tests in this file reproduce this scenario using
-//! both attester slashings and proposer slashings.
+//! Regression tests for fork choice checkpoint handling.
+//!
+//! Unrealized justified/finalized checkpoints are recomputed on a child block, since slashings can
+//! invalidate the parent's checkpoints. Additional tests import a block that justifies an epoch
+//! whose start slot has left `state.state_roots`.
 
 use beacon_chain::{
     StateSkipConfig,
@@ -16,7 +16,7 @@ use fork_choice::PayloadStatus;
 use state_processing::per_epoch_processing::{self, base::ValidatorStatuses};
 use std::sync::Arc;
 use types::{
-    BeaconState, ChainSpec, Checkpoint, Epoch, EthSpec, Hash256, Spec,
+    BeaconState, ChainSpec, Checkpoint, Epoch, EthSpec, Hash256, Slot, Spec,
     consts::altair::TIMELY_TARGET_FLAG_INDEX,
 };
 
@@ -379,6 +379,115 @@ fn base_validator_statuses(state: &BeaconState<E>, spec: &ChainSpec) -> Validato
         .process_attestations(state)
         .expect("should process Phase0 attestations");
     validator_statuses
+}
+
+/// Builds a chain into epoch 1, then advances the slot clock so a block at the returned slot is
+/// more than `SLOTS_PER_HISTORICAL_ROOT` after epoch 1's start.
+///
+/// Justification is skipped while `current_epoch <= GENESIS_EPOCH + 1`, so epoch 1 is first
+/// justified when that late block processes the end of epoch 2.
+async fn harness_with_epoch_one_justification_deferred_past_state_roots()
+-> (BeaconChainHarness<EphemeralHarnessType<E>>, Slot) {
+    let spec = test_spec::<E>();
+    let slots_per_epoch = E::slots_per_epoch();
+    let slots_per_historical_root = E::slots_per_historical_root() as u64;
+
+    let harness: BeaconChainHarness<EphemeralHarnessType<E>> =
+        BeaconChainHarness::builder(E::default())
+            .spec(Arc::new(spec))
+            .deterministic_keypairs(VALIDATOR_COUNT)
+            .fresh_ephemeral_store()
+            .mock_execution_layer()
+            .build();
+
+    harness.advance_slot();
+    harness
+        .extend_chain(
+            (slots_per_epoch * 2 - 2) as usize,
+            BlockStrategy::OnCanonicalHead,
+            AttestationStrategy::AllValidators,
+        )
+        .await;
+
+    assert_eq!(
+        harness
+            .chain
+            .canonical_head
+            .fork_choice_read_lock()
+            .justified_checkpoint()
+            .epoch,
+        Epoch::new(0),
+    );
+
+    let target_slot = Epoch::new(1).start_slot(slots_per_epoch) + slots_per_historical_root + 1;
+    while harness.get_current_slot() < target_slot {
+        harness.advance_slot();
+    }
+
+    (harness, target_slot)
+}
+
+/// A current-slot block that justifies epoch 1 after that epoch's start has left
+/// `state.state_roots` must import.
+#[tokio::test]
+async fn import_block_justifying_epoch_older_than_state_roots_window() {
+    let (harness, target_slot) =
+        harness_with_epoch_one_justification_deferred_past_state_roots().await;
+
+    let head = harness.chain.canonical_head.cached_head();
+    let (block_contents, _) = harness
+        .make_block(head.snapshot.beacon_state.clone(), target_slot)
+        .await;
+    let res = harness.process_block_result(block_contents).await;
+
+    assert!(
+        res.is_ok(),
+        "valid block justifying epoch 1 past SLOTS_PER_HISTORICAL_ROOT should import: {res:?}"
+    );
+    assert_eq!(
+        harness
+            .chain
+            .canonical_head
+            .fork_choice_read_lock()
+            .justified_checkpoint()
+            .epoch,
+        Epoch::new(1),
+    );
+}
+
+/// A past-epoch block that justifies epoch 1 after that epoch's start has left
+/// `state.state_roots` must import.
+#[tokio::test]
+async fn import_past_epoch_block_justifying_epoch_older_than_state_roots_window() {
+    let (harness, target_slot) =
+        harness_with_epoch_one_justification_deferred_past_state_roots().await;
+
+    let head = harness.chain.canonical_head.cached_head();
+    let (block_contents, _) = harness
+        .make_block(head.snapshot.beacon_state.clone(), target_slot)
+        .await;
+
+    let later_epoch = target_slot.epoch(E::slots_per_epoch()).saturating_add(1u64);
+    let import_slot = later_epoch.start_slot(E::slots_per_epoch());
+    while harness.get_current_slot() < import_slot {
+        harness.advance_slot();
+    }
+
+    let res = harness.process_block_result(block_contents).await;
+
+    assert!(
+        res.is_ok(),
+        "valid past-epoch block justifying epoch 1 past SLOTS_PER_HISTORICAL_ROOT should import: {res:?}"
+    );
+    assert_eq!(
+        harness
+            .chain
+            .canonical_head
+            .fork_choice_read_lock()
+            .justified_checkpoint()
+            .epoch,
+        Epoch::new(1),
+    );
 }
 
 fn current_epoch_target_attesters(state: &BeaconState<E>, spec: &ChainSpec) -> Vec<u64> {

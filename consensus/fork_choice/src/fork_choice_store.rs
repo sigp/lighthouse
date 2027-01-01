@@ -1,7 +1,9 @@
 use proto_array::JustifiedBalances;
 use std::collections::BTreeSet;
 use std::fmt::Debug;
-use types::{AbstractExecPayload, BeaconBlockRef, BeaconState, Checkpoint, EthSpec, Hash256, Slot};
+use types::{
+    AbstractExecPayload, BeaconBlockRef, BeaconState, Checkpoint, Epoch, EthSpec, Hash256, Slot,
+};
 
 /// Approximates the `Store` in "Ethereum 2.0 Phase 0 -- Beacon Chain Fork Choice":
 ///
@@ -46,6 +48,15 @@ pub trait ForkChoiceStore<E: EthSpec>: Sized {
 
     /// Returns the state root of the justified checkpoint.
     fn justified_state_root(&self) -> Hash256;
+
+    /// Returns the state root at the start slot of `epoch` for `state`.
+    ///
+    /// The start slot may lie outside `state.state_roots`.
+    fn state_root_at_epoch_start(
+        &self,
+        state: &BeaconState<E>,
+        epoch: Epoch,
+    ) -> Result<Hash256, Self::Error>;
 
     /// Returns balances from the `state` identified by `justified_checkpoint.root`.
     fn justified_balances(&self) -> &JustifiedBalances;
