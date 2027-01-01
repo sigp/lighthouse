@@ -103,11 +103,14 @@ impl SlashingDatabase {
     ///
     /// Error if a database (or any file) already exists at `path`.
     pub fn create(path: &Path) -> Result<Self, NotSafe> {
-        let _file = File::options()
-            .write(true)
-            .read(true)
-            .create_new(true)
-            .open(path)?;
+        // Closed before SQLite locks it: closing any handle to a file drops the process's locks.
+        drop(
+            File::options()
+                .write(true)
+                .read(true)
+                .create_new(true)
+                .open(path)?,
+        );
 
         restrict_file_permissions(path).map_err(|_| NotSafe::PermissionsError)?;
         let conn_pool = Self::open_conn_pool(path)?;
@@ -213,6 +216,9 @@ impl SlashingDatabase {
         let conn_pool = Pool::builder()
             .max_size(POOL_SIZE)
             .connection_timeout(CONNECTION_TIMEOUT)
+            // The lock goes with the connection, and another process could take it in between.
+            .idle_timeout(None)
+            .max_lifetime(None)
             .build(manager)
             .map_err(|e| NotSafe::SQLError(format!("Unable to open database: {:?}", e)))?;
         Ok(conn_pool)
@@ -1710,6 +1716,8 @@ mod tests {
         let check = |db: &SlashingDatabase| {
             assert_eq!(db.conn_pool.max_size(), POOL_SIZE);
             assert_eq!(db.conn_pool.connection_timeout(), CONNECTION_TIMEOUT);
+            assert_eq!(db.conn_pool.idle_timeout(), None);
+            assert_eq!(db.conn_pool.max_lifetime(), None);
             let conn = db.conn_pool.get().unwrap();
             assert!(
                 conn.pragma_query_value(None, "foreign_keys", |row| { row.get::<_, bool>(0) })
@@ -1751,5 +1759,34 @@ mod tests {
             Ok::<(), NotSafe>(())
         })
         .unwrap();
+    }
+
+    /// File locks belong to a process, so only another process can show that they are held.
+    #[test]
+    fn a_second_process_cannot_open_the_database() {
+        let refused_in_another_process = |path: &Path| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact"])
+                .arg("slashing_database::tests::open_is_refused")
+                .env("LOCKED_DATABASE", path)
+                .status()
+                .unwrap()
+                .success()
+        };
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("db.sqlite");
+
+        let created = SlashingDatabase::create(&file).unwrap();
+        assert!(refused_in_another_process(&file), "after create");
+        drop(created);
+        let _opened = SlashingDatabase::open(&file).unwrap();
+        assert!(refused_in_another_process(&file), "after open");
+    }
+
+    #[test]
+    #[ignore = "run by a_second_process_cannot_open_the_database, in another process"]
+    fn open_is_refused() {
+        let path = std::env::var_os("LOCKED_DATABASE").unwrap();
+        assert!(SlashingDatabase::open(Path::new(&path)).is_err());
     }
 }
