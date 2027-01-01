@@ -12,7 +12,7 @@ Options:
           When provided, the imported validator will use this percentage
           multiplier to apply to the builder's payload value when choosing
           between a builder payload header and payload from the local execution
-          node. Has no effect post Gloas.
+          node.
       --builder-proposals <builder-proposals>
           When provided, the imported validator will attempt to create blocks
           via builder rather than the local EL. Has no effect post Gloas.
@@ -68,8 +68,8 @@ Options:
           Password of the keystore file.
       --prefer-builder-proposals <prefer-builder-proposals>
           When provided, the imported validator will always prefer blocks
-          constructed by builders, regardless of payload value. Has no effect
-          post Gloas. [possible values: true, false]
+          constructed by builders, regardless of payload value. [possible
+          values: true, false]
       --suggested-fee-recipient <ETH1_ADDRESS>
           When provided, the imported validator will use the suggested fee
           recipient. Omit this flag to use the default value from the VC.
