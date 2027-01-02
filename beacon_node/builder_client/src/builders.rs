@@ -437,7 +437,7 @@ mod tests {
     use eth2::types::beacon_response::EmptyMetadata;
     use eth2::types::{
         ExecutionPayloadBid, ForkName, ForkVersionedResponse, RequestAuth, RequestAuthData,
-        SignedExecutionPayloadBidBase, SignedRequestAuth, Spec,
+        SignedExecutionPayloadBidGloas, SignedRequestAuth, Spec,
     };
     use eth2::{CONSENSUS_VERSION_HEADER, CONTENT_TYPE_HEADER, JSON_CONTENT_TYPE_HEADER};
     use mockito::{Matcher, Mock, Server, ServerGuard};
@@ -467,7 +467,7 @@ mod tests {
         let body = ForkVersionedResponse {
             version: ForkName::Gloas,
             metadata: EmptyMetadata {},
-            data: SignedExecutionPayloadBidBase::<E> {
+            data: SignedExecutionPayloadBidGloas::<E> {
                 message: ExecutionPayloadBid {
                     slot: Slot::new(1),
                     parent_block_hash: ExecutionBlockHash::zero(),

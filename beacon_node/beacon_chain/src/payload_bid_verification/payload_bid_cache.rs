@@ -145,7 +145,8 @@ mod tests {
 
     use bls::Signature;
     use types::{
-        ExecutionBlockHash, ExecutionPayloadBid, Hash256, SignedExecutionPayloadBidBase, Slot, Spec,
+        ExecutionBlockHash, ExecutionPayloadBid, Hash256, SignedExecutionPayloadBidGloas, Slot,
+        Spec,
     };
 
     use super::{BidParent, GossipVerifiedPayloadBidCache};
@@ -161,7 +162,7 @@ mod tests {
         value: u64,
     ) -> GossipVerifiedPayloadBid<E> {
         GossipVerifiedPayloadBid {
-            signed_bid: SignedExecutionPayloadBidBase {
+            signed_bid: SignedExecutionPayloadBidGloas {
                 message: ExecutionPayloadBid {
                     slot,
                     builder_index,

@@ -56,7 +56,7 @@ use types::ApplicationDomain;
 use types::{
     Address, Builder, Domain, EthSpec, ExecutionBlockHash, ExecutionPayloadBid, Hash256,
     ProposerPreferences, RelativeEpoch, SelectionProof, SignedExecutionPayloadBid,
-    SignedExecutionPayloadBidBase, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
+    SignedExecutionPayloadBidGloas, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
     SignedRoot, SingleAttestation, Slot, Spec,
     attestation::AttestationBase,
     consts::gloas::{BUILDER_INDEX_SELF_BUILD, PAYLOAD_BUILDER_VERSION},
@@ -4340,7 +4340,7 @@ impl ApiTester {
             execution_requests_root: Hash256::zero(),
         };
 
-        let signed = SignedExecutionPayloadBidBase {
+        let signed = SignedExecutionPayloadBidGloas {
             message: bid,
             signature: bls::Signature::empty(),
         }

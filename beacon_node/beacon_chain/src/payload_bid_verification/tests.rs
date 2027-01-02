@@ -16,7 +16,7 @@ use types::{
     Domain, Epoch, EthSpec, ExecutionBlockHash, ExecutionPayloadBid, ExecutionPayloadEnvelope,
     ExecutionPayloadGloas, ExecutionPayloadHeader, ExecutionPayloadHeaderFulu, ExecutionRequests,
     Hash256, ProposerPreferences, SignedBeaconBlock, SignedExecutionPayloadBid,
-    SignedExecutionPayloadBidBase, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
+    SignedExecutionPayloadBidGloas, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
     SignedRoot, Slot, Spec, consts::gloas::PAYLOAD_BUILDER_VERSION,
 };
 
@@ -213,7 +213,7 @@ impl TestContext {
         );
         let message = bid.signing_root(domain);
         let signature = self.keypairs[bid.builder_index as usize].sk.sign(message);
-        SignedExecutionPayloadBidBase {
+        SignedExecutionPayloadBidGloas {
             message: bid,
             signature,
         }
@@ -260,7 +260,7 @@ impl TestContext {
         value: u64,
         parent_block_root: Hash256,
     ) -> Arc<SignedExecutionPayloadBid<E>> {
-        SignedExecutionPayloadBidBase {
+        SignedExecutionPayloadBidGloas {
             message: ExecutionPayloadBid {
                 slot,
                 builder_index,
@@ -677,7 +677,7 @@ fn block_hash_equals_parent_block_hash() {
     seed_preferences(&ctx, slot, Address::ZERO, 30_000_000);
 
     let parent_block_hash = ctx.execution_parent_hash();
-    let bid = SignedExecutionPayloadBidBase {
+    let bid = SignedExecutionPayloadBidGloas {
         message: ExecutionPayloadBid {
             slot,
             gas_limit: 30_000_000,
@@ -839,7 +839,7 @@ fn execution_payment_nonzero() {
     let slot = Slot::new(1);
     seed_preferences(&ctx, slot, Address::ZERO, 30_000_000);
 
-    let bid = SignedExecutionPayloadBidBase {
+    let bid = SignedExecutionPayloadBidGloas {
         message: ExecutionPayloadBid {
             slot,
             gas_limit: 30_000_000,
@@ -1129,7 +1129,7 @@ fn invalid_blob_kzg_commitments() {
         .map(|_| KzgCommitment::empty_for_testing())
         .collect();
 
-    let bid = SignedExecutionPayloadBidBase {
+    let bid = SignedExecutionPayloadBidGloas {
         message: ExecutionPayloadBid {
             slot,
             builder_index: 0,

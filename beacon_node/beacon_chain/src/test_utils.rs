@@ -1402,7 +1402,7 @@ where
             state.genesis_validators_root(),
         );
         let signature = keypair.sk.sign(bid.signing_root(domain));
-        SignedExecutionPayloadBidBase {
+        SignedExecutionPayloadBidGloas {
             message: bid,
             signature,
         }
@@ -1771,7 +1771,7 @@ where
             .sk
             .sign(bid.signing_root(domain));
 
-        SignedExecutionPayloadBidBase {
+        SignedExecutionPayloadBidGloas {
             message: bid,
             signature,
         }

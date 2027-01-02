@@ -13,7 +13,7 @@ use tree_hash_derive::TreeHash;
 use xmss::XmssSignature;
 
 #[superstruct(
-    variants(Base, Izar),
+    variants(Gloas, Izar),
     variant_attributes(
         derive(TreeHash, Debug, Clone, Encode, Decode, Serialize, Deserialize, Educe),
         cfg_attr(
@@ -48,7 +48,7 @@ use xmss::XmssSignature;
 // https://github.com/ethereum/consensus-specs/blob/master/specs/gloas/beacon-chain.md#signedexecutionpayloadbid
 pub struct SignedExecutionPayloadBid<E: EthSpec> {
     pub message: ExecutionPayloadBid<E>,
-    #[superstruct(only(Base), partial_getter(rename = "signature_bls"))]
+    #[superstruct(only(Gloas), partial_getter(rename = "signature_bls"))]
     pub signature: Signature,
     /// [Modified in Izar:EIP8530]
     ///
@@ -70,7 +70,7 @@ impl<E: EthSpec> SignedExecutionPayloadBid<E> {
 impl<'a, E: EthSpec> SignedExecutionPayloadBidRef<'a, E> {
     pub fn signature(self) -> BlockSignatureRef<'a> {
         match self {
-            Self::Base(bid) => BlockSignatureRef::Bls(&bid.signature),
+            Self::Gloas(bid) => BlockSignatureRef::Bls(&bid.signature),
             Self::Izar(bid) => BlockSignatureRef::Xmss(&bid.signature),
         }
     }
@@ -86,19 +86,19 @@ impl<'a, E: EthSpec> SignedExecutionPayloadBidRef<'a, E> {
     /// Returns `true` if the signature is the one that a self-build bid must have.
     pub fn has_self_build_signature(self) -> bool {
         match self {
-            Self::Base(bid) => bid.signature.is_infinity(),
+            Self::Gloas(bid) => bid.signature.is_infinity(),
             Self::Izar(bid) => *bid.signature == XmssSignature::empty(),
         }
     }
 }
 
-impl<E: EthSpec> From<SignedExecutionPayloadBidBase<E>> for Arc<SignedExecutionPayloadBid<E>> {
-    fn from(bid: SignedExecutionPayloadBidBase<E>) -> Self {
+impl<E: EthSpec> From<SignedExecutionPayloadBidGloas<E>> for Arc<SignedExecutionPayloadBid<E>> {
+    fn from(bid: SignedExecutionPayloadBidGloas<E>) -> Self {
         Arc::new(bid.into())
     }
 }
 
-impl<E: EthSpec> SignedExecutionPayloadBidBase<E> {
+impl<E: EthSpec> SignedExecutionPayloadBidGloas<E> {
     pub fn empty() -> Self {
         Self {
             message: ExecutionPayloadBid::default(),
@@ -127,7 +127,7 @@ impl<E: EthSpec> ForkVersionDecode for SignedExecutionPayloadBid<E> {
         if fork_name.izar_enabled() {
             SignedExecutionPayloadBidIzar::from_ssz_bytes(bytes).map(Self::Izar)
         } else {
-            SignedExecutionPayloadBidBase::from_ssz_bytes(bytes).map(Self::Base)
+            SignedExecutionPayloadBidGloas::from_ssz_bytes(bytes).map(Self::Gloas)
         }
     }
 }
@@ -140,7 +140,7 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for SignedExecutionPaylo
         if context.izar_enabled() {
             SignedExecutionPayloadBidIzar::deserialize(deserializer).map(Self::Izar)
         } else {
-            SignedExecutionPayloadBidBase::deserialize(deserializer).map(Self::Base)
+            SignedExecutionPayloadBidGloas::deserialize(deserializer).map(Self::Gloas)
         }
     }
 }
@@ -150,7 +150,7 @@ mod tests {
     use super::*;
     use crate::Spec;
 
-    ssz_and_tree_hash_tests!(SignedExecutionPayloadBidBase<Spec>);
+    ssz_and_tree_hash_tests!(SignedExecutionPayloadBidGloas<Spec>);
 
     mod izar {
         use super::*;

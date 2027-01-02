@@ -273,7 +273,7 @@ mod tests {
     use ssz_types::VariableList;
     use types::{
         ExecutionPayloadBid, ExecutionRequestsGloas, SignedExecutionPayloadBid,
-        SignedExecutionPayloadBidBase, Spec,
+        SignedExecutionPayloadBidGloas, Spec,
     };
 
     type TestSpec = Spec;
@@ -299,7 +299,7 @@ mod tests {
         value_gwei: u64,
         payment_gwei: u64,
     ) -> Arc<SignedExecutionPayloadBid<TestSpec>> {
-        SignedExecutionPayloadBidBase {
+        SignedExecutionPayloadBidGloas {
             message: ExecutionPayloadBid {
                 builder_index,
                 value: value_gwei,
@@ -350,7 +350,7 @@ mod tests {
 
     fn local(block_value_gwei: u64, should_override_builder: bool) -> BidCandidate<TestSpec> {
         BidCandidate::local(
-            SignedExecutionPayloadBidBase {
+            SignedExecutionPayloadBidGloas {
                 message: ExecutionPayloadBid {
                     builder_index: LOCAL_BUILDER,
                     ..Default::default()

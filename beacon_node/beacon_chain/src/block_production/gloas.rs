@@ -33,7 +33,7 @@ use types::{
     ExecutionBlockHash, ExecutionPayloadBid, ExecutionPayloadEnvelope, ExecutionRequests,
     ExecutionRequestsRef, FullPayload, Graffiti, Hash256, IndexedAttestation, KzgProofs,
     PayloadAttestation, ProposerSlashing, RelativeEpoch, SignedBeaconBlock,
-    SignedBlsToExecutionChange, SignedExecutionPayloadBid, SignedExecutionPayloadBidBase,
+    SignedBlsToExecutionChange, SignedExecutionPayloadBid, SignedExecutionPayloadBidGloas,
     SignedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelopeSummary,
     SignedProposerPreferences, SignedVoluntaryExit, Slot, SyncAggregate, Uint256, Withdrawal,
     Withdrawals,
@@ -688,7 +688,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let BidCandidate {
             signed_bid, source, ..
         } = winning_bid;
-        let signed_execution_payload_bid = signed_bid.as_base()?.clone();
+        let signed_execution_payload_bid = signed_bid.as_gloas()?.clone();
         // `payload_data` (`Some` only for a local build) drives envelope construction below.
         let payload_data = match source {
             BidSource::Local { payload_data, .. } => Some(*payload_data),
@@ -1036,7 +1036,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         };
 
         Ok((
-            SignedExecutionPayloadBidBase {
+            SignedExecutionPayloadBidGloas {
                 message: bid,
                 signature: Signature::infinity().map_err(BlockProductionError::BlsError)?,
             }

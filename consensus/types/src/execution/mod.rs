@@ -53,7 +53,7 @@ pub use payload::{
 };
 pub use signed_bls_to_execution_change::SignedBlsToExecutionChange;
 pub use signed_execution_payload_bid::{
-    SignedExecutionPayloadBid, SignedExecutionPayloadBidBase, SignedExecutionPayloadBidIzar,
+    SignedExecutionPayloadBid, SignedExecutionPayloadBidGloas, SignedExecutionPayloadBidIzar,
     SignedExecutionPayloadBidRef, SignedExecutionPayloadBidRefMut,
 };
 pub use signed_execution_payload_envelope::{

@@ -36,7 +36,7 @@ use types::{
     BeaconState, BlindedPayload, BuilderDepositRequest, BuilderExitRequest,
     BuilderPqRegistrationRequest, ConsolidationRequest, Deposit, DepositRequest, ExecutionPayload,
     ForkVersionDecode, FullPayload, PayloadAttestation, ProposerSlashingBase,
-    SignedBlsToExecutionChange, SignedExecutionPayloadBidBase, SignedExecutionPayloadEnvelope,
+    SignedBlsToExecutionChange, SignedExecutionPayloadBidGloas, SignedExecutionPayloadEnvelope,
     SignedVoluntaryExit, SyncAggregate, ValidatorPqRegistrationRequest, WithdrawalRequest,
 };
 
@@ -69,7 +69,7 @@ pub struct VoluntaryExitChurn {
 /// Newtype for testing execution payload bids.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ExecutionPayloadBidBlock<E: EthSpec> {
-    signed_bid: SignedExecutionPayloadBidBase<E>,
+    signed_bid: SignedExecutionPayloadBidGloas<E>,
 }
 
 /// Newtype for testing parent execution payload processing.

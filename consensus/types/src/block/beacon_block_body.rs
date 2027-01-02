@@ -14,7 +14,7 @@ use tree_hash_derive::TreeHash;
 use typenum::U0;
 
 use crate::{
-    ListRef, SignedExecutionPayloadBidBase, SignedExecutionPayloadBidIzar,
+    ListRef, SignedExecutionPayloadBidGloas, SignedExecutionPayloadBidIzar,
     SignedExecutionPayloadBidRef, SignedExecutionPayloadBidRefMut,
     attestation::{
         AttestationBase, AttestationElectra, AttestationGloas, AttestationIzar, AttestationRef,
@@ -264,7 +264,7 @@ pub struct BeaconBlockBody<E: EthSpec, Payload: AbstractExecPayload<E> = FullPay
     #[superstruct(only(Electra, Fulu))]
     pub execution_requests: ExecutionRequestsElectra<E>,
     #[superstruct(only(Gloas, Heze), no_getter)]
-    pub signed_execution_payload_bid: SignedExecutionPayloadBidBase<E>,
+    pub signed_execution_payload_bid: SignedExecutionPayloadBidGloas<E>,
     // [Modified in Izar:EIP8530]
     #[superstruct(only(Izar), no_getter)]
     pub signed_execution_payload_bid: SignedExecutionPayloadBidIzar<E>,
@@ -891,10 +891,10 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRefMut<'a, 
             | Self::Deneb(_)
             | Self::Electra(_)
             | Self::Fulu(_) => Err(BeaconStateError::IncorrectStateVariant),
-            Self::Gloas(body) => Ok(SignedExecutionPayloadBidRefMut::Base(
+            Self::Gloas(body) => Ok(SignedExecutionPayloadBidRefMut::Gloas(
                 &mut body.signed_execution_payload_bid,
             )),
-            Self::Heze(body) => Ok(SignedExecutionPayloadBidRefMut::Base(
+            Self::Heze(body) => Ok(SignedExecutionPayloadBidRefMut::Gloas(
                 &mut body.signed_execution_payload_bid,
             )),
             Self::Izar(body) => Ok(SignedExecutionPayloadBidRefMut::Izar(

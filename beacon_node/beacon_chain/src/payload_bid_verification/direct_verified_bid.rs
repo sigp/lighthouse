@@ -123,7 +123,7 @@ mod tests {
     use bls::Signature;
     use types::{
         Address, ExecutionPayloadBid, ProposerPreferences, SignedExecutionPayloadBid,
-        SignedExecutionPayloadBidBase, Spec,
+        SignedExecutionPayloadBidGloas, Spec,
     };
 
     type E = Spec;
@@ -154,7 +154,7 @@ mod tests {
         parent_block_root: Hash256,
         prev_randao: Hash256,
     ) -> SignedExecutionPayloadBid<E> {
-        SignedExecutionPayloadBidBase {
+        SignedExecutionPayloadBidGloas {
             message: ExecutionPayloadBid {
                 slot,
                 parent_block_hash,

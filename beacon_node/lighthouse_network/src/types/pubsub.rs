@@ -733,7 +733,7 @@ mod tests {
     use types::{
         BeaconBlock, ChainSpec, Epoch, EthSpec, ExecutionPayloadEnvelopeGloas, ForkName,
         LightClientFinalityUpdateFulu, LightClientHeaderFulu, LightClientOptimisticUpdateFulu,
-        SignedExecutionPayloadBidBase, Slot, Spec, SyncAggregate, data::DataColumnSubnetId,
+        SignedExecutionPayloadBidGloas, Slot, Spec, SyncAggregate, data::DataColumnSubnetId,
     };
 
     type E = Spec;
@@ -841,7 +841,7 @@ mod tests {
             for message_slot in [last_pre_gloas_slot, gloas_slot] {
                 let mut preferences = SignedProposerPreferences::empty();
                 preferences.message.proposal_slot = message_slot;
-                let mut bid = SignedExecutionPayloadBidBase::<E>::empty();
+                let mut bid = SignedExecutionPayloadBidGloas::<E>::empty();
                 bid.message.slot = message_slot;
                 let mut envelope = ExecutionPayloadEnvelopeGloas::<E>::empty();
                 envelope.payload.slot_number = message_slot;

@@ -518,7 +518,7 @@ where
     let message = execution_payload_bid.signing_root(domain);
 
     match signed_execution_payload_bid {
-        SignedExecutionPayloadBidRef::Base(bid) => Ok(Some(SignatureSet::single_pubkey(
+        SignedExecutionPayloadBidRef::Gloas(bid) => Ok(Some(SignatureSet::single_pubkey(
             &bid.signature,
             pubkey,
             message,

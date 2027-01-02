@@ -4,7 +4,7 @@ use bls::Signature;
 use eth2::types::beacon_response::EmptyMetadata;
 use eth2::types::{
     BuilderPubkeys, ExecutionBlockHash, ExecutionPayloadBid, ForkVersionedResponse, Hash256,
-    RequestAuth, RequestAuthData, SignedExecutionPayloadBid, SignedExecutionPayloadBidBase,
+    RequestAuth, RequestAuthData, SignedExecutionPayloadBid, SignedExecutionPayloadBidGloas,
 };
 use eth2::{CONTENT_TYPE_HEADER, JSON_CONTENT_TYPE_HEADER};
 use mockito::{Matcher, Mock, Server, ServerGuard};
@@ -245,7 +245,7 @@ fn builder_entry(preference: &BuilderPreferenceEntry) -> BuilderEntry {
 }
 
 fn signed_bid(ctx: &BidRequestContext, value: u64) -> SignedExecutionPayloadBid<E> {
-    SignedExecutionPayloadBidBase {
+    SignedExecutionPayloadBidGloas {
         message: ExecutionPayloadBid {
             slot: ctx.slot,
             parent_block_hash: ctx.executed_ancestor_hash,
