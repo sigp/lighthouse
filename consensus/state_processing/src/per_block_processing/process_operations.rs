@@ -49,6 +49,12 @@ pub fn process_operations<E: EthSpec, Payload: AbstractExecPayload<E>>(
         ctxt,
         spec,
     )?;
+    // [Modified in Izar:EIP8530] Blocks have no other operations.
+    // TODO(izar): limit the signatures of the attestations and of the attester slashings
+    // (`has_valid_signature_counts`), and those of the orbit attesters.
+    if state.fork_name_unchecked().izar_enabled() {
+        return Ok(());
+    }
     if !state.fork_name_unchecked().heze_enabled() {
         process_deposits(state, block_body.deposits(), spec)?;
     }
@@ -112,13 +118,22 @@ pub fn verify_operation_list_lengths<E: EthSpec, Payload: AbstractExecPayload<E>
         (
             "attestations",
             block_body.attestations_len(),
-            E::MaxAttestationsElectra::to_usize(),
+            if block_body.fork_name().izar_enabled() {
+                E::MaxAttestationsIzar::to_usize()
+            } else {
+                E::MaxAttestationsElectra::to_usize()
+            },
         ),
         // Legacy deposits are no longer processed: `assert len(body.deposits) == 0`.
         ("deposits", block_body.deposits().len(), 0),
         (
             "voluntary_exits",
-            block_body.voluntary_exits()?.len(),
+            // [Modified in Izar] Removed `voluntary_exits`.
+            if block_body.fork_name().izar_enabled() {
+                0
+            } else {
+                block_body.voluntary_exits()?.len()
+            },
             E::MaxVoluntaryExits::to_usize(),
         ),
         (
