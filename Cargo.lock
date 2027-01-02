@@ -3745,8 +3745,9 @@ dependencies = [
 
 [[package]]
 name = "ethereum_ssz"
-version = "0.10.4"
-source = "git+https://github.com/sigp/ethereum_ssz?rev=974f78f421fbf70cba4e8f84e0fa28c23ad54f34#974f78f421fbf70cba4e8f84e0fa28c23ad54f34"
+version = "0.10.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "18499b6ea26257b4271ae8c46d535f8f7be3aa8c7106e454c82a3ff1f34d0ccb"
 dependencies = [
  "alloy-primitives",
  "arbitrary",
@@ -3761,8 +3762,9 @@ dependencies = [
 
 [[package]]
 name = "ethereum_ssz_derive"
-version = "0.10.4"
-source = "git+https://github.com/sigp/ethereum_ssz?rev=974f78f421fbf70cba4e8f84e0fa28c23ad54f34#974f78f421fbf70cba4e8f84e0fa28c23ad54f34"
+version = "0.10.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "af51ba815ce30025f3fac8ff124c19f672d527e22bb0124e80ceb27d59149c83"
 dependencies = [
  "darling 0.23.0",
  "proc-macro2",
@@ -6421,8 +6423,9 @@ dependencies = [
 
 [[package]]
 name = "milhouse"
-version = "0.9.0"
-source = "git+https://github.com/sigp/milhouse?rev=d67aabd2a7c405b3c16f4aaff159b137dc5b5e38#d67aabd2a7c405b3c16f4aaff159b137dc5b5e38"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e940c062647d48639eca55acaf60a4becb5f3469719a72d072c3cef00e26bd57"
 dependencies = [
  "alloy-primitives",
  "arbitrary",
@@ -9384,8 +9387,9 @@ dependencies = [
 
 [[package]]
 name = "ssz_types"
-version = "0.14.1"
-source = "git+https://github.com/sigp/ssz_types?rev=b721193399d065fd863e9e05c06d39a9b9a9b105#b721193399d065fd863e9e05c06d39a9b9a9b105"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d0756e6aa37669b422edfc28b0f6b4fa3c861fb8f4c7d9a519da143b732c0da6"
 dependencies = [
  "arbitrary",
  "context_deserialize",
@@ -10285,8 +10289,9 @@ dependencies = [
 
 [[package]]
 name = "tree_hash"
-version = "0.12.1"
-source = "git+https://github.com/sigp/tree_hash?rev=e5ea1875edddf12438506c3751cbb313f9c52d08#e5ea1875edddf12438506c3751cbb313f9c52d08"
+version = "0.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ca484c364202b1fd7a63b4a3a68132d0ea61ae605b295a2e32d2d800b3f45c1"
 dependencies = [
  "alloy-primitives",
  "ethereum_hashing",
@@ -10297,8 +10302,9 @@ dependencies = [
 
 [[package]]
 name = "tree_hash_derive"
-version = "0.12.1"
-source = "git+https://github.com/sigp/tree_hash?rev=e5ea1875edddf12438506c3751cbb313f9c52d08#e5ea1875edddf12438506c3751cbb313f9c52d08"
+version = "0.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b18b1bb3d671425b1c9548a113128ae7435d4d4858f5e5de8d89775ed85d7b8"
 dependencies = [
  "darling 0.23.0",
  "proc-macro2",

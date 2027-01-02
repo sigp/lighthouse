@@ -6542,7 +6542,7 @@ async fn payload_envelope_storage_body_encoding() {
     for payload in [
         ExecutionPayloadGloas::default(),
         ExecutionPayloadGloas {
-            transactions: ProgressiveTransactions::new(vec![
+            transactions: ProgressiveTransactions::<E>::new(vec![
                 ProgressiveVariableList::new(vec![0x01, 0x02]).unwrap(),
                 ProgressiveVariableList::new(vec![0x03]).unwrap(),
             ])
@@ -6776,7 +6776,7 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
             payload: ExecutionPayloadGloas {
                 slot_number: Slot::new(slot),
                 block_hash: ExecutionBlockHash::from_root(Hash256::from_low_u64_be(slot + 1)),
-                transactions: ProgressiveTransactions::new(vec![
+                transactions: ProgressiveTransactions::<E>::new(vec![
                     ProgressiveVariableList::new(vec![0x01, 0x02]).unwrap(),
                     ProgressiveVariableList::new(vec![0x03]).unwrap(),
                 ])

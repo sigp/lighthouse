@@ -154,8 +154,8 @@ eth2_network_config = { path = "common/eth2_network_config" }
 eth2_wallet = { path = "crypto/eth2_wallet" }
 ethereum_hashing = "0.8.0"
 ethereum_serde_utils = "0.8.2"
-ethereum_ssz = { version = "0.10.0", features = ["context_deserialize"] }
-ethereum_ssz_derive = "0.10.0"
+ethereum_ssz = { version = "0.10.5", features = ["context_deserialize"] }
+ethereum_ssz_derive = "0.10.5"
 execution_layer = { path = "beacon_node/execution_layer" }
 fast_confirmation = { path = "consensus/fast_confirmation" }
 filesystem = { path = "common/filesystem" }
@@ -193,7 +193,7 @@ malloc_utils = { path = "common/malloc_utils" }
 maplit = "1"
 merkle_proof = { path = "consensus/merkle_proof" }
 metrics = { path = "common/metrics" }
-milhouse = { version = "0.9", default-features = false, features = ["context_deserialize"] }
+milhouse = { version = "0.10", default-features = false, features = ["context_deserialize"] }
 mockall = "0.13"
 mockall_double = "0.3"
 mockito = "1.5.0"
@@ -241,7 +241,7 @@ slashing_protection = { path = "validator_client/slashing_protection" }
 slot_clock = { path = "common/slot_clock" }
 smallvec = "1"
 snap = "1"
-ssz_types = { version = "0.14.0", features = ["context_deserialize", "runtime_types"] }
+ssz_types = { version = "0.14.2", features = ["context_deserialize", "runtime_types"] }
 state_processing = { path = "consensus/state_processing" }
 store = { path = "beacon_node/store" }
 strum = { version = "0.27", features = ["derive"] }
@@ -264,8 +264,8 @@ tracing-log = "0.2"
 tracing-opentelemetry = "0.31.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing_samplers = { path = "common/tracing_samplers" }
-tree_hash = "0.12.0"
-tree_hash_derive = "0.12.0"
+tree_hash = "0.12.2"
+tree_hash_derive = "0.12.2"
 typenum = { version = "1", features = ["const-generics"] }
 types = { path = "consensus/types", features = ["saturating-arith"] }
 url = "2"
@@ -308,12 +308,5 @@ inherits = "release"
 debug = true
 
 [patch.crates-io]
-# FIXME(eip-7688): EIP-7688 development patches
-ssz_types = { git = "https://github.com/sigp/ssz_types", rev = "b721193399d065fd863e9e05c06d39a9b9a9b105" }
-milhouse = { git = "https://github.com/sigp/milhouse", rev = "d67aabd2a7c405b3c16f4aaff159b137dc5b5e38" }
-ethereum_ssz = { git = "https://github.com/sigp/ethereum_ssz", rev = "974f78f421fbf70cba4e8f84e0fa28c23ad54f34" }
-ethereum_ssz_derive = { git = "https://github.com/sigp/ethereum_ssz", rev = "974f78f421fbf70cba4e8f84e0fa28c23ad54f34" }
-tree_hash = { git = "https://github.com/sigp/tree_hash", rev = "e5ea1875edddf12438506c3751cbb313f9c52d08" }
-tree_hash_derive = { git = "https://github.com/sigp/tree_hash", rev = "e5ea1875edddf12438506c3751cbb313f9c52d08" }
 # Temporary patch until the axum migration is complete
 warp = { git = "https://github.com/macladson/warp", rev = "6f5f21beab6a240e59470caaab56afd46d46b709" }

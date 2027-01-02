@@ -59,13 +59,11 @@ excluded_paths = [
     # Ignore MatrixEntry SSZ tests for now.
     "tests/.*/.*/ssz_static/MatrixEntry/.*",
     # TODO: partial data column not implemented yet
-    "tests/.*/.*/ssz_static/PartialDataColumn.*/.*",
+    "tests/.*/.*/ssz_static/(PartialDataColumn.*|CellsBitList)/.*",
     # Execution payload header is irrelevant after Gloas, this type will probably be deleted.
     "tests/.*/gloas/ssz_static/ExecutionPayloadHeader/.*",
     # ForkChoiceNode is internal to fork choice and probably doesn't need SSZ tests.
     "tests/.*/gloas/ssz_static/ForkChoiceNode/.*",
-    # TODO: run the ssz_limit suite once Transactions and AggregationBits have decode limits.
-    "tests/.*/.*/ssz_static/.*/ssz_limit/.*",
     # Ignore KZG tests that target internal kzg library functions
     "tests/.*/compute_verify_cell_kzg_proof_batch_challenge/.*",
     "tests/.*/compute_challenge/.*",
