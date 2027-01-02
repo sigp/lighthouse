@@ -99,6 +99,7 @@ where
 /// Placeholder for the signature set of Izar: `signatures[i]` is valid if the XMSS key of
 /// `signers[i]` signed `message`. The signers are validators, or the builder of a bid.
 // TODO(izar): read the keys from the `BeaconState`, and let a `SignatureSet` hold XMSS signatures.
+// It must fail if `signatures` and `signers` have different lengths, before any `zip`.
 fn xmss_signature_set<'a, S: Borrow<XmssSignature>>(
     _signers: &[u64],
     _signatures: &[S],

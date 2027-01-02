@@ -944,6 +944,8 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
         }
 
         if let Ok(parent_execution_requests) = block.message().body().parent_execution_requests() {
+            // TODO(izar): reject a block with too many signatures (`has_valid_signature_counts`), or
+            // with an attestation that does not have one signature per set aggregation bit.
             verify_operation_list_lengths(block.message().body())
                 .map_err(BlockError::PerBlockProcessingError)?;
             verify_execution_request_list_lengths(parent_execution_requests)

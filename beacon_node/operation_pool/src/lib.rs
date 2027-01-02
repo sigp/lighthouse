@@ -934,10 +934,12 @@ mod release_tests {
     use bls::Keypair;
     use maplit::hashset;
     use state_processing::epoch_cache::initialize_epoch_cache;
+    use state_processing::state_advance::complete_state_advance;
     use state_processing::{VerifyOperation, common::get_attesting_indices_from_state};
     use std::collections::BTreeSet;
     use std::sync::{Arc, LazyLock};
     use types::consts::altair::SYNC_COMMITTEE_SUBNET_COUNT;
+    use types::xmss_ext::XmssSignatures;
     use types::*;
 
     pub const MAX_VALIDATOR_COUNT: usize = 4 * 32 * 128;
@@ -1554,6 +1556,68 @@ mod release_tests {
             assert!(prev_reward >= rewards);
             prev_reward = rewards;
             seen_indices.extend(fresh_validators_rewards.keys());
+        }
+    }
+
+    /// A block only includes the operations with the signature type of its fork.
+    #[test]
+    fn operations_of_another_signature_type_are_not_packed() {
+        let mut spec = ForkName::Heze.make_genesis_spec(Spec::default_spec());
+        spec.izar_fork_epoch = Some(Epoch::new(1));
+        let fork_slot = Epoch::new(1).start_slot(Spec::slots_per_epoch());
+        let harness = get_harness::<Spec>(Spec::slots_per_epoch() as usize * 4, Some(spec.clone()));
+        let op_pool = OperationPool::<Spec>::new();
+
+        let mut attested_state = harness.get_current_state();
+        complete_state_advance(&mut attested_state, None, fork_slot - 2, None, &spec).unwrap();
+        let mut heze_state = attested_state.clone();
+        complete_state_advance(&mut heze_state, None, fork_slot - 1, None, &spec).unwrap();
+        let mut izar_state = heze_state.clone();
+        complete_state_advance(&mut izar_state, None, fork_slot, None, &spec).unwrap();
+        for state in [&mut heze_state, &mut izar_state] {
+            state.build_caches(&spec).unwrap();
+            initialize_epoch_cache(state, &spec).unwrap();
+        }
+
+        harness.set_current_slot(fork_slot - 2);
+        let attestations = harness.make_attestations(
+            &harness.get_all_validators(),
+            &attested_state,
+            Hash256::ZERO,
+            harness.head_block_root().into(),
+            fork_slot - 2,
+        );
+        for (attestation, _) in attestations.into_iter().flat_map(|(atts, _)| atts) {
+            let indices =
+                get_attesting_indices_from_state(&heze_state, attestation.to_ref()).unwrap();
+            let bls = attestation.as_gloas().unwrap();
+            let xmss = Attestation::Izar(AttestationIzar {
+                aggregation_bits: bls.aggregation_bits.clone(),
+                data: bls.data.clone(),
+                signature: Arc::new(XmssSignatures::<Spec>::empty()),
+                committee_bits: bls.committee_bits.clone(),
+            });
+            op_pool.insert_attestation(xmss, indices.clone()).unwrap();
+            op_pool.insert_attestation(attestation, indices).unwrap();
+        }
+        // An XMSS slashing cannot be verified yet, so the pool only has BLS ones.
+        let proposer_slashing: ProposerSlashing = harness.make_proposer_slashing(0).into();
+        op_pool.insert_proposer_slashing(proposer_slashing.validate(&heze_state, &spec).unwrap());
+        let attester_slashing = harness.make_attester_slashing(vec![1]);
+        op_pool.insert_attester_slashing(attester_slashing.validate(&heze_state, &spec).unwrap());
+
+        for (state, is_izar) in [(&heze_state, false), (&izar_state, true)] {
+            let attestations = op_pool
+                .get_attestations(state, |_| true, |_| true, &spec)
+                .unwrap();
+            assert!(!attestations.is_empty());
+            for attestation in attestations {
+                assert_eq!(attestation.as_izar().is_ok(), is_izar);
+            }
+            let (proposer_slashings, attester_slashings, _) =
+                op_pool.get_slashings_and_exits(state, &spec);
+            assert_eq!(proposer_slashings.is_empty(), is_izar);
+            assert_eq!(attester_slashings.is_empty(), is_izar);
         }
     }
 

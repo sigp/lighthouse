@@ -266,6 +266,8 @@ pub fn get_beacon_pool_proposer_slashings<T: BeaconChainTypes>(
         .then(
             |task_spawner: TaskSpawner<T::EthSpec>, chain: Arc<BeaconChain<T>>| {
                 task_spawner.blocking_json_task(Priority::P1, move || {
+                    // TODO(izar): only return the slashings with the signature type of the current
+                    // fork. After the fork the pool can hold both types.
                     let attestations = chain.op_pool.get_all_proposer_slashings();
                     Ok(GenericResponse::from(attestations))
                 })

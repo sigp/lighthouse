@@ -2225,6 +2225,8 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     "Dropping proposer slashing due to an error"
                 );
 
+                // TODO(izar): verify XMSS signatures. A valid Izar slashing fails with
+                // `MissingForIzar` until then, which penalizes the peer.
                 if matches!(e, BeaconChainError::ProposerSlashingValidationError(_)) {
                     // Penalize peer slightly for invalids.
                     self.gossip_penalize_peer(
