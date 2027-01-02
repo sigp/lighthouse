@@ -36,7 +36,7 @@ pub struct CompactIndexedAttestation<E: EthSpec> {
     #[superstruct(only(Electra), partial_getter(rename = "aggregation_bits_electra"))]
     pub aggregation_bits: BitList<E::MaxValidatorsPerSlot>,
     #[superstruct(only(Gloas), partial_getter(rename = "aggregation_bits_gloas"))]
-    pub aggregation_bits: ProgressiveBitList,
+    pub aggregation_bits: ProgressiveBitList<E::MaxValidatorsPerSlot>,
     pub signature: AggregateSignature,
     #[superstruct(only(Electra, Gloas))]
     pub committee_bits: BitVector<E::MaxCommitteesPerSlot>,
@@ -432,12 +432,12 @@ fn bitlist_extend<N: Unsigned>(list1: &BitList<N>, list2: &BitList<N>) -> Option
 }
 
 /// Progressive (Gloas, EIP-7916) equivalent of [`bitlist_extend`].
-fn progressive_bitlist_extend(
-    list1: &ProgressiveBitList,
-    list2: &ProgressiveBitList,
-) -> Option<ProgressiveBitList> {
+fn progressive_bitlist_extend<N: Unsigned + Clone>(
+    list1: &ProgressiveBitList<N>,
+    list2: &ProgressiveBitList<N>,
+) -> Option<ProgressiveBitList<N>> {
     let new_length = list1.len() + list2.len();
-    let mut list = ProgressiveBitList::with_capacity(new_length);
+    let mut list = ProgressiveBitList::with_capacity(new_length).ok()?;
 
     // Copy bits from list1.
     for (i, bit) in list1.iter().enumerate() {

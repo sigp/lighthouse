@@ -85,7 +85,7 @@ pub struct Attestation<E: EthSpec> {
     pub aggregation_bits: BitList<E::MaxValidatorsPerSlot>,
     // [Modified in Gloas:EIP7688]
     #[superstruct(only(Gloas), partial_getter(rename = "aggregation_bits_gloas"))]
-    pub aggregation_bits: ProgressiveBitList,
+    pub aggregation_bits: ProgressiveBitList<E::MaxValidatorsPerSlot>,
     pub data: AttestationData,
     pub signature: AggregateSignature,
     #[superstruct(only(Electra, Gloas))]
@@ -127,7 +127,8 @@ impl<E: EthSpec> Attestation<E> {
             let index = if payload_present { 1u64 } else { 0u64 };
             Ok(Attestation::Gloas(AttestationGloas {
                 // [Modified in Gloas:EIP7688]
-                aggregation_bits: ProgressiveBitList::with_capacity(committee_length),
+                aggregation_bits: ProgressiveBitList::with_capacity(committee_length)
+                    .map_err(Error::BitfieldError)?,
                 data: AttestationData {
                     slot,
                     index,
