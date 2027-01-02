@@ -278,11 +278,18 @@ mod ssz_static {
     ssz_static_test!(beacon_block_header, BeaconBlockHeader);
     ssz_static_test!(beacon_state, SszStaticTHCHandler, BeaconState<_>);
     ssz_static_test!(checkpoint, Checkpoint);
-    ssz_static_test!(deposit, Deposit);
+    // `Deposit` and `Eth1Data` were removed in Heze (EIP-8015).
+    #[test]
+    fn deposit() {
+        SszStaticHandler::<Deposit, Spec>::pre_heze().run();
+    }
     ssz_static_test!(deposit_data, DepositData);
     ssz_static_test!(deposit_message, DepositMessage);
     // NOTE: Eth1Block intentionally omitted, see: https://github.com/sigp/lighthouse/issues/1835
-    ssz_static_test!(eth1_data, Eth1Data);
+    #[test]
+    fn eth1_data() {
+        SszStaticHandler::<Eth1Data, Spec>::pre_heze().run();
+    }
     ssz_static_test!(fork, Fork);
     ssz_static_test!(fork_data, ForkData);
     // `HistoricalBatch` was removed in Capella, so test vectors only exist for Base,
@@ -623,16 +630,13 @@ mod ssz_static {
     #[test]
     fn execution_payload_envelope() {
         SszStaticHandler::<ExecutionPayloadEnvelopeGloas<Spec>, Spec>::gloas_only().run();
-        // `run` skips Heze for now.
-        SszStaticHandler::<ExecutionPayloadEnvelopeHeze<Spec>, Spec>::heze_only()
-            .run_for_fork(ForkName::Heze);
+        SszStaticHandler::<ExecutionPayloadEnvelopeHeze<Spec>, Spec>::heze_only().run();
     }
 
     #[test]
     fn signed_execution_payload_envelope() {
         SszStaticHandler::<SignedExecutionPayloadEnvelopeGloas<Spec>, Spec>::gloas_only().run();
-        SszStaticHandler::<SignedExecutionPayloadEnvelopeHeze<Spec>, Spec>::heze_only()
-            .run_for_fork(ForkName::Heze);
+        SszStaticHandler::<SignedExecutionPayloadEnvelopeHeze<Spec>, Spec>::heze_only().run();
     }
 
     #[test]
@@ -664,6 +668,187 @@ mod ssz_static {
     #[test]
     fn builder_pq_registration() {
         SszStaticHandler::<BuilderPqRegistration, Spec>::heze_only().run();
+    }
+
+    /// The `ssz_limit` cases of list types with no container of their own. Each runs against the
+    /// field type Lighthouse uses for it.
+    mod ssz_limit {
+        use super::*;
+        use ef_tests::SszLimitHandler;
+        use ssz::ProgressiveBitList;
+        use ssz_types::ProgressiveVariableList as Limited;
+        use typenum::U0;
+
+        #[test]
+        fn aggregation_bits() {
+            SszLimitHandler::<ProgressiveBitList<<Spec as EthSpec>::MaxValidatorsPerSlot>, Spec>::new("AggregationBits").run();
+        }
+
+        #[test]
+        fn attestations() {
+            SszLimitHandler::<
+                Limited<AttestationGloas<Spec>, <Spec as EthSpec>::MaxAttestationsElectra>,
+                Spec,
+            >::new("Attestations")
+            .run();
+        }
+
+        #[test]
+        fn attester_slashings() {
+            SszLimitHandler::<
+                Limited<
+                    AttesterSlashingGloas<Spec>,
+                    <Spec as EthSpec>::MaxAttesterSlashingsElectra,
+                >,
+                Spec,
+            >::new("AttesterSlashings")
+            .run();
+        }
+
+        #[test]
+        fn attesting_indices() {
+            SszLimitHandler::<Limited<u64, <Spec as EthSpec>::MaxValidatorsPerSlot>, Spec>::new(
+                "AttestingIndices",
+            )
+            .run();
+        }
+
+        #[test]
+        fn blob_kzg_commitments() {
+            SszLimitHandler::<ProgressiveKzgCommitments<Spec>, Spec>::new("BlobKZGCommitments")
+                .run();
+        }
+
+        #[test]
+        fn bls_to_execution_changes() {
+            SszLimitHandler::<
+                Limited<SignedBlsToExecutionChange, <Spec as EthSpec>::MaxBlsToExecutionChanges>,
+                Spec,
+            >::new("BLSToExecutionChanges")
+            .run();
+        }
+
+        #[test]
+        fn builder_deposit_requests() {
+            SszLimitHandler::<
+                Limited<
+                    BuilderDepositRequest,
+                    <Spec as EthSpec>::MaxBuilderDepositRequestsPerPayload,
+                >,
+                Spec,
+            >::new("BuilderDepositRequests")
+            .run();
+        }
+
+        #[test]
+        fn builder_exit_requests() {
+            SszLimitHandler::<
+                Limited<BuilderExitRequest, <Spec as EthSpec>::MaxBuilderExitRequestsPerPayload>,
+                Spec,
+            >::new("BuilderExitRequests")
+            .run();
+        }
+
+        #[test]
+        fn builder_pq_registration_requests() {
+            SszLimitHandler::<
+                Limited<
+                    BuilderPqRegistrationRequest,
+                    <Spec as EthSpec>::MaxBuilderPqRegistrationRequestsPerPayload,
+                >,
+                Spec,
+            >::heze_only("BuilderPQRegistrationRequests")
+            .run();
+        }
+
+        #[test]
+        fn consolidation_requests() {
+            SszLimitHandler::<
+                Limited<
+                    ConsolidationRequest,
+                    <Spec as EthSpec>::MaxConsolidationRequestsPerPayload,
+                >,
+                Spec,
+            >::new("ConsolidationRequests")
+            .run();
+        }
+
+        #[test]
+        fn data_column() {
+            SszLimitHandler::<
+                Limited<Cell<Spec>, <Spec as EthSpec>::MaxBlobCommitmentsPerBlock>,
+                Spec,
+            >::new("DataColumn")
+            .run();
+        }
+
+        #[test]
+        fn deposits() {
+            SszLimitHandler::<Limited<Deposit, U0>, Spec>::gloas_only("Deposits").run();
+        }
+
+        #[test]
+        fn kzg_proofs() {
+            SszLimitHandler::<Limited<KzgProof, <Spec as EthSpec>::MaxBlobCommitmentsPerBlock>, Spec>::new("KZGProofs").run();
+        }
+
+        #[test]
+        fn payload_attestations() {
+            SszLimitHandler::<
+                Limited<PayloadAttestation<Spec>, <Spec as EthSpec>::MaxPayloadAttestations>,
+                Spec,
+            >::new("PayloadAttestations")
+            .run();
+        }
+
+        #[test]
+        fn proposer_slashings() {
+            SszLimitHandler::<
+                Limited<ProposerSlashing, <Spec as EthSpec>::MaxProposerSlashings>,
+                Spec,
+            >::new("ProposerSlashings")
+            .run();
+        }
+
+        #[test]
+        fn transactions() {
+            SszLimitHandler::<ProgressiveTransactions<Spec>, Spec>::new("Transactions").run();
+        }
+
+        #[test]
+        fn validator_pq_registration_requests() {
+            SszLimitHandler::<
+                Limited<
+                    ValidatorPqRegistrationRequest,
+                    <Spec as EthSpec>::MaxValidatorPqRegistrationRequestsPerPayload,
+                >,
+                Spec,
+            >::heze_only("ValidatorPQRegistrationRequests")
+            .run();
+        }
+
+        #[test]
+        fn voluntary_exits() {
+            SszLimitHandler::<
+                Limited<SignedVoluntaryExit, <Spec as EthSpec>::MaxVoluntaryExits>,
+                Spec,
+            >::new("VoluntaryExits")
+            .run();
+        }
+
+        #[test]
+        fn withdrawal_requests() {
+            SszLimitHandler::<
+                Limited<WithdrawalRequest, <Spec as EthSpec>::MaxWithdrawalRequestsPerPayload>,
+                Spec,
+            >::new("WithdrawalRequests")
+            .run();
+        }
+
+        #[test]
+        fn withdrawals() {
+            SszLimitHandler::<ProgressiveWithdrawals<Spec>, Spec>::new("Withdrawals").run();
+        }
     }
 }
 
@@ -1000,34 +1185,37 @@ fn gossip_attester_slashing() {
 
 #[test]
 fn gossip_voluntary_exit() {
-    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_voluntary_exit").run();
+    GossipValidationHandler::<Spec>::latest_stable_through_heze("gossip_voluntary_exit").run();
 }
 
 #[test]
 fn gossip_beacon_attestation() {
-    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_beacon_attestation").run();
+    GossipValidationHandler::<Spec>::latest_stable_through_heze("gossip_beacon_attestation").run();
 }
 
 #[test]
 fn gossip_beacon_aggregate_and_proof() {
-    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_beacon_aggregate_and_proof")
-        .run();
+    GossipValidationHandler::<Spec>::latest_stable_through_heze(
+        "gossip_beacon_aggregate_and_proof",
+    )
+    .run();
 }
 
 #[test]
 fn gossip_bls_to_execution_change() {
-    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_bls_to_execution_change")
+    GossipValidationHandler::<Spec>::latest_stable_through_heze("gossip_bls_to_execution_change")
         .run();
 }
 
 #[test]
 fn gossip_sync_committee_message() {
-    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_sync_committee_message").run();
+    GossipValidationHandler::<Spec>::latest_stable_through_heze("gossip_sync_committee_message")
+        .run();
 }
 
 #[test]
 fn gossip_sync_committee_contribution_and_proof() {
-    GossipValidationHandler::<Spec>::latest_stable_and_gloas(
+    GossipValidationHandler::<Spec>::latest_stable_through_heze(
         "gossip_sync_committee_contribution_and_proof",
     )
     .run();
@@ -1035,31 +1223,33 @@ fn gossip_sync_committee_contribution_and_proof() {
 
 #[test]
 fn gossip_data_column_sidecar() {
-    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_data_column_sidecar").run();
+    GossipValidationHandler::<Spec>::latest_stable_through_heze("gossip_data_column_sidecar").run();
 }
 
 #[test]
 fn gossip_partial_data_column_sidecar() {
-    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_partial_data_column_sidecar")
-        .run();
+    GossipValidationHandler::<Spec>::latest_stable_through_heze(
+        "gossip_partial_data_column_sidecar",
+    )
+    .run();
 }
 
 #[test]
 fn gossip_execution_payload_bid() {
-    GossipValidationHandler::<Spec>::gloas_only("gossip_execution_payload_bid").run();
+    GossipValidationHandler::<Spec>::gloas_and_heze("gossip_execution_payload_bid").run();
 }
 
 #[test]
 fn gossip_execution_payload_envelope() {
-    GossipValidationHandler::<Spec>::gloas_only("gossip_execution_payload_envelope").run();
+    GossipValidationHandler::<Spec>::gloas_and_heze("gossip_execution_payload_envelope").run();
 }
 
 #[test]
 fn gossip_payload_attestation_message() {
-    GossipValidationHandler::<Spec>::gloas_only("gossip_payload_attestation_message").run();
+    GossipValidationHandler::<Spec>::gloas_and_heze("gossip_payload_attestation_message").run();
 }
 
 #[test]
 fn gossip_proposer_preferences() {
-    GossipValidationHandler::<Spec>::gloas_only("gossip_proposer_preferences").run();
+    GossipValidationHandler::<Spec>::gloas_and_heze("gossip_proposer_preferences").run();
 }

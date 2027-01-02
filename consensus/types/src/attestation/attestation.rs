@@ -94,7 +94,7 @@ pub struct Attestation<E: EthSpec> {
     pub aggregation_bits: BitList<E::MaxValidatorsPerSlot>,
     // [Modified in Gloas:EIP7688]
     #[superstruct(only(Gloas, Izar), partial_getter(rename = "aggregation_bits_gloas"))]
-    pub aggregation_bits: ProgressiveBitList,
+    pub aggregation_bits: ProgressiveBitList<E::MaxValidatorsPerSlot>,
     pub data: AttestationData,
     #[superstruct(only(Base, Electra, Gloas), partial_getter(rename = "signature_bls"))]
     pub signature: AggregateSignature,
@@ -138,7 +138,8 @@ impl<E: EthSpec> Attestation<E> {
                 .set(committee_index as usize, true)
                 .map_err(|_| Error::InvalidCommitteeIndex)?;
             Ok(Attestation::Izar(AttestationIzar {
-                aggregation_bits: ProgressiveBitList::with_capacity(committee_length),
+                aggregation_bits: ProgressiveBitList::with_capacity(committee_length)
+                    .map_err(Error::BitfieldError)?,
                 data: AttestationData {
                     slot,
                     index: u64::from(payload_present),
@@ -158,7 +159,8 @@ impl<E: EthSpec> Attestation<E> {
             let index = if payload_present { 1u64 } else { 0u64 };
             Ok(Attestation::Gloas(AttestationGloas {
                 // [Modified in Gloas:EIP7688]
-                aggregation_bits: ProgressiveBitList::with_capacity(committee_length),
+                aggregation_bits: ProgressiveBitList::with_capacity(committee_length)
+                    .map_err(Error::BitfieldError)?,
                 data: AttestationData {
                     slot,
                     index,

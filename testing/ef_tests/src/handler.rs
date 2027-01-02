@@ -8,12 +8,6 @@ use std::marker::PhantomData;
 use std::path::PathBuf;
 use types::{BeaconState, EthSpec, ForkName};
 
-// TODO: run the `ssz_limit` suite. Lighthouse has no decode limit on the outer `Transactions`
-// list or on `AggregationBits` yet. Both cases are still rejected at import or on gossip.
-fn is_skipped_suite(suite: &DirEntry) -> bool {
-    suite.file_name() == "ssz_limit"
-}
-
 pub trait Handler {
     type Case: Case + LoadCase;
 
@@ -51,8 +45,8 @@ pub trait Handler {
 
     fn run(&self) {
         for fork_name in ForkName::list_all() {
-            // TODO(heze): remove this skip once the Heze and Izar features are implemented.
-            if fork_name == ForkName::Heze || fork_name == ForkName::Izar {
+            // TODO(izar): remove this skip once the Izar features are implemented.
+            if fork_name == ForkName::Izar {
                 continue;
             }
             if !self.disabled_forks().contains(&fork_name) && self.is_enabled_for_fork(fork_name) {
@@ -102,7 +96,6 @@ pub trait Handler {
         let test_cases = fs::read_dir(&handler_path)
             .unwrap_or_else(|e| panic!("handler dir {} exists: {:?}", handler_path.display(), e))
             .filter_map(as_directory)
-            .filter(|suite| !is_skipped_suite(suite))
             .flat_map(|suite| fs::read_dir(suite.path()).expect("suite dir exists"))
             .filter_map(as_directory)
             .map(|test_case_dir| {
@@ -138,7 +131,6 @@ pub trait Handler {
         let test_cases = fs::read_dir(&handler_path)
             .unwrap_or_else(|e| panic!("handler dir {} exists: {:?}", handler_path.display(), e))
             .filter_map(as_directory)
-            .filter(|suite| !is_skipped_suite(suite))
             .flat_map(|suite| fs::read_dir(suite.path()).expect("suite dir exists"))
             .filter_map(as_directory)
             .map(|test_case_dir| {
@@ -361,6 +353,10 @@ impl<T, E> SszStaticHandler<T, E> {
         Self::for_forks(ForkName::list_all()[0..5].to_vec())
     }
 
+    pub fn pre_heze() -> Self {
+        Self::for_forks(ForkName::list_all()[0..8].to_vec())
+    }
+
     pub fn pre_capella() -> Self {
         Self::for_forks(ForkName::list_all()[0..3].to_vec())
     }
@@ -417,6 +413,60 @@ where
 
     fn handler_name(&self) -> String {
         T::name().into()
+    }
+
+    fn is_enabled_for_fork(&self, fork_name: ForkName) -> bool {
+        self.supported_forks.contains(&fork_name)
+    }
+}
+
+/// Handler for the `ssz_limit` cases of a list type with no container of its own, such as
+/// `Attestations`. The spec names these types, so the directory name is given explicitly.
+pub struct SszLimitHandler<T, E> {
+    name: &'static str,
+    supported_forks: Vec<ForkName>,
+    _phantom: PhantomData<(T, E)>,
+}
+
+impl<T, E> SszLimitHandler<T, E> {
+    pub fn for_forks(name: &'static str, supported_forks: Vec<ForkName>) -> Self {
+        Self {
+            name,
+            supported_forks,
+            _phantom: PhantomData,
+        }
+    }
+
+    pub fn new(name: &'static str) -> Self {
+        Self::for_forks(name, vec![ForkName::Gloas, ForkName::Heze])
+    }
+
+    pub fn gloas_only(name: &'static str) -> Self {
+        Self::for_forks(name, vec![ForkName::Gloas])
+    }
+
+    pub fn heze_only(name: &'static str) -> Self {
+        Self::for_forks(name, vec![ForkName::Heze])
+    }
+}
+
+impl<T, E> Handler for SszLimitHandler<T, E>
+where
+    T: cases::SszStaticType + tree_hash::TreeHash + ssz::Decode,
+    E: TypeName,
+{
+    type Case = cases::SszLimit<T>;
+
+    fn config_name() -> &'static str {
+        E::name()
+    }
+
+    fn runner_name() -> &'static str {
+        "ssz_static"
+    }
+
+    fn handler_name(&self) -> String {
+        self.name.into()
     }
 
     fn is_enabled_for_fork(&self, fork_name: ForkName) -> bool {
@@ -799,7 +849,7 @@ impl<E: EthSpec + TypeName> Handler for ForkChoiceComplianceHandler<E> {
     }
 
     fn is_enabled_for_fork(&self, fork_name: ForkName) -> bool {
-        cfg!(feature = "fake_crypto") && fork_name.fulu_enabled()
+        cfg!(feature = "fake_crypto") && matches!(fork_name, ForkName::Fulu | ForkName::Gloas)
     }
 
     fn disabled_forks(&self) -> Vec<ForkName> {
@@ -1107,15 +1157,15 @@ impl<E> GossipValidationHandler<E> {
         Self::for_forks(handler_name, vec![ForkName::latest_stable()])
     }
 
-    pub fn latest_stable_and_gloas(handler_name: &'static str) -> Self {
+    pub fn latest_stable_through_heze(handler_name: &'static str) -> Self {
         Self::for_forks(
             handler_name,
-            vec![ForkName::latest_stable(), ForkName::Gloas],
+            vec![ForkName::latest_stable(), ForkName::Gloas, ForkName::Heze],
         )
     }
 
-    pub fn gloas_only(handler_name: &'static str) -> Self {
-        Self::for_forks(handler_name, vec![ForkName::Gloas])
+    pub fn gloas_and_heze(handler_name: &'static str) -> Self {
+        Self::for_forks(handler_name, vec![ForkName::Gloas, ForkName::Heze])
     }
 }
 
