@@ -417,7 +417,7 @@ impl TestRig {
             next_block_attestations,
             next_block_aggregate_attestations,
             attester_slashing,
-            proposer_slashing,
+            proposer_slashing: proposer_slashing.into(),
             voluntary_exit,
             beacon_processor_tx,
             work_journal_rx,

@@ -336,7 +336,7 @@ fn verify_unknown_block_envelope<T: BeaconChainTypes>(
         let pubkey = pubkeys
             .get(proposer_index)
             .ok_or_else(|| rejected("proposer not in head state"))?;
-        signed_envelope.verify_signature(&pubkey, &fork, ctx.genesis_validators_root, ctx.spec)
+        signed_envelope.verify_signature(&pubkey, &fork, ctx.genesis_validators_root, ctx.spec)?
     } else {
         let pubkey = head
             .beacon_state
@@ -344,7 +344,7 @@ fn verify_unknown_block_envelope<T: BeaconChainTypes>(
             .ok()
             .and_then(|builder| builder.pubkey.decompress().ok())
             .ok_or_else(|| rejected("builder not in head state"))?;
-        signed_envelope.verify_signature(&pubkey, &fork, ctx.genesis_validators_root, ctx.spec)
+        signed_envelope.verify_signature(&pubkey, &fork, ctx.genesis_validators_root, ctx.spec)?
     };
     if !is_valid {
         return Err(rejected("invalid signature against head state"));
@@ -511,7 +511,7 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
                 &fork,
                 ctx.genesis_validators_root,
                 ctx.spec,
-            );
+            )?;
             (is_valid, opt_snapshot)
         } else {
             // TODO(gloas) if we implement a builder pubkey cache, we'll need to use it here.
@@ -684,7 +684,7 @@ mod tests {
         ExecutionPayloadBid, ExecutionPayloadEnvelopeGloas, ExecutionPayloadEnvelopeHeze,
         ExecutionPayloadEnvelopeRef, ExecutionPayloadGloas, ExecutionRequestsGloas,
         ExecutionRequestsHeze, ForkName, Graffiti, Hash256, InconsistentFork, SignedBeaconBlock,
-        SignedExecutionPayloadBid, Slot, Spec, SyncAggregate, Withdrawal, WithdrawalRequest,
+        SignedExecutionPayloadBidGloas, Slot, Spec, SyncAggregate, Withdrawal, WithdrawalRequest,
     };
 
     use super::verify_envelope_consistency;
@@ -733,7 +733,7 @@ mod tests {
                 sync_aggregate: SyncAggregate::empty(),
                 bls_to_execution_changes: ProgressiveVariableList::empty(),
                 parent_execution_requests: ExecutionRequestsGloas::default(),
-                signed_execution_payload_bid: SignedExecutionPayloadBid::empty(),
+                signed_execution_payload_bid: SignedExecutionPayloadBidGloas::empty(),
                 payload_attestations: ProgressiveVariableList::empty(),
                 _phantom: PhantomData,
             },

@@ -61,6 +61,16 @@ fn check_limits<E: EthSpec>() {
         E::MaxBlobCommitmentsPerBlock
     );
 
+    let spec = ForkName::Izar.make_genesis_spec(E::default_spec());
+    let block = BeaconBlockIzar::<E>::empty(&spec);
+    check!(block, body.proposer_slashings, E::MaxProposerSlashings);
+    check!(
+        block,
+        body.attester_slashings,
+        E::MaxAttesterSlashingsElectra
+    );
+    check!(block, body.attestations, E::MaxAttestationsIzar);
+
     let envelope = ExecutionPayloadEnvelopeGloas::<E>::empty();
     check!(envelope, payload.withdrawals, E::MaxWithdrawalsPerPayload);
     check!(
@@ -94,6 +104,16 @@ fn check_limits<E: EthSpec>() {
 
     let attestation: IndexedAttestationGloas<E> = test_arbitrary_instance();
     check!(attestation, attesting_indices, E::MaxValidatorsPerSlot);
+    let attestation: AttestationIzar<E> = test_arbitrary_instance();
+    let signatures = ProgressiveVariableList::new(vec![
+        test_arbitrary_instance();
+        E::AttestingSetLimitPerSlot::to_usize()
+    ])
+    .unwrap();
+    check_over_limit(&signatures, test_arbitrary_instance());
+    let mut attestation = attestation;
+    attestation.signature = std::sync::Arc::new(signatures);
+    assert!(round_trip(&attestation).is_ok());
     let column: DataColumnSidecarGloas<E> = test_arbitrary_instance();
     check!(column, column, E::MaxBlobCommitmentsPerBlock);
     check!(column, kzg_proofs, E::MaxBlobCommitmentsPerBlock);
@@ -139,23 +159,35 @@ fn progressive_block_body_errors_propagate() {
             ));
         }
 
+        let proposer_slashing: ProposerSlashing = if fork == ForkName::Izar {
+            test_arbitrary_instance::<ProposerSlashingIzar>().into()
+        } else {
+            test_arbitrary_instance::<ProposerSlashingBase>().into()
+        };
         for _ in 0..<E as EthSpec>::MaxProposerSlashings::to_usize() {
-            body.proposer_slashings_push(test_arbitrary_instance())
+            body.proposer_slashings_push(proposer_slashing.clone())
                 .unwrap();
         }
         assert!(matches!(
-            body.proposer_slashings_push(test_arbitrary_instance()),
+            body.proposer_slashings_push(proposer_slashing),
             Err(BeaconStateError::SszTypesError(_))
         ));
 
-        for _ in 0..<E as EthSpec>::MaxVoluntaryExits::to_usize() {
-            body.voluntary_exits_push(test_arbitrary_instance())
-                .unwrap();
+        if fork == ForkName::Izar {
+            assert!(matches!(
+                body.voluntary_exits_push(test_arbitrary_instance()),
+                Err(BeaconStateError::IncorrectStateVariant)
+            ));
+        } else {
+            for _ in 0..<E as EthSpec>::MaxVoluntaryExits::to_usize() {
+                body.voluntary_exits_push(test_arbitrary_instance())
+                    .unwrap();
+            }
+            assert!(matches!(
+                body.voluntary_exits_push(test_arbitrary_instance()),
+                Err(BeaconStateError::SszTypesError(_))
+            ));
         }
-        assert!(matches!(
-            body.voluntary_exits_push(test_arbitrary_instance()),
-            Err(BeaconStateError::SszTypesError(_))
-        ));
         assert!(block.body().deposits().is_empty());
     }
 }

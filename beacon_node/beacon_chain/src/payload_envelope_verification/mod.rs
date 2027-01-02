@@ -496,7 +496,7 @@ mod payload_hash_tests {
         BeaconBlock, BeaconBlockBodyGloas, BeaconBlockGloas, Eth1Data,
         ExecutionPayloadEnvelopeGloas, ExecutionPayloadGloas, ExecutionPayloadRef,
         ExecutionRequestsGloas, ExecutionRequestsRef, Graffiti, Hash256, SignedBeaconBlock,
-        SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
+        SignedExecutionPayloadBidGloas, SignedExecutionPayloadEnvelope,
         SignedExecutionPayloadEnvelopeGloas, Slot, Spec, SyncAggregate,
     };
 
@@ -524,7 +524,7 @@ mod payload_hash_tests {
                 sync_aggregate: SyncAggregate::empty(),
                 bls_to_execution_changes: ProgressiveVariableList::empty(),
                 parent_execution_requests: ExecutionRequestsGloas::default(),
-                signed_execution_payload_bid: SignedExecutionPayloadBid::empty(),
+                signed_execution_payload_bid: SignedExecutionPayloadBidGloas::empty(),
                 payload_attestations: ProgressiveVariableList::empty(),
                 _phantom: PhantomData,
             },

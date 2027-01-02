@@ -522,7 +522,7 @@ impl ForkChoiceTest {
             attester_index: validator_index as u64,
             committee_index,
             data: attestation.data().clone(),
-            signature: attestation.signature().clone(),
+            signature: attestation.signature_bls().unwrap().clone(),
         };
 
         let mut verified_attestation = self
@@ -863,6 +863,9 @@ async fn invalid_attestation_empty_bitfield() {
                     att.attesting_indices = vec![].try_into().unwrap();
                 }
                 IndexedAttestation::Gloas(att) => {
+                    att.attesting_indices = Default::default();
+                }
+                IndexedAttestation::Izar(att) => {
                     att.attesting_indices = Default::default();
                 }
             },

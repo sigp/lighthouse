@@ -7,8 +7,8 @@ use tree_hash_derive::TreeHash;
 
 use crate::{
     attestation::{
-        Attestation, AttestationBase, AttestationElectra, AttestationGloas, AttestationRef,
-        SelectionProof,
+        Attestation, AttestationBase, AttestationElectra, AttestationError, AttestationGloas,
+        AttestationRef, SelectionProof,
     },
     core::{ChainSpec, Domain, EthSpec, Hash256, SignedRoot},
     fork::{Fork, ForkName},
@@ -95,7 +95,7 @@ impl<E: EthSpec> AggregateAndProof<E> {
         fork: &Fork,
         genesis_validators_root: Hash256,
         spec: &ChainSpec,
-    ) -> Self {
+    ) -> Result<Self, AttestationError> {
         let selection_proof = selection_proof.unwrap_or_else(|| {
             SelectionProof::new::<E>(
                 aggregate.data().slot,
@@ -118,8 +118,8 @@ impl<E: EthSpec> AggregateAndProof<E> {
         aggregator_index: u64,
         aggregate: Attestation<E>,
         selection_proof: SelectionProof,
-    ) -> Self {
-        match aggregate {
+    ) -> Result<Self, AttestationError> {
+        Ok(match aggregate {
             Attestation::Base(aggregate) => Self::Base(AggregateAndProofBase {
                 aggregator_index,
                 aggregate,
@@ -135,7 +135,9 @@ impl<E: EthSpec> AggregateAndProof<E> {
                 aggregate,
                 selection_proof: selection_proof.into(),
             }),
-        }
+            // Izar has no aggregates.
+            Attestation::Izar(_) => return Err(AttestationError::IncorrectStateVariant),
+        })
     }
 
     /// Returns `true` if `validator_pubkey` signed over `self.aggregate.data.slot`.

@@ -97,6 +97,8 @@ pub type BalancesOwned<E> = AnyList<u64, <E as EthSpec>::ValidatorRegistryLimit>
 pub enum BeaconStateError {
     /// A state for a different hard-fork was required -- a severe logic error.
     IncorrectStateVariant,
+    /// [New in Izar] Izar is not supported here yet, because this part is missing.
+    MissingForIzar(&'static str),
     EpochOutOfBounds,
     SlotOutOfBounds,
     UnknownValidator(usize),

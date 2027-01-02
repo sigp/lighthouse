@@ -30,6 +30,7 @@ pub mod state;
 pub mod sync_committee;
 pub mod validator;
 pub mod withdrawal;
+pub mod xmss_ext;
 
 // Temporary root level exports to maintain backwards compatibility for Lighthouse.
 pub use attestation::*;
@@ -50,6 +51,7 @@ pub use state::*;
 pub use sync_committee::*;
 pub use validator::*;
 pub use withdrawal::*;
+pub use xmss_ext::*;
 
 pub mod graffiti {
     pub use crate::core::{GRAFFITI_BYTES_LEN, Graffiti, GraffitiString};

@@ -239,8 +239,8 @@ pub fn genesis_block<E: EthSpec>(
     spec: &ChainSpec,
 ) -> Result<BeaconBlock<E>, BeaconStateError> {
     let mut block = BeaconBlock::empty(spec);
-    if let Ok(signed_bid) = block.body_mut().signed_execution_payload_bid_mut() {
-        signed_bid.message = state.latest_execution_payload_bid()?.clone();
+    if let Ok(mut signed_bid) = block.body_mut().signed_execution_payload_bid_mut() {
+        *signed_bid.message_mut() = state.latest_execution_payload_bid()?.clone();
     }
     Ok(block)
 }

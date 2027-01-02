@@ -31,8 +31,8 @@ use types::data::{
 };
 use types::{
     BeaconStateError, ChainSpec, DataColumnSidecar, DataColumnSubnetId, Epoch, EthSpec,
-    ExecutionPayloadBid, Hash256, KzgCommitment, PartialDataColumnView, SignedBeaconBlockHeader,
-    Slot,
+    ExecutionPayloadBid, Hash256, KzgCommitment, PartialDataColumnView,
+    SignedBeaconBlockHeaderBase, SignedBeaconBlockHeaderRef, Slot,
 };
 
 /// An error occurred while validating a gossip data column.
@@ -394,7 +394,7 @@ impl<T: BeaconChainTypes, O: ObservationStrategy> GossipVerifiedDataColumn<T, O>
                 .map_err(|e| {
                     process_block_slash_info::<_, GossipDataColumnError>(
                         chain,
-                        BlockSlashInfo::from_early_error_data_column(header.clone(), e),
+                        BlockSlashInfo::from_early_error_data_column(header.clone().into(), e),
                     )
                 })?;
                 (data_column, ColumnBid::PreGloas)
@@ -1817,7 +1817,7 @@ fn verify_parent_block_and_finalized_descendant<T: BeaconChainTypes>(
 }
 
 fn verify_proposer_and_signature<T: BeaconChainTypes>(
-    signed_block_header: &SignedBeaconBlockHeader,
+    signed_block_header: &SignedBeaconBlockHeaderBase,
     parent_block: &ProtoBlock,
     chain: &BeaconChain<T>,
 ) -> Result<(), GossipDataColumnError> {
@@ -1864,12 +1864,12 @@ fn verify_proposer_and_signature<T: BeaconChainTypes>(
         let pubkey = pubkeys
             .get(proposer_index)
             .ok_or_else(|| GossipDataColumnError::UnknownValidator(proposer_index as u64))?;
-        signed_block_header.verify_signature::<T::EthSpec>(
-            &pubkey,
+        SignedBeaconBlockHeaderRef::from(signed_block_header).verify_signature::<T::EthSpec>(
+            pubkey.as_ref(),
             &fork,
             chain.genesis_validators_root,
             &chain.spec,
-        )
+        )?
     };
 
     if !signature_is_valid {
@@ -2366,7 +2366,7 @@ mod test {
                 column: vec![].try_into().unwrap(),
                 kzg_commitments: commitments.try_into().unwrap(),
                 kzg_proofs: vec![].try_into().unwrap(),
-                signed_block_header: block.signed_block_header(),
+                signed_block_header: block.signed_block_header().as_base().unwrap().clone(),
                 kzg_commitments_inclusion_proof: block
                     .message()
                     .body()

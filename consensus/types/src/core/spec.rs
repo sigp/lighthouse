@@ -75,6 +75,8 @@ macro_rules! all_spec_consts {
             MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD = 16,
             MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD = 1024,
             MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD = 1024,
+            ATTESTING_SET_LIMIT = 16384,
+            MAX_ATTESTATIONS_IZAR = 16,
         );
     };
 }

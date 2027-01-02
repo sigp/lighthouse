@@ -441,6 +441,8 @@ pub fn apply_attestation_for_validator<E: EthSpec, T: TargetArrayChunk>(
     let slashing_status =
         current_chunk.check_slashable(db, txn, validator_index, attestation, config)?;
 
+    // TODO(izar): the chunks keep one target per epoch, so a BLS attestation can hide an XMSS one
+    // that is slashable with this attestation. Only for a source epoch before the Izar fork.
     if slashing_status != AttesterSlashingStatus::NotSlashable {
         return Ok(slashing_status);
     }

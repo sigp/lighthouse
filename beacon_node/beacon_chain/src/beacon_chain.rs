@@ -1851,6 +1851,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         .committee_index()
                         .ok_or(Error::AttestationCommitteeIndexNotSet)?,
                 ),
+            // Izar has no aggregates.
+            AttestationRef::Izar(_) => Ok(None),
         }
     }
 
@@ -2988,12 +2990,12 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     /// Verify a proposer slashing before allowing it to propagate on the gossip network.
     pub fn verify_proposer_slashing_for_gossip(
         &self,
-        proposer_slashing: ProposerSlashing,
+        proposer_slashing: impl Into<ProposerSlashing>,
     ) -> Result<ObservationOutcome<ProposerSlashing, T::EthSpec>, Error> {
         let wall_clock_state = self.wall_clock_state()?;
 
         Ok(self.observed_proposer_slashings.lock().verify_and_observe(
-            proposer_slashing,
+            proposer_slashing.into(),
             &wall_clock_state,
             &self.spec,
         )?)
@@ -5123,8 +5125,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             );
         }
 
-        for exit in block.body().voluntary_exits() {
-            validator_monitor.register_block_voluntary_exit(&exit.message)
+        if let Ok(exits) = block.body().voluntary_exits() {
+            for exit in exits {
+                validator_monitor.register_block_voluntary_exit(&exit.message)
+            }
         }
 
         for slashing in block.body().attester_slashings() {
@@ -6194,6 +6198,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             bls_to_execution_changes,
         } = partial_beacon_block;
 
+        let proposer_slashings = proposer_slashings
+            .into_iter()
+            .map(|slashing| slashing.as_base().cloned())
+            .collect::<Result<Vec<_>, _>>()?;
+
         let fork_name = state.fork_name_unchecked();
         let mut attester_slashings_base = Vec::new();
         let mut attester_slashings_electra = Vec::new();
@@ -6214,6 +6223,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         IndexedAttestation::Gloas(slashing.attestation_1),
                         IndexedAttestation::Gloas(slashing.attestation_2),
                     ),
+                    AttesterSlashing::Izar(_) => {
+                        return Err(BlockProductionError::InvalidBlockVariant(
+                            "Izar attester slashing in a pre-Izar block".to_owned(),
+                        ));
+                    }
                 };
                 match (attestation_1.to_electra(), attestation_2.to_electra()) {
                     (Ok(attestation_1), Ok(attestation_2)) => {
@@ -6235,6 +6249,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         block_slot = %slot,
                         "Dropping post-Electra attester slashing in pre-Electra block production"
                     ),
+                    AttesterSlashing::Izar(_) => {
+                        return Err(BlockProductionError::InvalidBlockVariant(
+                            "Izar attester slashing in a pre-Izar block".to_owned(),
+                        ));
+                    }
                 }
             }
         }
@@ -6249,6 +6268,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     block_slot = %slot,
                     "Dropping Gloas attestation in pre-Gloas block production"
                 ),
+                Attestation::Izar(_) => {
+                    return Err(BlockProductionError::InvalidBlockVariant(
+                        "Izar attestation in a pre-Izar block".to_owned(),
+                    ));
+                }
             }
         }
 

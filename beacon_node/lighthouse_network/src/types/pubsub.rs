@@ -9,16 +9,16 @@ use std::io::{Error, ErrorKind};
 use std::sync::Arc;
 use types::{
     AttesterSlashing, AttesterSlashingBase, AttesterSlashingElectra, AttesterSlashingGloas,
-    CellBitmap, DataColumnSidecar, DataColumnSubnetId, EthSpec, ForkContext, ForkVersionDecode,
-    Hash256, LightClientFinalityUpdate, LightClientOptimisticUpdate, PartialDataColumn,
-    PartialDataColumnFulu, PartialDataColumnGloas, PartialDataColumnGroupId,
+    AttesterSlashingIzar, CellBitmap, DataColumnSidecar, DataColumnSubnetId, EthSpec, ForkContext,
+    ForkVersionDecode, Hash256, LightClientFinalityUpdate, LightClientOptimisticUpdate,
+    PartialDataColumn, PartialDataColumnFulu, PartialDataColumnGloas, PartialDataColumnGroupId,
     PartialDataColumnHeader, PartialDataColumnSidecarFulu, PartialDataColumnSidecarGloas,
-    PayloadAttestationMessage, ProposerSlashing, SignedAggregateAndProof,
-    SignedAggregateAndProofBase, SignedAggregateAndProofElectra, SignedAggregateAndProofGloas,
-    SignedBeaconBlock, SignedBlsToExecutionChange, SignedContributionAndProof,
-    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
-    SignedVoluntaryExit, SingleAttestation, SubnetId, SyncCommitteeMessage, SyncSubnetId,
-    execution::SignedExecutionProofEnvelope,
+    PayloadAttestationMessage, ProposerSlashing, ProposerSlashingBase, ProposerSlashingIzar,
+    SignedAggregateAndProof, SignedAggregateAndProofBase, SignedAggregateAndProofElectra,
+    SignedAggregateAndProofGloas, SignedBeaconBlock, SignedBlsToExecutionChange,
+    SignedContributionAndProof, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
+    SignedProposerPreferences, SignedVoluntaryExit, SingleAttestation, SubnetId,
+    SyncCommitteeMessage, SyncSubnetId, execution::SignedExecutionProofEnvelope,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -341,8 +341,24 @@ impl<E: EthSpec> PubsubMessage<E> {
                         Ok(PubsubMessage::VoluntaryExit(Box::new(voluntary_exit)))
                     }
                     GossipKind::ProposerSlashing => {
-                        let proposer_slashing = ProposerSlashing::from_ssz_bytes(data)
-                            .map_err(|e| format!("{:?}", e))?;
+                        let proposer_slashing = match fork_context
+                            .get_fork_from_context_bytes(gossip_topic.fork_digest)
+                        {
+                            Some(fork_name) => {
+                                if fork_name.izar_enabled() {
+                                    ProposerSlashingIzar::from_ssz_bytes(data).map(Into::into)
+                                } else {
+                                    ProposerSlashingBase::from_ssz_bytes(data).map(Into::into)
+                                }
+                            }
+                            None => {
+                                return Err(format!(
+                                    "Unknown gossipsub fork digest: {:?}",
+                                    gossip_topic.fork_digest
+                                ));
+                            }
+                        }
+                        .map_err(|e| format!("{:?}", e))?;
                         Ok(PubsubMessage::ProposerSlashing(Box::new(proposer_slashing)))
                     }
                     GossipKind::AttesterSlashing => {
@@ -351,7 +367,12 @@ impl<E: EthSpec> PubsubMessage<E> {
                         {
                             Some(&fork_name) => {
                                 // [Modified in Gloas:EIP7688] see `BeaconAggregateAndProof` above.
-                                if fork_name.gloas_enabled() {
+                                if fork_name.izar_enabled() {
+                                    AttesterSlashing::Izar(
+                                        AttesterSlashingIzar::from_ssz_bytes(data)
+                                            .map_err(|e| format!("{:?}", e))?,
+                                    )
+                                } else if fork_name.gloas_enabled() {
                                     if data.len() > E::max_attester_slashing_size() {
                                         return Err(format!(
                                             "AttesterSlashing size {} exceeds MAX_ATTESTER_SLASHING_SIZE {}",
@@ -521,7 +542,10 @@ impl<E: EthSpec> PubsubMessage<E> {
             PubsubMessage::DataColumnSidecar(data) => data.1.as_ssz_bytes(),
             PubsubMessage::AggregateAndProofAttestation(data) => data.as_ssz_bytes(),
             PubsubMessage::VoluntaryExit(data) => data.as_ssz_bytes(),
-            PubsubMessage::ProposerSlashing(data) => data.as_ssz_bytes(),
+            PubsubMessage::ProposerSlashing(data) => match data.as_ref() {
+                ProposerSlashing::Base(slashing) => slashing.as_ssz_bytes(),
+                ProposerSlashing::Izar(slashing) => slashing.as_ssz_bytes(),
+            },
             PubsubMessage::AttesterSlashing(data) => data.as_ssz_bytes(),
             PubsubMessage::Attestation(data) => data.1.as_ssz_bytes(),
             PubsubMessage::SignedContributionAndProof(data) => data.as_ssz_bytes(),
@@ -677,7 +701,8 @@ impl<E: EthSpec> std::fmt::Display for PubsubMessage<E> {
                 write!(
                     f,
                     "Execution payload bid: slot: {:?} value: {:?}",
-                    data.message.slot, data.message.value
+                    data.message().slot,
+                    data.message().value
                 )
             }
             PubsubMessage::ProposerPreferences(data) => {
@@ -708,13 +733,13 @@ impl<E: EthSpec> std::fmt::Display for PubsubMessage<E> {
 mod tests {
     use super::*;
     use crate::types::OutgoingPartialColumnGloas;
-    use bls::Signature;
     use libp2p::gossipsub::partial_messages::Partial;
     use types::data::{CellBitmap, PartialDataColumnSidecarGloas};
     use types::{
         BeaconBlock, ChainSpec, Epoch, EthSpec, ExecutionPayloadEnvelopeGloas, ForkName,
         LightClientFinalityUpdateFulu, LightClientHeaderFulu, LightClientOptimisticUpdateFulu,
-        Slot, Spec, SyncAggregate, data::DataColumnSubnetId,
+        SignedExecutionPayloadBidGloas, Slot, Spec, SyncAggregate, data::DataColumnSubnetId,
+        test_utils::test_arbitrary_instance,
     };
 
     type E = Spec;
@@ -737,6 +762,42 @@ mod tests {
                 Ok(PubsubMessage::BeaconBlock(Arc::new(block))),
                 "gossip must preserve the {fork} block variant"
             );
+        }
+    }
+
+    #[test]
+    fn slashings_decode_by_fork() {
+        let slashings: [(ForkName, ProposerSlashing, AttesterSlashing<E>); 2] = [
+            (
+                ForkName::Heze,
+                test_arbitrary_instance::<ProposerSlashingBase>().into(),
+                AttesterSlashing::Gloas(test_arbitrary_instance()),
+            ),
+            (
+                ForkName::Izar,
+                test_arbitrary_instance::<ProposerSlashingIzar>().into(),
+                AttesterSlashing::Izar(test_arbitrary_instance()),
+            ),
+        ];
+        for (fork, proposer_slashing, attester_slashing) in slashings {
+            let spec = fork.make_genesis_spec(E::default_spec());
+            let fork_context = ForkContext::new::<E>(Slot::new(0), Hash256::ZERO, &spec);
+            for message in [
+                PubsubMessage::<E>::ProposerSlashing(Box::new(proposer_slashing)),
+                PubsubMessage::AttesterSlashing(Box::new(attester_slashing)),
+            ] {
+                let topic = message.topics(GossipEncoding::default(), &fork_context)[0].clone();
+                let topic_hash = TopicHash::from_raw(String::from(topic));
+                assert_eq!(
+                    PubsubMessage::decode(
+                        &topic_hash,
+                        &message.encode(GossipEncoding::default()),
+                        &fork_context
+                    ),
+                    Ok(message),
+                    "{fork}"
+                );
+            }
         }
     }
 
@@ -822,20 +883,18 @@ mod tests {
             for message_slot in [last_pre_gloas_slot, gloas_slot] {
                 let mut preferences = SignedProposerPreferences::empty();
                 preferences.message.proposal_slot = message_slot;
-                let mut bid = SignedExecutionPayloadBid::<E>::empty();
+                let mut bid = SignedExecutionPayloadBidGloas::<E>::empty();
                 bid.message.slot = message_slot;
                 let mut envelope = ExecutionPayloadEnvelopeGloas::<E>::empty();
                 envelope.payload.slot_number = message_slot;
-                let envelope = SignedExecutionPayloadEnvelope::from_envelope(
-                    envelope.into(),
-                    Signature::empty(),
-                );
+                let envelope =
+                    SignedExecutionPayloadEnvelope::with_empty_signature(envelope.into());
 
                 let expected_digest =
                     fork_context.context_bytes(message_slot.epoch(E::slots_per_epoch()));
                 for message in [
                     PubsubMessage::<E>::ProposerPreferences(Arc::new(preferences)),
-                    PubsubMessage::ExecutionPayloadBid(Box::new(bid)),
+                    PubsubMessage::ExecutionPayloadBid(Box::new(bid.into())),
                     PubsubMessage::ExecutionPayload(Box::new(envelope)),
                 ] {
                     assert_eq!(

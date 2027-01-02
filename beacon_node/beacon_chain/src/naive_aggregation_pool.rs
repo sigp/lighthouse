@@ -100,6 +100,7 @@ impl AttestationKey {
                     slot,
                 })
             }
+            AttestationRef::Izar(_) => Err(Error::IzarAttestation),
         }
     }
 
@@ -185,6 +186,8 @@ pub enum Error {
     InconsistentBitfieldLengths,
     /// The given item was for the incorrect slot. This is an internal error.
     IncorrectSlot { expected: Slot, actual: Slot },
+    /// XMSS signatures cannot be aggregated, and this pool holds aggregates only.
+    IzarAttestation,
 }
 
 /// Implemented for items in the `NaiveAggregationPool`. Requires that items implement `SlotData`,
@@ -674,6 +677,7 @@ mod tests {
                 .aggregation_bits
                 .set(i, false)
                 .expect("should unset aggregation bit"),
+            Attestation::Izar(_) => panic!("the pool refuses Izar attestations"),
         }
     }
 

@@ -17,7 +17,7 @@ use std::marker::PhantomData;
 use types::{
     AttesterSlashing, AttesterSlashingBase, AttesterSlashingOnDisk, AttesterSlashingRefOnDisk,
     BeaconState, ChainSpec, Epoch, EthSpec, Fork, ForkVersion, ProposerSlashing,
-    SignedBlsToExecutionChange, SignedVoluntaryExit,
+    ProposerSlashingBase, ProposerSlashingOnDisk, SignedBlsToExecutionChange, SignedVoluntaryExit,
 };
 
 const MAX_FORKS_VERIFIED_AGAINST: usize = 2;
@@ -258,7 +258,7 @@ impl<E: EthSpec> VerifyOperation<E> for ProposerSlashing {
         state: &BeaconState<E>,
         spec: &ChainSpec,
     ) -> Result<SigVerifiedOp<Self, E>, Self::Error> {
-        verify_proposer_slashing(&self, state, VerifySignatures::True, spec)?;
+        verify_proposer_slashing(self.to_ref(), state, VerifySignatures::True, spec)?;
         Ok(SigVerifiedOp::new(self, state))
     }
 
@@ -266,8 +266,9 @@ impl<E: EthSpec> VerifyOperation<E> for ProposerSlashing {
     fn verification_epochs(&self) -> SmallVec<[Epoch; MAX_FORKS_VERIFIED_AGAINST]> {
         // Only need a single epoch because the slots of the two headers must be equal.
         smallvec![
-            self.signed_header_1
-                .message
+            self.to_ref()
+                .signed_header_1()
+                .message()
                 .slot
                 .epoch(E::slots_per_epoch())
         ]
@@ -388,14 +389,56 @@ impl<E: EthSpec> TryFrom<SigVerifiedOp<AttesterSlashing<E>, E>>
                 verified_against: slashing.verified_against,
                 _phantom: PhantomData,
             }),
-            AttesterSlashing::Electra(_) | AttesterSlashing::Gloas(_) => {
-                Err("non-base attester slashing".to_string())
-            }
+            AttesterSlashing::Electra(_)
+            | AttesterSlashing::Gloas(_)
+            | AttesterSlashing::Izar(_) => Err("non-base attester slashing".to_string()),
         }
     }
 }
 
 impl TransformPersist for ProposerSlashing {
+    type Persistable = ProposerSlashingOnDisk;
+    type PersistableRef<'a> = ProposerSlashingOnDisk;
+
+    fn as_persistable_ref(&self) -> Self::PersistableRef<'_> {
+        self.clone().into()
+    }
+
+    fn from_persistable(persistable: Self::Persistable) -> Self {
+        persistable.into()
+    }
+}
+
+impl<E: EthSpec> From<SigVerifiedOp<ProposerSlashingBase, E>>
+    for SigVerifiedOp<ProposerSlashing, E>
+{
+    fn from(base: SigVerifiedOp<ProposerSlashingBase, E>) -> Self {
+        SigVerifiedOp {
+            op: base.op.into(),
+            verified_against: base.verified_against,
+            _phantom: PhantomData,
+        }
+    }
+}
+
+impl<E: EthSpec> TryFrom<SigVerifiedOp<ProposerSlashing, E>>
+    for SigVerifiedOp<ProposerSlashingBase, E>
+{
+    type Error = String;
+
+    fn try_from(slashing: SigVerifiedOp<ProposerSlashing, E>) -> Result<Self, Self::Error> {
+        match slashing.op {
+            ProposerSlashing::Base(base) => Ok(SigVerifiedOp {
+                op: base,
+                verified_against: slashing.verified_against,
+                _phantom: PhantomData,
+            }),
+            ProposerSlashing::Izar(_) => Err("non-base proposer slashing".to_string()),
+        }
+    }
+}
+
+impl TransformPersist for ProposerSlashingBase {
     type Persistable = Self;
     type PersistableRef<'a> = &'a Self;
 

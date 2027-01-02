@@ -104,7 +104,7 @@ async fn invalid_block_header_state_slot() {
     let mut ctxt = ConsensusContext::new(block.slot());
     let result = per_block_processing(
         &mut state,
-        &SignedBeaconBlock::from_block(block, signature),
+        &SignedBeaconBlock::from_block(block, signature).unwrap(),
         BlockSignatureStrategy::VerifyIndividual,
         VerifyBlockRoot::True,
         &mut ctxt,
@@ -136,7 +136,7 @@ async fn invalid_parent_block_root() {
     let mut ctxt = ConsensusContext::new(block.slot());
     let result = per_block_processing(
         &mut state,
-        &SignedBeaconBlock::from_block(block, signature),
+        &SignedBeaconBlock::from_block(block, signature).unwrap(),
         BlockSignatureStrategy::VerifyIndividual,
         VerifyBlockRoot::True,
         &mut ctxt,
@@ -191,7 +191,7 @@ async fn invalid_randao_reveal_signature() {
 
     let ((signed_block, _), mut state) = harness
         .make_block_with_modifier(state, slot + 1, |block| {
-            *block.body_mut().randao_reveal_mut() = Signature::empty();
+            *block.body_mut().randao_reveal_mut().unwrap() = Signature::empty();
         })
         .await;
 
@@ -575,7 +575,8 @@ async fn invalid_attestation_bad_signature() {
         .attestations_mut()
         .next()
         .unwrap()
-        .into_signature_mut() = AggregateSignature::empty();
+        .signature_bls_mut()
+        .unwrap() = AggregateSignature::empty();
 
     let mut ctxt = ConsensusContext::new(state.slot());
     let parent_slot = state
@@ -744,6 +745,9 @@ async fn invalid_attester_slashing_not_slashable() {
         AttesterSlashing::Gloas(attester_slashing) => {
             attester_slashing.attestation_1 = attester_slashing.attestation_2.clone();
         }
+        AttesterSlashing::Izar(attester_slashing) => {
+            attester_slashing.attestation_1 = attester_slashing.attestation_2.clone();
+        }
     }
 
     let mut state = harness.get_current_state();
@@ -782,6 +786,10 @@ async fn invalid_attester_slashing_1_invalid() {
                 VariableList::try_from(vec![2, 1]).unwrap();
         }
         AttesterSlashing::Gloas(attester_slashing) => {
+            attester_slashing.attestation_1.attesting_indices =
+                ssz_types::ProgressiveVariableList::new(vec![2, 1]).unwrap();
+        }
+        AttesterSlashing::Izar(attester_slashing) => {
             attester_slashing.attestation_1.attesting_indices =
                 ssz_types::ProgressiveVariableList::new(vec![2, 1]).unwrap();
         }
@@ -826,6 +834,10 @@ async fn invalid_attester_slashing_2_invalid() {
                 VariableList::try_from(vec![2, 1]).unwrap();
         }
         AttesterSlashing::Gloas(attester_slashing) => {
+            attester_slashing.attestation_2.attesting_indices =
+                ssz_types::ProgressiveVariableList::new(vec![2, 1]).unwrap();
+        }
+        AttesterSlashing::Izar(attester_slashing) => {
             attester_slashing.attestation_2.attesting_indices =
                 ssz_types::ProgressiveVariableList::new(vec![2, 1]).unwrap();
         }
@@ -1794,6 +1806,58 @@ async fn post_fork_full_parent_requests_commit_to_the_heze_root() {
         state.pending_deposits().unwrap().len(),
         pending_deposits + 1
     );
+}
+
+/// Izar removes the PQ registrations, so a request in the last Heze payload has no effect.
+#[tokio::test]
+async fn first_izar_block_ignores_pq_registration_requests_of_a_full_heze_parent() {
+    let (state, spec) = get_heze_state().await;
+    let mut spec = spec.as_ref().clone();
+    spec.izar_fork_epoch = Some(Epoch::new(1));
+    let requests = ExecutionRequestsHeze::from(gloas_requests_with_builder_exit());
+    let mut requests_with_registration = requests.clone();
+    requests_with_registration
+        .validator_pq_registrations
+        .push(validator_pq_registration_request(
+            &state,
+            0,
+            Address::repeat_byte(0x42),
+            pq_data(1, 1),
+            0,
+        ))
+        .unwrap();
+
+    let process = |requests: ExecutionRequestsHeze<Spec>| {
+        let mut state = state.clone();
+        set_parent_bid(&mut state, requests.tree_hash_root());
+        crate::upgrade::upgrade_to_izar(&mut state, &spec).unwrap();
+
+        let mut block = BeaconBlockIzar::<Spec, FullPayload<Spec>>::empty(&spec);
+        block
+            .body
+            .signed_execution_payload_bid
+            .message
+            .parent_block_hash = parent_block_hash();
+        block.body.parent_execution_requests = requests.into();
+
+        let pending_deposits = state.pending_deposits().unwrap().len();
+        crate::per_block_processing::process_parent_execution_payload(
+            &mut state,
+            BeaconBlockRef::Izar(&block),
+            &spec,
+        )
+        .unwrap();
+        assert_eq!(*state.latest_block_hash().unwrap(), parent_block_hash());
+        assert_eq!(
+            state.pending_deposits().unwrap().len(),
+            pending_deposits + 1
+        );
+        // The bids commit to different requests.
+        set_parent_bid(&mut state, Hash256::ZERO);
+        state
+    };
+
+    assert_eq!(process(requests_with_registration), process(requests));
 }
 
 #[tokio::test]

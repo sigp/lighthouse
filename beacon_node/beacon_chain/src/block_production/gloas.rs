@@ -28,12 +28,12 @@ use tree_hash::TreeHash;
 use types::consts::gloas::BUILDER_INDEX_SELF_BUILD;
 use types::{
     Address, Attestation, AttestationGloas, AttesterSlashing, AttesterSlashingGloas, BeaconBlock,
-    BeaconBlockBodyGloas, BeaconBlockBodyHeze, BeaconBlockBodyIzar, BeaconBlockGloas,
-    BeaconBlockHeze, BeaconBlockIzar, BeaconState, BeaconStateError, BlobsList, BuilderExitRequest,
-    BuilderIndex, Deposit, Eth1Data, EthSpec, ExecutionBlockHash, ExecutionPayloadBid,
-    ExecutionPayloadEnvelope, ExecutionRequests, ExecutionRequestsRef, FullPayload, Graffiti,
-    Hash256, IndexedAttestation, KzgProofs, PayloadAttestation, ProposerSlashing, RelativeEpoch,
-    SignedBeaconBlock, SignedBlsToExecutionChange, SignedExecutionPayloadBid,
+    BeaconBlockBodyGloas, BeaconBlockBodyHeze, BeaconBlockGloas, BeaconBlockHeze, BeaconState,
+    BeaconStateError, BlobsList, BuilderExitRequest, BuilderIndex, Deposit, Eth1Data, EthSpec,
+    ExecutionBlockHash, ExecutionPayloadBid, ExecutionPayloadEnvelope, ExecutionRequests,
+    ExecutionRequestsRef, FullPayload, Graffiti, Hash256, IndexedAttestation, KzgProofs,
+    PayloadAttestation, ProposerSlashing, RelativeEpoch, SignedBeaconBlock,
+    SignedBlsToExecutionChange, SignedExecutionPayloadBid, SignedExecutionPayloadBidGloas,
     SignedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelopeSummary,
     SignedProposerPreferences, SignedVoluntaryExit, Slot, SyncAggregate, Uint256, Withdrawal,
     Withdrawals,
@@ -345,7 +345,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         }
 
         for candidate in &candidates {
-            let execution_payload_bid = &candidate.signed_bid.message;
+            let execution_payload_bid = candidate.signed_bid.message();
             debug!(
                 slot = %produce_at_slot,
                 source = %candidate.source,
@@ -363,7 +363,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .ok_or(BlockProductionError::NoViablePayloadBid)?;
         let runner_up_bid = ranked_candidates.next();
 
-        let execution_payload_bid = &winning_bid.signed_bid.message;
+        let execution_payload_bid = winning_bid.signed_bid.message();
         info!(
             slot = %produce_at_slot,
             source = %winning_bid.source,
@@ -549,19 +549,26 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         attestation_2: IndexedAttestation::Electra(a.attestation_2).to_gloas()?,
                     },
                     AttesterSlashing::Gloas(a) => a,
+                    AttesterSlashing::Izar(_) => {
+                        return Err(BlockProductionError::InvalidBlockVariant(
+                            "Izar attester slashing in a Gloas block".to_owned(),
+                        ));
+                    }
                 })
             })
-            .collect::<Result<Vec<_>, ssz_types::Error>>()
-            .map_err(BlockProductionError::SszTypesError)?;
+            .collect::<Result<Vec<_>, _>>()?;
 
         let attestations = attestations
             .into_iter()
             .filter_map(|a| match a {
                 Attestation::Base(_) => None,
+                Attestation::Izar(_) => Some(Err(BlockProductionError::InvalidBlockVariant(
+                    "Izar attestation in a Gloas block".to_owned(),
+                ))),
                 // Convert Electra attestations left over from before the fork into the Gloas
                 // type. The SSZ bytes are the same, only the hash tree root differs.
                 // TODO(post-gloas): remove this conversion once mainnet has forked to Gloas.
-                Attestation::Electra(a) => Some(AttestationGloas {
+                Attestation::Electra(a) => Some(Ok(AttestationGloas {
                     aggregation_bits: ProgressiveBitList::from_bytes(
                         a.aggregation_bits.into_bytes(),
                     )
@@ -572,10 +579,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     data: a.data,
                     signature: a.signature,
                     committee_bits: a.committee_bits,
-                }),
-                Attestation::Gloas(a) => Some(a),
+                })),
+                Attestation::Gloas(a) => Some(Ok(a)),
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, _>>()?;
 
         let slot = state.slot();
 
@@ -681,7 +688,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let BidCandidate {
             signed_bid, source, ..
         } = winning_bid;
-        let signed_execution_payload_bid = (*signed_bid).clone();
+        let signed_execution_payload_bid = signed_bid.as_gloas()?.clone();
         // `payload_data` (`Some` only for a local build) drives envelope construction below.
         let payload_data = match source {
             BidSource::Local { payload_data, .. } => Some(*payload_data),
@@ -704,6 +711,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             payload_attestations,
             bls_to_execution_changes,
         } = partial_beacon_block;
+
+        let proposer_slashings = proposer_slashings
+            .into_iter()
+            .map(|slashing| slashing.as_base().cloned())
+            .collect::<Result<Vec<_>, _>>()?;
 
         let beacon_block = match &state {
             BeaconState::Base(_)
@@ -803,45 +815,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     _phantom: PhantomData::<FullPayload<T::EthSpec>>,
                 },
             }),
-            BeaconState::Izar(_) => BeaconBlock::Izar(BeaconBlockIzar {
-                slot,
-                proposer_index,
-                parent_root,
-                state_root: Hash256::ZERO,
-                body: BeaconBlockBodyIzar {
-                    randao_reveal,
-                    graffiti,
-                    // The operation list lengths are bounded by the op pool packing limits above.
-                    proposer_slashings: ProgressiveVariableList::try_from_iter(proposer_slashings)
-                        .map_err(BlockProductionError::SszTypesError)?,
-                    attester_slashings: ProgressiveVariableList::try_from_iter(attester_slashings)
-                        .map_err(BlockProductionError::SszTypesError)?,
-                    attestations: ProgressiveVariableList::try_from_iter(attestations)
-                        .map_err(BlockProductionError::SszTypesError)?,
-                    voluntary_exits: ProgressiveVariableList::try_from_iter(voluntary_exits)
-                        .map_err(BlockProductionError::SszTypesError)?,
-                    sync_aggregate,
-                    bls_to_execution_changes: ProgressiveVariableList::try_from_iter(
-                        bls_to_execution_changes,
-                    )
-                    .map_err(BlockProductionError::SszTypesError)?,
-                    parent_execution_requests: match parent_execution_requests {
-                        ExecutionRequests::Heze(requests) => requests.into(),
-                        ExecutionRequests::Izar(requests) => requests,
-                        ExecutionRequests::Electra(_) | ExecutionRequests::Gloas(_) => {
-                            return Err(BlockProductionError::InvalidBlockVariant(
-                                "Izar block with parent requests of another fork".to_owned(),
-                            ));
-                        }
-                    },
-                    signed_execution_payload_bid,
-                    payload_attestations: ProgressiveVariableList::try_from_iter(
-                        payload_attestations,
-                    )
-                    .map_err(BlockProductionError::SszTypesError)?,
-                    _phantom: PhantomData::<FullPayload<T::EthSpec>>,
-                },
-            }),
+            BeaconState::Izar(_) => {
+                return Err(BlockProductionError::IzarNotImplemented(
+                    "Izar block production is not implemented".into(),
+                ));
+            }
         };
 
         // The block is not signed here, that is the task of a validator client.
@@ -905,10 +883,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             )
             .map_err(BlockProductionError::InconsistentFork)?;
 
-            let signed_envelope = SignedExecutionPayloadEnvelope::from_envelope(
-                execution_payload_envelope,
-                Signature::empty(),
-            );
+            let signed_envelope =
+                SignedExecutionPayloadEnvelope::with_empty_signature(execution_payload_envelope);
 
             // Verify the envelope against the state. This performs no state mutation.
             verify_execution_payload_envelope(
@@ -1060,10 +1036,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         };
 
         Ok((
-            SignedExecutionPayloadBid {
+            SignedExecutionPayloadBidGloas {
                 message: bid,
                 signature: Signature::infinity().map_err(BlockProductionError::BlsError)?,
-            },
+            }
+            .into(),
             LocalBuildResult {
                 payload_data,
                 payload_value,
@@ -1172,7 +1149,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             // eligibility or coverage can go stale before production. Re-check against the production
             // state and drop it if it would now fail `per_block_processing`, so a stale gossip bid
             // can't outrank a viable candidate and sink the whole proposal.
-            match verify_bid_state_conditions(&gossip_bid.message, state, &self.spec) {
+            match verify_bid_state_conditions(gossip_bid.message(), state, &self.spec) {
                 Ok(_) => {
                     externals.push(BidCandidate::gossip(
                         gossip_bid,
@@ -1193,7 +1170,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // refuses. Only external candidates pass through here: the local self-build is pushed by
         // the caller afterwards and is never filtered.
         externals.retain(|candidate| {
-            let builder_index = candidate.signed_bid.message.builder_index;
+            let builder_index = candidate.signed_bid.message().builder_index;
             let Ok(builder) = state.get_builder(builder_index) else {
                 warn!(
                     builder_index,

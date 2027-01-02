@@ -339,7 +339,7 @@ mod tests {
     use super::*;
     use arbitrary::Arbitrary;
     use eth2::types::beacon_response::EmptyMetadata;
-    use eth2::types::{ForkName, SignedExecutionPayloadBid, Spec};
+    use eth2::types::{ForkName, SignedExecutionPayloadBid, SignedExecutionPayloadBidGloas, Spec};
     use mockito::{Matcher, Server, ServerGuard};
     use std::str::FromStr;
 
@@ -365,7 +365,7 @@ mod tests {
         ForkVersionedResponse {
             version: ForkName::Gloas,
             metadata: EmptyMetadata {},
-            data: SignedExecutionPayloadBid::empty(),
+            data: SignedExecutionPayloadBidGloas::empty().into(),
         }
     }
 
@@ -417,7 +417,7 @@ mod tests {
         let mut server = Server::new_async().await;
         mock_bid(&mut server, ContentType::Json);
         let bid = request_bid(&server).await.expect("should have a bid");
-        assert_eq!(bid, SignedExecutionPayloadBid::empty());
+        assert_eq!(bid, SignedExecutionPayloadBidGloas::empty().into());
     }
 
     #[tokio::test]
@@ -425,7 +425,7 @@ mod tests {
         let mut server = Server::new_async().await;
         mock_bid(&mut server, ContentType::Ssz);
         let bid = request_bid(&server).await.expect("should have a bid");
-        assert_eq!(bid, SignedExecutionPayloadBid::empty());
+        assert_eq!(bid, SignedExecutionPayloadBidGloas::empty().into());
     }
 
     #[tokio::test]

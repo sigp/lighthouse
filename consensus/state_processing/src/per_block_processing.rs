@@ -351,7 +351,7 @@ pub fn process_randao<E: EthSpec, Payload: AbstractExecPayload<E>>(
     }
 
     // Update the current epoch RANDAO mix.
-    state.update_randao_mix(state.current_epoch(), block.body().randao_reveal())?;
+    state.update_randao_mix(state.current_epoch(), block.body().randao_reveal()?)?;
 
     Ok(())
 }
@@ -811,12 +811,12 @@ pub fn settle_builder_payment<E: EthSpec>(
 
 pub fn process_execution_payload_bid<E: EthSpec>(
     state: &mut BeaconState<E>,
-    signed_bid: &SignedExecutionPayloadBid<E>,
+    signed_bid: SignedExecutionPayloadBidRef<'_, E>,
     verify_signatures: VerifySignatures,
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
     // Verify the bid signature
-    let bid = &signed_bid.message;
+    let bid = signed_bid.message();
     let amount = bid.value;
     let builder_index = bid.builder_index;
 
@@ -827,7 +827,7 @@ pub fn process_execution_payload_bid<E: EthSpec>(
             ExecutionPayloadBidInvalid::SelfBuildNonZeroAmount.into()
         );
         block_verify!(
-            signed_bid.signature.is_infinity(),
+            signed_bid.has_self_build_signature(),
             ExecutionPayloadBidInvalid::BadSignature.into()
         );
     } else {

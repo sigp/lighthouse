@@ -266,6 +266,8 @@ pub fn get_beacon_pool_proposer_slashings<T: BeaconChainTypes>(
         .then(
             |task_spawner: TaskSpawner<T::EthSpec>, chain: Arc<BeaconChain<T>>| {
                 task_spawner.blocking_json_task(Priority::P1, move || {
+                    // TODO(izar): only return the slashings with the signature type of the current
+                    // fork. After the fork the pool can hold both types.
                     let attestations = chain.op_pool.get_all_proposer_slashings();
                     Ok(GenericResponse::from(attestations))
                 })
@@ -353,7 +355,9 @@ pub fn get_beacon_pool_attester_slashings<T: BeaconChainTypes>(
                     let slashings = slashings
                         .into_iter()
                         .filter(|slashing| {
-                            if fork_name.gloas_enabled() {
+                            if fork_name.izar_enabled() {
+                                slashing.as_izar().is_ok()
+                            } else if fork_name.gloas_enabled() {
                                 matches!(slashing, AttesterSlashing::Gloas(_))
                             } else if fork_name.electra_enabled() {
                                 matches!(slashing, AttesterSlashing::Electra(_))
@@ -506,7 +510,9 @@ pub fn get_beacon_pool_attestations<T: BeaconChainTypes>(
                     let attestations = attestations
                         .into_iter()
                         .filter(|att| {
-                            if fork_name.gloas_enabled() {
+                            if fork_name.izar_enabled() {
+                                att.as_izar().is_ok()
+                            } else if fork_name.gloas_enabled() {
                                 matches!(att, Attestation::Gloas(_))
                             } else if fork_name.electra_enabled() {
                                 matches!(att, Attestation::Electra(_))

@@ -13,7 +13,8 @@ use types::consts::altair::{
     SYNC_COMMITTEE_SUBNET_COUNT, TARGET_AGGREGATORS_PER_SYNC_SUBCOMMITTEE,
 };
 use types::{
-    Attestation, AttestationData, AttestationRef, EthSpec, Hash256, Slot, SyncCommitteeContribution,
+    Attestation, AttestationData, AttestationGloas, AttestationIzar, AttestationRef, EthSpec,
+    Hash256, Slot, SyncCommitteeContribution,
 };
 
 pub type ObservedSyncContributions<E> = ObservedAggregates<
@@ -136,10 +137,13 @@ impl<E: EthSpec> SubsetItem for AttestationRef<'_, E> {
             Self::Electra(att) => {
                 att.aggregation_bits.len() == other.len() && att.aggregation_bits.is_subset(other)
             }
-            Self::Gloas(att) => {
-                if let Ok(aggregation_bits) =
-                    progressive_bits_to_bitlist::<E>(&att.aggregation_bits)
-                {
+            Self::Gloas(AttestationGloas {
+                aggregation_bits, ..
+            })
+            | Self::Izar(AttestationIzar {
+                aggregation_bits, ..
+            }) => {
+                if let Ok(aggregation_bits) = progressive_bits_to_bitlist::<E>(aggregation_bits) {
                     return aggregation_bits.len() == other.len()
                         && aggregation_bits.is_subset(other);
                 }
@@ -159,10 +163,13 @@ impl<E: EthSpec> SubsetItem for AttestationRef<'_, E> {
             Self::Electra(att) => {
                 att.aggregation_bits.len() == other.len() && other.is_subset(&att.aggregation_bits)
             }
-            Self::Gloas(att) => {
-                if let Ok(aggregation_bits) =
-                    progressive_bits_to_bitlist::<E>(&att.aggregation_bits)
-                {
+            Self::Gloas(AttestationGloas {
+                aggregation_bits, ..
+            })
+            | Self::Izar(AttestationIzar {
+                aggregation_bits, ..
+            }) => {
+                if let Ok(aggregation_bits) = progressive_bits_to_bitlist::<E>(aggregation_bits) {
                     return aggregation_bits.len() == other.len()
                         && other.is_subset(&aggregation_bits);
                 }
@@ -178,8 +185,14 @@ impl<E: EthSpec> SubsetItem for AttestationRef<'_, E> {
                 .extend_aggregation_bits()
                 .map_err(|_| Error::GetItemError),
             Self::Electra(att) => Ok(att.aggregation_bits.clone()),
-            Self::Gloas(att) => progressive_bits_to_bitlist::<E>(&att.aggregation_bits)
-                .map_err(|_| Error::GetItemError),
+            Self::Gloas(AttestationGloas {
+                aggregation_bits, ..
+            })
+            | Self::Izar(AttestationIzar {
+                aggregation_bits, ..
+            }) => {
+                progressive_bits_to_bitlist::<E>(aggregation_bits).map_err(|_| Error::GetItemError)
+            }
         }
     }
 

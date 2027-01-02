@@ -22,6 +22,17 @@ pub fn verify_attester_slashing<E: EthSpec>(
     verify_signatures: VerifySignatures,
     spec: &ChainSpec,
 ) -> Result<Vec<u64>> {
+    // A block can only include slashings with the signature type of its fork.
+    let is_izar = match attester_slashing {
+        AttesterSlashingRef::Base(_)
+        | AttesterSlashingRef::Electra(_)
+        | AttesterSlashingRef::Gloas(_) => false,
+        AttesterSlashingRef::Izar(_) => true,
+    };
+    if is_izar != state.fork_name_unchecked().izar_enabled() {
+        return Err(BeaconStateError::IncorrectStateVariant.into());
+    }
+
     let attestation_1 = attester_slashing.attestation_1();
     let attestation_2 = attester_slashing.attestation_2();
 

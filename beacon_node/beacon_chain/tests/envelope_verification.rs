@@ -284,7 +284,7 @@ async fn gossip_checks_envelope_for_unknown_block() {
     ));
 
     let mut bad_signature = signed_envelope.clone();
-    *bad_signature.signature_mut() = Signature::empty();
+    *bad_signature.signature_bls_mut().unwrap() = Signature::empty();
     assert!(matches!(
         verify(bad_signature).await,
         Err(EnvelopeError::UnknownBlockEnvelopeRejected {

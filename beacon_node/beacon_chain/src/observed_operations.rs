@@ -54,7 +54,7 @@ impl<E: EthSpec> ObservableOperation<E> for SignedVoluntaryExit {
 
 impl<E: EthSpec> ObservableOperation<E> for ProposerSlashing {
     fn observed_validators(&self) -> SmallVec<[u64; SMALL_VEC_SIZE]> {
-        smallvec![self.signed_header_1.message.proposer_index]
+        smallvec![self.proposer_index()]
     }
 }
 

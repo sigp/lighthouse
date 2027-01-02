@@ -29,7 +29,7 @@ pub fn process_operations<E: EthSpec, Payload: AbstractExecPayload<E>>(
 
     process_proposer_slashings(
         state,
-        &block_body.proposer_slashings().to_cow_slice(),
+        block_body.proposer_slashings(),
         verify_signatures,
         ctxt,
         spec,
@@ -49,12 +49,18 @@ pub fn process_operations<E: EthSpec, Payload: AbstractExecPayload<E>>(
         ctxt,
         spec,
     )?;
+    // [Modified in Izar:EIP8530] Blocks have no other operations.
+    // TODO(izar): limit the signatures of the attestations and of the attester slashings
+    // (`has_valid_signature_counts`), and those of the orbit attesters.
+    if state.fork_name_unchecked().izar_enabled() {
+        return Ok(());
+    }
     if !state.fork_name_unchecked().heze_enabled() {
         process_deposits(state, block_body.deposits(), spec)?;
     }
     process_exits(
         state,
-        &block_body.voluntary_exits().to_cow_slice(),
+        &block_body.voluntary_exits()?.to_cow_slice(),
         verify_signatures,
         spec,
     )?;
@@ -112,13 +118,22 @@ pub fn verify_operation_list_lengths<E: EthSpec, Payload: AbstractExecPayload<E>
         (
             "attestations",
             block_body.attestations_len(),
-            E::MaxAttestationsElectra::to_usize(),
+            if block_body.fork_name().izar_enabled() {
+                E::MaxAttestationsIzar::to_usize()
+            } else {
+                E::MaxAttestationsElectra::to_usize()
+            },
         ),
         // Legacy deposits are no longer processed: `assert len(body.deposits) == 0`.
         ("deposits", block_body.deposits().len(), 0),
         (
             "voluntary_exits",
-            block_body.voluntary_exits().len(),
+            // [Modified in Izar] Removed `voluntary_exits`.
+            if block_body.fork_name().izar_enabled() {
+                0
+            } else {
+                block_body.voluntary_exits()?.len()
+            },
             E::MaxVoluntaryExits::to_usize(),
         ),
         (
@@ -475,9 +490,9 @@ pub mod gloas {
 ///
 /// Returns `Ok(())` if the validation and state updates completed successfully, otherwise returns
 /// an `Err` describing the invalid object or cause of failure.
-pub fn process_proposer_slashings<E: EthSpec>(
+pub fn process_proposer_slashings<'a, E: EthSpec>(
     state: &mut BeaconState<E>,
-    proposer_slashings: &[ProposerSlashing],
+    proposer_slashings: impl IntoIterator<Item: Into<ProposerSlashingRef<'a>>>,
     verify_signatures: VerifySignatures,
     ctxt: &mut ConsensusContext<E>,
     spec: &ChainSpec,
@@ -488,15 +503,16 @@ pub fn process_proposer_slashings<E: EthSpec>(
     // We have to verify in series because an invalid block may contain multiple slashings
     // for the same validator, and we need to correctly detect and reject that.
     proposer_slashings
-        .iter()
+        .into_iter()
         .enumerate()
         .try_for_each(|(i, proposer_slashing)| {
+            let proposer_slashing = proposer_slashing.into();
             verify_proposer_slashing(proposer_slashing, state, verify_signatures, spec)
                 .map_err(|e| e.into_with_index(i))?;
 
             slash_validator(
                 state,
-                proposer_slashing.signed_header_1.message.proposer_index as usize,
+                proposer_slashing.proposer_index() as usize,
                 None,
                 ctxt,
                 spec,

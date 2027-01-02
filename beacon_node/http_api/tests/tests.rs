@@ -56,8 +56,8 @@ use types::ApplicationDomain;
 use types::{
     Address, Builder, Domain, EthSpec, ExecutionBlockHash, ExecutionPayloadBid, Hash256,
     ProposerPreferences, RelativeEpoch, SelectionProof, SignedExecutionPayloadBid,
-    SignedExecutionPayloadEnvelope, SignedProposerPreferences, SignedRoot, SingleAttestation, Slot,
-    Spec,
+    SignedExecutionPayloadBidGloas, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
+    SignedRoot, SingleAttestation, Slot, Spec,
     attestation::AttestationBase,
     consts::gloas::{BUILDER_INDEX_SELF_BUILD, PAYLOAD_BUILDER_VERSION},
 };
@@ -92,7 +92,7 @@ struct ApiTester {
     single_attestations: Vec<SingleAttestation>,
     contribution_and_proofs: Vec<SignedContributionAndProof<E>>,
     attester_slashing: AttesterSlashing<E>,
-    proposer_slashing: ProposerSlashing,
+    proposer_slashing: ProposerSlashingBase,
     voluntary_exit: SignedVoluntaryExit,
     bls_to_execution_change: SignedBlsToExecutionChange,
     network_rx: NetworkReceivers<E>,
@@ -2388,10 +2388,7 @@ impl ApiTester {
             let header = BlockHeaderData {
                 root,
                 canonical: true,
-                header: BlockHeaderAndSignature {
-                    message: block.message().block_header(),
-                    signature: block.signature().clone().into(),
-                },
+                header: block.signed_block_header(),
             };
             let expected = vec![header];
 
@@ -2475,18 +2472,7 @@ impl ApiTester {
 
             assert_eq!(result.canonical, canonical, "{:?}", block_id);
             assert_eq!(result.root, block_root, "{:?}", block_id);
-            assert_eq!(
-                result.header.message,
-                block.message().block_header(),
-                "{:?}",
-                block_id
-            );
-            assert_eq!(
-                result.header.signature,
-                block.signature().clone().into(),
-                "{:?}",
-                block_id
-            );
+            assert_eq!(result.header, block.signed_block_header(), "{:?}", block_id);
         }
 
         self
@@ -3585,6 +3571,9 @@ impl ApiTester {
             AttesterSlashing::Gloas(slashing) => {
                 slashing.attestation_1.data.slot += 1;
             }
+            AttesterSlashing::Izar(slashing) => {
+                slashing.attestation_1.data.slot += 1;
+            }
         }
 
         self.client
@@ -3610,6 +3599,9 @@ impl ApiTester {
                 slashing.attestation_1.data.slot += 1;
             }
             AttesterSlashing::Gloas(slashing) => {
+                slashing.attestation_1.data.slot += 1;
+            }
+            AttesterSlashing::Izar(slashing) => {
                 slashing.attestation_1.data.slot += 1;
             }
         }
@@ -3683,7 +3675,7 @@ impl ApiTester {
 
     pub async fn test_post_beacon_pool_proposer_slashings_valid(mut self) -> Self {
         self.client
-            .post_beacon_pool_proposer_slashings(&self.proposer_slashing)
+            .post_beacon_pool_proposer_slashings(&self.proposer_slashing.clone().into())
             .await
             .unwrap();
 
@@ -3700,7 +3692,7 @@ impl ApiTester {
         slashing.signed_header_1.message.slot += 1;
 
         self.client
-            .post_beacon_pool_proposer_slashings(&slashing)
+            .post_beacon_pool_proposer_slashings(&slashing.into())
             .await
             .unwrap_err();
 
@@ -4348,10 +4340,11 @@ impl ApiTester {
             execution_requests_root: Hash256::zero(),
         };
 
-        let signed = SignedExecutionPayloadBid {
+        let signed = SignedExecutionPayloadBidGloas {
             message: bid,
             signature: bls::Signature::empty(),
-        };
+        }
+        .into();
 
         (signed, fork_name)
     }
@@ -5877,7 +5870,7 @@ impl ApiTester {
         let signing_root = envelope.signing_root(domain);
         let signature = sk.sign(signing_root);
 
-        SignedExecutionPayloadEnvelope::from_envelope(envelope, signature)
+        SignedExecutionPayloadEnvelope::from_envelope(envelope, signature).unwrap()
     }
 
     fn advance_to_gloas_slot(&self) -> Option<(Slot, Epoch, ForkName)> {
@@ -7634,6 +7627,7 @@ impl ApiTester {
             genesis_validators_root,
             &self.chain.spec,
         )
+        .unwrap()
     }
 
     pub async fn test_get_validator_aggregate_and_proofs_valid_v1(mut self) -> Self {

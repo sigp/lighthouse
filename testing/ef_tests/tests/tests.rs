@@ -43,7 +43,7 @@ fn operations_exit() {
 
 #[test]
 fn operations_proposer_slashing() {
-    OperationsHandler::<Spec, ProposerSlashing>::default().run();
+    OperationsHandler::<Spec, ProposerSlashingBase>::default().run();
 }
 
 #[test]
@@ -270,7 +270,7 @@ mod ssz_static {
         BuilderPendingWithdrawal, ConsolidationRequest, DepositRequest, ExecutionPayloadBid,
         IndexedPayloadAttestation, LightClientBootstrapAltair, PayloadAttestation,
         PayloadAttestationData, PayloadAttestationMessage, PendingDeposit,
-        PendingPartialWithdrawal, SignedExecutionPayloadBid, WithdrawalRequest, *,
+        PendingPartialWithdrawal, SignedExecutionPayloadBidGloas, WithdrawalRequest, *,
     };
 
     ssz_static_test!(attestation_data, AttestationData);
@@ -303,13 +303,13 @@ mod ssz_static {
     fn pending_attestation() {
         SszStaticHandler::<PendingAttestation<Spec>, Spec>::base_only().run();
     }
-    ssz_static_test!(proposer_slashing, ProposerSlashing);
+    ssz_static_test!(proposer_slashing, ProposerSlashingBase);
     ssz_static_test!(
         signed_beacon_block,
         SszStaticWithSpecHandler,
         SignedBeaconBlock<_>
     );
-    ssz_static_test!(signed_beacon_block_header, SignedBeaconBlockHeader);
+    ssz_static_test!(signed_beacon_block_header, SignedBeaconBlockHeaderBase);
     ssz_static_test!(signed_voluntary_exit, SignedVoluntaryExit);
     ssz_static_test!(signing_data, SigningData);
     ssz_static_test!(validator, Validator);
@@ -496,7 +496,7 @@ mod ssz_static {
 
     #[test]
     fn signed_execution_payload_bid() {
-        SszStaticHandler::<SignedExecutionPayloadBid<Spec>, Spec>::gloas_and_later().run();
+        SszStaticHandler::<SignedExecutionPayloadBidGloas<Spec>, Spec>::gloas_and_later().run();
     }
 
     #[test]
@@ -804,7 +804,7 @@ mod ssz_static {
         #[test]
         fn proposer_slashings() {
             SszLimitHandler::<
-                Limited<ProposerSlashing, <Spec as EthSpec>::MaxProposerSlashings>,
+                Limited<ProposerSlashingBase, <Spec as EthSpec>::MaxProposerSlashings>,
                 Spec,
             >::new("ProposerSlashings")
             .run();

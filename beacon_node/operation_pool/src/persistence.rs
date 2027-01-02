@@ -12,6 +12,7 @@ use std::collections::HashSet;
 use std::mem;
 use store::{DBColumn, Error as StoreError, StoreItem};
 use superstruct::superstruct;
+use tracing::error;
 use types::attestation::AttestationOnDisk;
 use types::*;
 
@@ -42,7 +43,7 @@ pub struct PersistedOperationPool<E: EthSpec> {
     #[superstruct(only(V20))]
     pub attester_slashings: Vec<SigVerifiedOp<AttesterSlashing<E>, E>>,
     /// Proposer slashings with fork information.
-    pub proposer_slashings: Vec<SigVerifiedOp<ProposerSlashing, E>>,
+    pub proposer_slashings: Vec<SigVerifiedOp<ProposerSlashingBase, E>>,
     /// Voluntary exits with fork information.
     pub voluntary_exits: Vec<SigVerifiedOp<SignedVoluntaryExit, E>>,
     /// BLS to Execution Changes
@@ -81,12 +82,20 @@ impl<E: EthSpec> PersistedOperationPool<E> {
             .cloned()
             .collect();
 
+        let mut num_dropped = 0;
         let proposer_slashings = operation_pool
             .proposer_slashings
             .read()
             .values()
-            .cloned()
+            // TODO(izar): persist Izar slashings, which needs a new schema version.
+            .filter_map(|slashing| {
+                let slashing = slashing.clone().try_into();
+                slashing.inspect_err(|_| num_dropped += 1).ok()
+            })
             .collect();
+        if num_dropped > 0 {
+            error!(num_dropped, "Izar proposer slashings are not persisted");
+        }
 
         let voluntary_exits = operation_pool
             .voluntary_exits
@@ -139,6 +148,7 @@ impl<E: EthSpec> PersistedOperationPool<E> {
             self.proposer_slashings()
                 .iter()
                 .cloned()
+                .map(SigVerifiedOp::<ProposerSlashing, E>::from)
                 .map(|slashing| (slashing.as_inner().proposer_index(), slashing))
                 .collect(),
         );

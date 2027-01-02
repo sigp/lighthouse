@@ -31,6 +31,7 @@ pub use error::Error;
 use tracing::error;
 use types::{
     AttesterSlashing, AttesterSlashingBase, AttesterSlashingElectra, AttesterSlashingGloas,
+    AttesterSlashingIzar,
 };
 use types::{EthSpec, IndexedAttestation, ProposerSlashing};
 
@@ -71,6 +72,25 @@ impl<E: EthSpec> AttesterSlashingStatus<E> {
                             attestation_2: new.clone(),
                         }))
                     }
+                    (IndexedAttestation::Izar(existing_att), IndexedAttestation::Izar(new)) => {
+                        Some(AttesterSlashing::Izar(AttesterSlashingIzar {
+                            attestation_1: existing_att.clone(),
+                            attestation_2: new.clone(),
+                        }))
+                    }
+                    // A slashing cannot hold both BLS and XMSS signatures.
+                    (
+                        IndexedAttestation::Izar(_),
+                        IndexedAttestation::Base(_)
+                        | IndexedAttestation::Electra(_)
+                        | IndexedAttestation::Gloas(_),
+                    )
+                    | (
+                        IndexedAttestation::Base(_)
+                        | IndexedAttestation::Electra(_)
+                        | IndexedAttestation::Gloas(_),
+                        IndexedAttestation::Izar(_),
+                    ) => None,
                     // A slashing involving a gloas attestation type must return an
                     // `AttesterSlashingGloas` type.
                     (IndexedAttestation::Gloas(_), _) | (_, IndexedAttestation::Gloas(_)) => {
@@ -90,6 +110,25 @@ impl<E: EthSpec> AttesterSlashingStatus<E> {
                         attestation_2: existing_att.clone(),
                     }))
                 }
+                (IndexedAttestation::Izar(existing_att), IndexedAttestation::Izar(new)) => {
+                    Some(AttesterSlashing::Izar(AttesterSlashingIzar {
+                        attestation_1: new.clone(),
+                        attestation_2: existing_att.clone(),
+                    }))
+                }
+                // A slashing cannot hold both BLS and XMSS signatures.
+                (
+                    IndexedAttestation::Izar(_),
+                    IndexedAttestation::Base(_)
+                    | IndexedAttestation::Electra(_)
+                    | IndexedAttestation::Gloas(_),
+                )
+                | (
+                    IndexedAttestation::Base(_)
+                    | IndexedAttestation::Electra(_)
+                    | IndexedAttestation::Gloas(_),
+                    IndexedAttestation::Izar(_),
+                ) => None,
                 // A slashing involving a gloas attestation type must return an
                 // `AttesterSlashingGloas` type.
                 (IndexedAttestation::Gloas(_), _) | (_, IndexedAttestation::Gloas(_)) => {

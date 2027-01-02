@@ -1013,7 +1013,8 @@ mod tests {
                     )
                     .await
                     .unwrap()
-                    .signature()
+                    .signature_bls()
+                    .unwrap()
                     .clone()
             },
         )

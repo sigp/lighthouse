@@ -390,11 +390,19 @@ impl HezePreset {
 
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
-pub struct IzarPreset {}
+pub struct IzarPreset {
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub attesting_set_limit: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_attestations_izar: u64,
+}
 
 impl IzarPreset {
     pub fn from_chain_spec<E: EthSpec>(_spec: &ChainSpec) -> Self {
-        Self {}
+        Self {
+            attesting_set_limit: E::AttestingSetLimit::to_u64(),
+            max_attestations_izar: E::MaxAttestationsIzar::to_u64(),
+        }
     }
 }
 

@@ -104,8 +104,8 @@ use tracing::{Instrument, Span, debug, debug_span, error, info_span, instrument}
 use types::{
     BeaconBlockRef, BeaconState, BeaconStateError, BlobsList, ChainSpec, ColumnIndex,
     DataColumnSidecarList, Epoch, EthSpec, ExecutionBlockHash, FullPayload, Hash256,
-    InconsistentFork, KzgProofs, RelativeEpoch, SignedBeaconBlock, SignedBeaconBlockHeader, Slot,
-    data::DataColumnSidecarError,
+    InconsistentFork, KzgProofs, RelativeEpoch, SignedBeaconBlock, SignedBeaconBlockHeader,
+    SignedBeaconBlockHeaderRef, Slot, data::DataColumnSidecarError,
 };
 
 /// Maximum block slot number. Block with slots bigger than this constant will NOT be processed.
@@ -944,6 +944,8 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
         }
 
         if let Ok(parent_execution_requests) = block.message().body().parent_execution_requests() {
+            // TODO(izar): reject a block with too many signatures (`has_valid_signature_counts`), or
+            // with an attestation that does not have one signature per set aggregation bit.
             verify_operation_list_lengths(block.message().body())
                 .map_err(BlockError::PerBlockProcessingError)?;
             verify_execution_request_list_lengths(parent_execution_requests)
@@ -1069,11 +1071,11 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
                 .ok_or_else(|| BlockError::UnknownValidator(block.message().proposer_index()))?;
             block.verify_signature(
                 Some(block_root),
-                &pubkey,
+                pubkey.as_ref(),
                 &fork,
                 chain.genesis_validators_root,
                 &chain.spec,
-            )
+            )?
         };
 
         if !signature_is_valid {
@@ -1241,11 +1243,11 @@ impl<T: BeaconChainTypes> SignatureVerifiedBlock<T> {
                 .ok_or_else(|| BlockError::UnknownValidator(block.message().proposer_index()))?;
             if block.as_block().verify_signature(
                 Some(block_root),
-                &pubkey,
+                pubkey.as_ref(),
                 &state.fork(),
                 chain.genesis_validators_root,
                 &chain.spec,
-            ) {
+            )? {
                 // Proposer signature is valid, the invalid signature must be in the body
                 Err(BlockError::InvalidSignature(
                     InvalidSignature::BlockBodySignatures,
@@ -2006,7 +2008,7 @@ pub fn get_block_root<E: EthSpec>(block: &SignedBeaconBlock<E>) -> Hash256 {
 pub fn get_block_header_root(block_header: &SignedBeaconBlockHeader) -> Hash256 {
     let block_root_timer = metrics::start_timer(&metrics::BLOCK_HEADER_PROCESSING_BLOCK_ROOT);
 
-    let block_root = block_header.message.canonical_root();
+    let block_root = block_header.message().canonical_root();
 
     metrics::stop_timer(block_root_timer);
 
@@ -2280,24 +2282,27 @@ fn get_signature_verifier<'a, T: BeaconChainTypes>(
 /// Verify that `header` was signed with a valid signature from its proposer.
 ///
 /// Return `Ok(())` if the signature is valid, and an `Err` otherwise.
-pub fn verify_header_signature<T: BeaconChainTypes, Err: BlockBlobError>(
+pub fn verify_header_signature<'a, T: BeaconChainTypes, Err: BlockBlobError>(
     chain: &BeaconChain<T>,
-    header: &SignedBeaconBlockHeader,
+    header: impl Into<SignedBeaconBlockHeaderRef<'a>>,
 ) -> Result<(), Err> {
+    let header = header.into();
     let pubkeys = chain.head_pubkeys();
     let proposer_pubkey = pubkeys
-        .get(header.message.proposer_index as usize)
-        .ok_or(Err::unknown_validator_error(header.message.proposer_index))?;
+        .get(header.message().proposer_index as usize)
+        .ok_or(Err::unknown_validator_error(
+            header.message().proposer_index,
+        ))?;
     let fork = chain
         .spec
-        .fork_at_epoch(header.message.slot.epoch(T::EthSpec::slots_per_epoch()));
+        .fork_at_epoch(header.message().slot.epoch(T::EthSpec::slots_per_epoch()));
 
     if header.verify_signature::<T::EthSpec>(
-        &proposer_pubkey,
+        proposer_pubkey.as_ref(),
         &fork,
         chain.genesis_validators_root,
         &chain.spec,
-    ) {
+    )? {
         Ok(())
     } else {
         Err(Err::proposer_signature_invalid())
