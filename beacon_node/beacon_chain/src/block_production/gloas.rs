@@ -549,14 +549,14 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         attestation_2: IndexedAttestation::Electra(a.attestation_2).to_gloas()?,
                     },
                     AttesterSlashing::Gloas(a) => a,
-                    AttesterSlashing::Izar(a) => AttesterSlashingGloas {
-                        attestation_1: IndexedAttestation::Izar(a.attestation_1).to_gloas()?,
-                        attestation_2: IndexedAttestation::Izar(a.attestation_2).to_gloas()?,
-                    },
+                    AttesterSlashing::Izar(_) => {
+                        return Err(BlockProductionError::InvalidBlockVariant(
+                            "Izar attester slashing in a Gloas block".to_owned(),
+                        ));
+                    }
                 })
             })
-            .collect::<Result<Vec<_>, ssz_types::Error>>()
-            .map_err(BlockProductionError::SszTypesError)?;
+            .collect::<Result<Vec<_>, _>>()?;
 
         let attestations = attestations
             .into_iter()

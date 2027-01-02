@@ -381,6 +381,15 @@ impl<E: EthSpec> GossipVerifiedPayloadBid<E> {
         let bid_parent = BidParent::from_bid(signed_bid.message());
         let bid_parent_block_root = signed_bid.message().parent_block_root;
         let bid_value = signed_bid.message().value;
+        // The signature type must be the one of the bid's fork.
+        if signed_bid.as_izar().is_ok()
+            != ctx
+                .spec
+                .fork_name_at_slot::<T::EthSpec>(bid_slot)
+                .izar_enabled()
+        {
+            return Err(PayloadBidError::BadSignature);
+        }
         verify_bid_slot_range(ctx.slot_clock, bid_slot, ctx.spec)?;
         verify_bid_after_payload_attestation_due(ctx.slot_clock, bid_slot, ctx.spec)?;
 
@@ -545,6 +554,8 @@ impl<E: EthSpec> GossipVerifiedPayloadBid<E> {
             });
         }
 
+        // TODO(izar): verify XMSS signatures. A valid Izar bid is a `BadSignature` until then, which
+        // penalizes the peer.
         execution_payload_bid_signature_set(
             head_state,
             |i| get_builder_pubkey_from_state(head_state, i),

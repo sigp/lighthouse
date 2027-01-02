@@ -489,6 +489,13 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
             });
         }
 
+        // Check this before the block is recorded in the slashing protection database.
+        if block.to_ref().fork_name_unchecked().izar_enabled() {
+            return Err(Error::Middleware(
+                "Cannot sign an Izar block with a BLS key".to_owned(),
+            ));
+        }
+
         let signing_epoch = block.epoch();
         let signing_context = self.signing_context(Domain::BeaconProposer, signing_epoch);
         let domain_hash = signing_context.domain_hash(&self.spec);
