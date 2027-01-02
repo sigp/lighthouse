@@ -394,6 +394,24 @@ fn advance_head<T: BeaconChainTypes>(beacon_chain: &Arc<BeaconChain<T>>) -> Resu
             )?;
         }
 
+        let current_epoch = state.current_epoch();
+        if beacon_chain.spec.gloas_fork_epoch == Some(current_epoch)
+            && let Some(ptcs) =
+                CachedPTCs::try_from_state(&state, current_epoch, &beacon_chain.spec)?
+        {
+            let shuffling_id =
+                AttestationShufflingId::new(head_block_root, &state, RelativeEpoch::Current)
+                    .map_err(BeaconChainError::from)?;
+            let committee_cache = state
+                .committee_cache(RelativeEpoch::Current)
+                .map_err(BeaconChainError::from)?
+                .clone();
+            beacon_chain
+                .shuffling_cache
+                .write()
+                .insert_committee_cache(shuffling_id, CachedShuffling::new(committee_cache, ptcs));
+        }
+
         // Update the attester cache.
         let shuffling_id =
             AttestationShufflingId::new(head_block_root, &state, RelativeEpoch::Next)
@@ -467,6 +485,55 @@ fn advance_head<T: BeaconChainTypes>(beacon_chain: &Arc<BeaconChain<T>>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::{BeaconChainHarness, EphemeralHarnessType};
+    use state_processing::state_advance::complete_state_advance;
+    use types::{Epoch, ForkName, Spec};
+
+    type E = Spec;
+
+    const GLOAS_FORK_EPOCH: Epoch = Epoch::new(2);
+
+    #[tokio::test]
+    async fn state_advance_into_gloas_fork_primes_fork_epoch_attester_shuffling() {
+        let mut spec = ForkName::Fulu.make_genesis_spec(E::default_spec());
+        spec.gloas_fork_epoch = Some(GLOAS_FORK_EPOCH);
+        let harness: BeaconChainHarness<EphemeralHarnessType<E>> =
+            BeaconChainHarness::builder(E::default())
+                .spec(Arc::new(spec))
+                .deterministic_keypairs(32)
+                .fresh_ephemeral_store()
+                .mock_execution_layer()
+                .build();
+        let fork_slot = GLOAS_FORK_EPOCH.start_slot(E::slots_per_epoch());
+        let head_root = harness.extend_to_slot(fork_slot - 1).await;
+
+        advance_head(&harness.chain).expect("state advances");
+
+        let shuffling_id = harness
+            .chain
+            .canonical_head
+            .fork_choice_read_lock()
+            .get_block(&head_root)
+            .expect("head is in fork choice")
+            .next_epoch_shuffling_id;
+        assert_eq!(shuffling_id.shuffling_epoch, GLOAS_FORK_EPOCH);
+        let cached = harness
+            .chain
+            .shuffling_cache
+            .read()
+            .get_shuffling_if_cached(&shuffling_id)
+            .expect("fork epoch attester shuffling is cached");
+
+        let mut fork_state = harness.get_current_state();
+        complete_state_advance(&mut fork_state, None, fork_slot, None, &harness.spec)
+            .expect("state advances");
+        for slot in GLOAS_FORK_EPOCH.slot_iter(E::slots_per_epoch()) {
+            assert_eq!(
+                cached.ptc_for_slot(slot).expect("cached PTC"),
+                fork_state.get_ptc(slot, &harness.spec).expect("state PTC")
+            );
+        }
+    }
 
     #[test]
     fn lock() {
