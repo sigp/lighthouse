@@ -2,7 +2,7 @@ use crate::builder_deposits_cache::{OnboardBuildersCache, is_valid_deposit_signa
 use bls::PublicKeyBytes;
 use milhouse::{ProgressiveList, Vector};
 use safe_arith::SafeArith;
-use ssz_types::{BitVector, FixedVector};
+use ssz_types::{BitVector, FixedVector, ProgressiveVariableList};
 use std::{
     collections::{HashMap, HashSet},
     mem,
@@ -165,7 +165,7 @@ pub fn upgrade_state_to_gloas<E: EthSpec>(
         builder_pending_payments: Vector::from_elem(BuilderPendingPayment::default())?,
         builder_pending_withdrawals: ProgressiveList::default(), // Empty list initially,
         latest_block_hash: pre.latest_execution_payload_header.block_hash,
-        payload_expected_withdrawals: ProgressiveList::default(),
+        payload_expected_withdrawals: ProgressiveVariableList::default(),
         ptc_window: Vector::from_elem(FixedVector::from_elem(0))?, // placeholder, will be initialized below
         // Caches
         total_active_balance: pre.total_active_balance,

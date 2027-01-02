@@ -10,7 +10,7 @@ use types::{
 use types::{
     ExecutionPayloadBellatrix, ExecutionPayloadCapella, ExecutionPayloadDeneb,
     ExecutionPayloadElectra, ExecutionPayloadFulu, ExecutionPayloadGloas, ExecutionPayloadHeze,
-    ExecutionPayloadIzar, ExecutionRequestsElectra, ExecutionRequestsGloas, ExecutionRequestsRef,
+    ExecutionPayloadIzar, ExecutionRequestsElectra, ExecutionRequestsRef,
 };
 
 #[superstruct(
@@ -61,7 +61,7 @@ pub struct NewPayloadRequest<'block, E: EthSpec> {
         only(Gloas, Heze, Izar),
         partial_getter(rename = "execution_requests_gloas")
     )]
-    pub execution_requests: &'block ExecutionRequestsGloas<E>,
+    pub execution_requests: ExecutionRequestsRef<'block, E>,
 }
 
 impl<'block, E: EthSpec> NewPayloadRequest<'block, E> {
@@ -113,9 +113,9 @@ impl<'block, E: EthSpec> NewPayloadRequest<'block, E> {
             Self::Bellatrix(_) | Self::Capella(_) | Self::Deneb(_) => None,
             Self::Electra(r) => Some(ExecutionRequestsRef::Electra(r.execution_requests)),
             Self::Fulu(r) => Some(ExecutionRequestsRef::Electra(r.execution_requests)),
-            Self::Gloas(r) => Some(ExecutionRequestsRef::Gloas(r.execution_requests)),
-            Self::Heze(r) => Some(ExecutionRequestsRef::Gloas(r.execution_requests)),
-            Self::Izar(r) => Some(ExecutionRequestsRef::Gloas(r.execution_requests)),
+            Self::Gloas(r) => Some(r.execution_requests),
+            Self::Heze(r) => Some(r.execution_requests),
+            Self::Izar(r) => Some(r.execution_requests),
         }
     }
 

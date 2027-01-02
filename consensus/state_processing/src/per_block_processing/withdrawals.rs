@@ -4,8 +4,8 @@ use crate::per_block_processing::builder::{
     is_builder_index,
 };
 use crate::per_block_processing::errors::BlockProcessingError;
-use milhouse::ProgressiveList;
 use safe_arith::{SafeArith, SafeArithIter};
+use ssz_types::ProgressiveVariableList;
 use tree_hash::TreeHash;
 use types::{
     AbstractExecPayload, BeaconState, BeaconStateError, ChainSpec, EthSpec, ExecPayload,
@@ -373,7 +373,8 @@ fn update_payload_expected_withdrawals<E: EthSpec>(
     state: &mut BeaconState<E>,
     withdrawals: &Withdrawals<E>,
 ) -> Result<(), BlockProcessingError> {
-    *state.payload_expected_withdrawals_mut()? = ProgressiveList::new(withdrawals.to_vec())?;
+    *state.payload_expected_withdrawals_mut()? =
+        ProgressiveVariableList::new(withdrawals.to_vec())?;
     Ok(())
 }
 

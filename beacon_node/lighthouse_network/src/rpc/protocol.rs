@@ -1,6 +1,5 @@
 use super::methods::*;
 use crate::rpc::codec::SSZSnappyInboundCodec;
-use bls::Signature;
 use futures::future::BoxFuture;
 use futures::prelude::{AsyncRead, AsyncWrite};
 use futures::{FutureExt, StreamExt};
@@ -28,29 +27,24 @@ use types::{
 // Note: Hardcoding the `EthSpec` type for `SignedBeaconBlock` as min/max values is
 // same across different `EthSpec` implementations.
 pub static SIGNED_BEACON_BLOCK_BASE_MIN: LazyLock<usize> = LazyLock::new(|| {
-    SignedBeaconBlock::<MainnetEthSpec>::from_block(
-        BeaconBlock::Base(BeaconBlockBase::<MainnetEthSpec>::empty(
-            &MainnetEthSpec::default_spec(),
-        )),
-        Signature::empty(),
-    )
+    SignedBeaconBlock::<MainnetEthSpec>::with_empty_signature(BeaconBlock::Base(
+        BeaconBlockBase::empty(&MainnetEthSpec::default_spec()),
+    ))
     .as_ssz_bytes()
     .len()
 });
 pub static SIGNED_BEACON_BLOCK_BASE_MAX: LazyLock<usize> = LazyLock::new(|| {
-    SignedBeaconBlock::<MainnetEthSpec>::from_block(
-        BeaconBlock::Base(BeaconBlockBase::full(&MainnetEthSpec::default_spec())),
-        Signature::empty(),
-    )
+    SignedBeaconBlock::<MainnetEthSpec>::with_empty_signature(BeaconBlock::Base(
+        BeaconBlockBase::full(&MainnetEthSpec::default_spec()),
+    ))
     .as_ssz_bytes()
     .len()
 });
 
 pub static SIGNED_BEACON_BLOCK_ALTAIR_MAX: LazyLock<usize> = LazyLock::new(|| {
-    SignedBeaconBlock::<MainnetEthSpec>::from_block(
-        BeaconBlock::Altair(BeaconBlockAltair::full(&MainnetEthSpec::default_spec())),
-        Signature::empty(),
-    )
+    SignedBeaconBlock::<MainnetEthSpec>::with_empty_signature(BeaconBlock::Altair(
+        BeaconBlockAltair::full(&MainnetEthSpec::default_spec()),
+    ))
     .as_ssz_bytes()
     .len()
 });

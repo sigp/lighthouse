@@ -321,11 +321,11 @@ impl<E: EthSpec> EnvelopeAction<E> {
                 // Check the pair returned by the beacon node. A different block decided by a
                 // distributed validator store is handled separately after block signing.
                 let block_root = block.canonical_root();
-                if execution_payload_envelope.beacon_block_root != block_root {
+                if execution_payload_envelope.beacon_block_root() != block_root {
                     warn!(
                         slot = slot.as_u64(),
                         %block_root,
-                        envelope_block_root = %execution_payload_envelope.beacon_block_root,
+                        envelope_block_root = %execution_payload_envelope.beacon_block_root(),
                         "Beacon node returned an envelope for a different block"
                     );
                 }
@@ -396,7 +396,7 @@ impl<E: EthSpec> EnvelopeAction<E> {
     /// The `hash_tree_root` of the locally built payload, when there is one.
     fn local_payload_root(&self) -> Option<Hash256> {
         match self {
-            Self::Local(contents) => Some(contents.envelope.payload.tree_hash_root()),
+            Self::Local(contents) => Some(contents.envelope.payload().tree_hash_root()),
             Self::Fetch(_) | Self::Skip => None,
         }
     }
@@ -912,9 +912,9 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             EnvelopeAction::Local(contents) => {
                 // A distributed validator store can sign a different block after consensus.
                 // Its unused local envelope must not be signed or published.
-                if contents.envelope.beacon_block_root != signed_block_root {
+                if contents.envelope.beacon_block_root() != signed_block_root {
                     debug!(
-                        local_block_root = %contents.envelope.beacon_block_root,
+                        local_block_root = %contents.envelope.beacon_block_root(),
                         %signed_block_root,
                         "Skipping local envelope for a different block"
                     );
@@ -958,12 +958,18 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             "Fetching execution payload envelope"
         );
 
+        let fork_name = self.chain_spec.fork_name_at_slot::<S::E>(slot);
         // Fetch the envelope from the beacon node.
         let envelope = self
             .beacon_nodes
             .first_success(|beacon_node| async move {
                 beacon_node
-                    .get_validator_execution_payload_envelopes_ssz::<S::E>(slot, beacon_block_root)
+                    .get_validator_execution_payload_envelopes_ssz::<S::E>(
+                        slot,
+                        beacon_block_root,
+                        // Decodes with the fork of the slot, so the envelope can't have another fork.
+                        fork_name,
+                    )
                     .await
                     .map_err(|e| {
                         BlockError::Recoverable(format!(
@@ -976,7 +982,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
 
         info!(
             slot = slot.as_u64(),
-            beacon_block_root = %envelope.beacon_block_root,
+            beacon_block_root = %envelope.beacon_block_root(),
             "Received execution payload envelope, signing"
         );
 
@@ -996,8 +1002,6 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             slot = slot.as_u64(),
             "Signed execution payload envelope, publishing"
         );
-
-        let fork_name = self.chain_spec.fork_name_at_slot::<S::E>(slot);
 
         // Publish the signed envelope
         // TODO(gloas): Use proposer_fallback for the Fetch path once multi-BN is supported (#8313).
@@ -1025,7 +1029,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
 
         info!(
             slot = slot.as_u64(),
-            beacon_block_root = %signed_envelope.message.beacon_block_root,
+            beacon_block_root = %signed_envelope.beacon_block_root(),
             "Successfully published signed execution payload envelope"
         );
 
@@ -1048,7 +1052,13 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             kzg_proofs,
             blobs,
         } = contents;
-        let beacon_block_root = envelope.beacon_block_root;
+        if envelope.fork_name_unchecked() != fork_name {
+            return Err(BlockError::Recoverable(format!(
+                "Beacon node returned a {} execution payload envelope for a {fork_name} slot",
+                envelope.fork_name_unchecked(),
+            )));
+        }
+        let beacon_block_root = envelope.beacon_block_root();
         info!(
             slot = slot.as_u64(),
             %beacon_block_root,
@@ -1195,7 +1205,7 @@ mod tests {
     use beacon_node_fallback::{CandidateBeaconNode, Config as BeaconNodeConfig};
     use slot_clock::ManualSlotClock;
     use std::time::Duration;
-    use types::{Blob, KzgProof, Spec};
+    use types::{Blob, ExecutionPayloadEnvelopeGloas, KzgProof, Spec};
     use validator_test_rig::mock_beacon_node::MockBeaconNode;
     use validator_test_rig::recording_validator_store::RecordingValidatorStore;
     use validator_test_rig::validator_client_harness::{S, ValidatorClientHarness};
@@ -1346,7 +1356,7 @@ mod tests {
 
     /// The `include_payload=true` response for a self-built `block`, with one blob and one proof.
     fn local_contents(block: &BeaconBlock<Spec>) -> BlockAndEnvelope<Spec> {
-        let mut envelope = ExecutionPayloadEnvelope::empty();
+        let mut envelope = ExecutionPayloadEnvelopeGloas::empty();
         envelope.payload.slot_number = block.slot();
         envelope.payload.block_number = 7;
         envelope.builder_index = BUILDER_INDEX_SELF_BUILD;
@@ -1354,7 +1364,7 @@ mod tests {
         envelope.parent_beacon_block_root = block.parent_root();
         BlockAndEnvelope {
             block: block.clone(),
-            execution_payload_envelope: envelope,
+            execution_payload_envelope: ExecutionPayloadEnvelope::Gloas(envelope),
             kzg_proofs: KzgProofs::<Spec>::try_from(vec![KzgProof::empty()]).unwrap(),
             blobs: BlobsList::<Spec>::try_from(vec![Blob::<Spec>::default()]).unwrap(),
         }
@@ -1365,8 +1375,8 @@ mod tests {
         let received = node.execution_payload_envelope_contents.lock().unwrap();
         assert_eq!(received.len(), 1, "Expected one envelope contents publish");
         assert_eq!(
-            received[0].signed_execution_payload_envelope.message,
-            contents.execution_payload_envelope
+            received[0].signed_execution_payload_envelope.message(),
+            contents.execution_payload_envelope.to_ref()
         );
         assert_eq!(received[0].kzg_proofs, contents.kzg_proofs);
         assert_eq!(received[0].blobs, contents.blobs);
@@ -1390,7 +1400,7 @@ mod tests {
         let mock_get_envelope = test_harness
             .bn1()
             .mock_get_validator_execution_payload_envelope_ssz(
-                &ExecutionPayloadEnvelope::empty(),
+                &ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas::empty()),
                 slot,
                 block.canonical_root(),
             );
@@ -1490,7 +1500,7 @@ mod tests {
 
         let slot = Slot::new(1);
         let block = self_build_block(&test_harness.harness.spec);
-        let envelope = ExecutionPayloadEnvelope::empty();
+        let envelope = ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas::empty());
 
         test_harness
             .harness
@@ -1546,7 +1556,10 @@ mod tests {
         let slot = Slot::new(1);
         let block = self_build_block(&test_harness.harness.spec);
         let contents = local_contents(&block);
-        let expected_payload_root = contents.execution_payload_envelope.payload.tree_hash_root();
+        let expected_payload_root = contents
+            .execution_payload_envelope
+            .payload()
+            .tree_hash_root();
 
         // Production goes to a beacon node; the block and envelope must go to the proposer node.
         test_harness.bn1().mock_post_validator_blocks_v4_ssz(
@@ -1601,12 +1614,15 @@ mod tests {
         let slot = Slot::new(1);
         let block = self_build_block(&test_harness.harness.spec);
         let mut contents = local_contents(&block);
-        contents.execution_payload_envelope.beacon_block_root = Hash256::repeat_byte(42);
+        *contents.execution_payload_envelope.beacon_block_root_mut() = Hash256::repeat_byte(42);
         assert_ne!(
-            contents.execution_payload_envelope.beacon_block_root,
+            contents.execution_payload_envelope.beacon_block_root(),
             block.canonical_root()
         );
-        let payload_root = contents.execution_payload_envelope.payload.tree_hash_root();
+        let payload_root = contents
+            .execution_payload_envelope
+            .payload()
+            .tree_hash_root();
 
         test_harness.bn1().mock_post_validator_blocks_v4_ssz(
             &ProduceBlockV4Response::BlockAndEnvelope(contents),
@@ -1646,7 +1662,10 @@ mod tests {
             let slot = Slot::new(1);
             let block = self_build_block(&test_harness.harness.spec);
             let contents = local_contents(&block);
-            let payload_root = contents.execution_payload_envelope.payload.tree_hash_root();
+            let payload_root = contents
+                .execution_payload_envelope
+                .payload()
+                .tree_hash_root();
 
             // Model a distributed store returning the cluster's decision, which may be another
             // operator's self-build or an external bid, instead of the local candidate.
@@ -1798,7 +1817,10 @@ mod tests {
         let slot = Slot::new(1);
         let block = self_build_block(&test_harness.harness.spec);
         let contents = local_contents(&block);
-        let expected_payload_root = contents.execution_payload_envelope.payload.tree_hash_root();
+        let expected_payload_root = contents
+            .execution_payload_envelope
+            .payload()
+            .tree_hash_root();
 
         let mock_ssz_1 = test_harness
             .bn1()
@@ -1964,7 +1986,7 @@ mod tests {
             .lock()
             .unwrap();
         assert_eq!(published.len(), 1);
-        assert_eq!(published[0].message, envelope);
+        assert_eq!(published[0].message(), envelope.to_ref());
     }
 
     #[tokio::test]
@@ -1977,7 +1999,7 @@ mod tests {
         // bid was won by a builder. The builder reveals the envelope, so the proposal must succeed
         // without the VC fetching or publishing one.
         let block = BeaconBlock::empty(&test_harness.harness.spec);
-        let envelope = ExecutionPayloadEnvelope::empty();
+        let envelope = ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas::empty());
 
         test_harness
             .harness
@@ -2149,7 +2171,7 @@ mod tests {
 
         let slot = Slot::new(1);
         let validator_pubkey = test_harness.harness.pubkeys[0];
-        let envelope = ExecutionPayloadEnvelope::empty();
+        let envelope = ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas::empty());
 
         test_harness
             .harness

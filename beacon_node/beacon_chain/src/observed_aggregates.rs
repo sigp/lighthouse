@@ -118,7 +118,7 @@ pub trait SubsetItem {
 /// Convert a progressive aggregation bitfield (Gloas, EIP-7916) to a bounded `BitList` for subset
 /// comparison. Valid Gloas attestations have at most `MaxValidatorsPerSlot` aggregation bits.
 fn progressive_bits_to_bitlist<E: EthSpec>(
-    bits: &ProgressiveBitList,
+    bits: &ProgressiveBitList<E::MaxValidatorsPerSlot>,
 ) -> Result<BitList<E::MaxValidatorsPerSlot>, ssz::BitfieldError> {
     BitList::from_bytes(bits.clone().into_bytes())
 }

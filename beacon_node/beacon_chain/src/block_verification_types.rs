@@ -142,7 +142,7 @@ impl<E: EthSpec> RangeSyncBlock<E> {
     /// In the `None` case, we cannot guarantee that the payload is empty until we
     /// process the block that builds on top of this block.
     ///
-    /// Expects `block.canonical_root() == envelope.beacon_block_root` as they are coupled.
+    /// Expects `block.canonical_root() == envelope.beacon_block_root()` as they are coupled.
     /// Caller must ensure that `block_root == block.canonical_root()`.
     pub fn new_gloas(
         block_root: Hash256,
@@ -554,7 +554,6 @@ mod tests {
     use super::*;
     use crate::custody_context::NodeCustodyType;
     use crate::test_utils::test_custody_context;
-    use bls::Signature;
     use types::{BeaconBlockGloas, EmptyBlock, Spec};
 
     type E = Spec;
@@ -564,9 +563,8 @@ mod tests {
     #[test]
     fn range_sync_block_new_rejects_gloas_block() {
         let spec = Arc::new(Spec::default_spec());
-        let block = Arc::new(SignedBeaconBlock::from_block(
+        let block = Arc::new(SignedBeaconBlock::with_empty_signature(
             BeaconBlockGloas::empty(&spec).into(),
-            Signature::empty(),
         ));
         let custody_context = test_custody_context::<E>(NodeCustodyType::Supernode, spec);
 

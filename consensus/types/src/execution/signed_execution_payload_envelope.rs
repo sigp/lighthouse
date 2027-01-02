@@ -1,53 +1,142 @@
 use crate::{
     Address, BeaconState, BeaconStateError, BlockAccessList, ChainSpec, Domain, Epoch, EthSpec,
-    ExecutionBlockHash, ExecutionPayloadEnvelope, ExecutionPayloadGloas, ExecutionRequestsGloas,
-    Fork, ForkName, Hash256, ProgressiveTransactions, ProgressiveWithdrawals, SignedRoot, Slot,
+    ExecutionBlockHash, ExecutionPayloadEnvelope, ExecutionPayloadEnvelopeGloas,
+    ExecutionPayloadEnvelopeHeze, ExecutionPayloadEnvelopeIzar, ExecutionPayloadEnvelopeRef,
+    ExecutionPayloadEnvelopeRefMut, ExecutionPayloadGloas, ExecutionRequestsGloas,
+    ExecutionRequestsHeze, ExecutionRequestsIzar, ExecutionRequestsRef, Fork, ForkName,
+    ForkVersionDecode, Hash256, ProgressiveTransactions, ProgressiveWithdrawals, SignedRoot, Slot,
     Uint256, consts::gloas::BUILDER_INDEX_SELF_BUILD,
 };
 use bls::{PublicKey, Signature};
-use context_deserialize::context_deserialize;
+use context_deserialize::{ContextDeserialize, context_deserialize};
 use educe::Educe;
-use serde::{Deserialize, Serialize};
-use ssz::Encode;
+use serde::{Deserialize, Deserializer, Serialize};
+use ssz::{Decode, Encode, read_offset};
 use ssz_derive::{Decode, Encode};
 use ssz_types::{FixedVector, VariableList};
+use superstruct::superstruct;
 use tree_hash_derive::TreeHash;
 
+#[superstruct(
+    variants(Gloas, Heze, Izar),
+    variant_attributes(
+        derive(Debug, Clone, Serialize, Deserialize, Encode, Decode, TreeHash, Educe),
+        educe(PartialEq, Hash(bound(E: EthSpec))),
+        serde(bound = "E: EthSpec"),
+        cfg_attr(
+            feature = "arbitrary",
+            derive(arbitrary::Arbitrary),
+            arbitrary(bound = "E: EthSpec"),
+        ),
+        context_deserialize(ForkName),
+    )
+)]
 #[cfg_attr(
     feature = "arbitrary",
     derive(arbitrary::Arbitrary),
     arbitrary(bound = "E: EthSpec")
 )]
-#[derive(Debug, Clone, Serialize, Encode, Decode, Deserialize, TreeHash, Educe)]
+#[derive(Debug, Clone, Serialize, Encode, TreeHash, Educe)]
 #[educe(PartialEq, Hash(bound(E: EthSpec)))]
-#[serde(bound = "E: EthSpec")]
-#[context_deserialize(ForkName)]
+#[serde(bound = "E: EthSpec", untagged)]
+#[ssz(enum_behaviour = "transparent")]
+#[tree_hash(enum_behaviour = "transparent")]
 pub struct SignedExecutionPayloadEnvelope<E: EthSpec> {
+    #[superstruct(flatten)]
     pub message: ExecutionPayloadEnvelope<E>,
     pub signature: Signature,
 }
 
 impl<E: EthSpec> SignedExecutionPayloadEnvelope<E> {
-    /// Returns the minimum SSZ-encoded size (all variable-length fields empty).
+    /// Create a new `SignedExecutionPayloadEnvelope` from an `ExecutionPayloadEnvelope` and
+    /// `Signature`.
+    pub fn from_envelope(envelope: ExecutionPayloadEnvelope<E>, signature: Signature) -> Self {
+        match envelope {
+            ExecutionPayloadEnvelope::Gloas(message) => {
+                Self::Gloas(SignedExecutionPayloadEnvelopeGloas { message, signature })
+            }
+            ExecutionPayloadEnvelope::Heze(message) => {
+                Self::Heze(SignedExecutionPayloadEnvelopeHeze { message, signature })
+            }
+            ExecutionPayloadEnvelope::Izar(message) => {
+                Self::Izar(SignedExecutionPayloadEnvelopeIzar { message, signature })
+            }
+        }
+    }
+
+    /// Destructure into the `ExecutionPayloadEnvelope` and `Signature`.
+    pub fn deconstruct(self) -> (ExecutionPayloadEnvelope<E>, Signature) {
+        match self {
+            Self::Gloas(inner) => (
+                ExecutionPayloadEnvelope::Gloas(inner.message),
+                inner.signature,
+            ),
+            Self::Heze(inner) => (
+                ExecutionPayloadEnvelope::Heze(inner.message),
+                inner.signature,
+            ),
+            Self::Izar(inner) => (
+                ExecutionPayloadEnvelope::Izar(inner.message),
+                inner.signature,
+            ),
+        }
+    }
+
+    /// The envelope message as a fork-agnostic reference.
+    pub fn message(&self) -> ExecutionPayloadEnvelopeRef<'_, E> {
+        match self {
+            Self::Gloas(inner) => ExecutionPayloadEnvelopeRef::Gloas(&inner.message),
+            Self::Heze(inner) => ExecutionPayloadEnvelopeRef::Heze(&inner.message),
+            Self::Izar(inner) => ExecutionPayloadEnvelopeRef::Izar(&inner.message),
+        }
+    }
+
+    /// Accessor for the envelope's `message` as a mutable reference (for testing only).
+    pub fn message_mut(&mut self) -> ExecutionPayloadEnvelopeRefMut<'_, E> {
+        match self {
+            Self::Gloas(inner) => ExecutionPayloadEnvelopeRefMut::Gloas(&mut inner.message),
+            Self::Heze(inner) => ExecutionPayloadEnvelopeRefMut::Heze(&mut inner.message),
+            Self::Izar(inner) => ExecutionPayloadEnvelopeRefMut::Izar(&mut inner.message),
+        }
+    }
+
+    pub fn payload(&self) -> &ExecutionPayloadGloas<E> {
+        self.message().payload()
+    }
+
+    pub fn execution_requests(&self) -> ExecutionRequestsRef<'_, E> {
+        self.message().execution_requests()
+    }
+
+    pub fn builder_index(&self) -> u64 {
+        self.message().builder_index()
+    }
+
+    pub fn parent_beacon_block_root(&self) -> Hash256 {
+        self.message().parent_beacon_block_root()
+    }
+
+    /// Returns the minimum SSZ-encoded size of any variant (all variable-length fields empty).
     pub fn min_size() -> usize {
-        Self {
-            message: ExecutionPayloadEnvelope::empty(),
+        SignedExecutionPayloadEnvelopeGloas::<E> {
+            message: ExecutionPayloadEnvelopeGloas::empty(),
             signature: Signature::empty(),
         }
         .as_ssz_bytes()
         .len()
     }
 
-    /// Returns the maximum SSZ-encoded size.
+    /// Returns the maximum SSZ-encoded size of the Gloas variant. The later variants can be slightly
+    /// larger, but the network limit is far below this.
     #[allow(clippy::arithmetic_side_effects)]
     pub fn max_size() -> usize {
         // Signature is fixed-size, so the variable-length delta is entirely from the envelope.
-        Self::min_size() + ExecutionPayloadEnvelope::<E>::max_size()
-            - ExecutionPayloadEnvelope::<E>::min_size()
+        Self::min_size() + ExecutionPayloadEnvelopeGloas::<E>::max_size()
+            - ExecutionPayloadEnvelopeGloas::<E>::min_size()
     }
 
     pub fn slot(&self) -> Slot {
-        self.message.slot()
+        self.message().slot()
     }
 
     pub fn epoch(&self) -> Epoch {
@@ -55,11 +144,11 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelope<E> {
     }
 
     pub fn beacon_block_root(&self) -> Hash256 {
-        self.message.beacon_block_root
+        self.message().beacon_block_root()
     }
 
     pub fn block_hash(&self) -> ExecutionBlockHash {
-        self.message.payload.block_hash
+        self.payload().block_hash
     }
 
     /// Verify `self.signature`.
@@ -79,9 +168,9 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelope<E> {
             genesis_validators_root,
         );
 
-        let message = self.message.signing_root(domain);
+        let message = self.message().signing_root(domain);
 
-        self.signature.verify(pubkey, message)
+        self.signature().verify(pubkey, message)
     }
 
     /// Verify `self.signature` using keys drawn from the beacon state.
@@ -90,7 +179,7 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelope<E> {
         state: &BeaconState<E>,
         spec: &ChainSpec,
     ) -> Result<bool, BeaconStateError> {
-        let builder_index = self.message.builder_index;
+        let builder_index = self.builder_index();
 
         let pubkey_bytes = if builder_index == BUILDER_INDEX_SELF_BUILD {
             let validator_index = state.latest_block_header().proposer_index;
@@ -110,6 +199,56 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelope<E> {
             state.genesis_validators_root(),
             spec,
         ))
+    }
+}
+
+impl<E: EthSpec> ForkVersionDecode for SignedExecutionPayloadEnvelope<E> {
+    fn from_ssz_bytes_by_fork(bytes: &[u8], fork_name: ForkName) -> Result<Self, ssz::DecodeError> {
+        match fork_name {
+            ForkName::Base
+            | ForkName::Altair
+            | ForkName::Bellatrix
+            | ForkName::Capella
+            | ForkName::Deneb
+            | ForkName::Electra
+            | ForkName::Fulu => Err(ssz::DecodeError::BytesInvalid(format!(
+                "unsupported fork for SignedExecutionPayloadEnvelope: {fork_name}"
+            ))),
+            ForkName::Gloas => {
+                SignedExecutionPayloadEnvelopeGloas::from_ssz_bytes(bytes).map(Self::Gloas)
+            }
+            ForkName::Heze => {
+                SignedExecutionPayloadEnvelopeHeze::from_ssz_bytes(bytes).map(Self::Heze)
+            }
+            ForkName::Izar => {
+                SignedExecutionPayloadEnvelopeIzar::from_ssz_bytes(bytes).map(Self::Izar)
+            }
+        }
+    }
+}
+
+impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for SignedExecutionPayloadEnvelope<E> {
+    fn context_deserialize<D>(deserializer: D, context: ForkName) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(match context {
+            ForkName::Base
+            | ForkName::Altair
+            | ForkName::Bellatrix
+            | ForkName::Capella
+            | ForkName::Deneb
+            | ForkName::Electra
+            | ForkName::Fulu => {
+                return Err(serde::de::Error::custom(format!(
+                    "SignedExecutionPayloadEnvelope failed to deserialize: unsupported fork '{}'",
+                    context
+                )));
+            }
+            ForkName::Gloas => Self::Gloas(Deserialize::deserialize(deserializer)?),
+            ForkName::Heze => Self::Heze(Deserialize::deserialize(deserializer)?),
+            ForkName::Izar => Self::Izar(Deserialize::deserialize(deserializer)?),
+        })
     }
 }
 
@@ -148,12 +287,16 @@ pub struct ExecutionPayloadHeaderGloas<E: EthSpec> {
     pub slot_number: Slot,
 }
 
+/// The position of `slot_number` in an SSZ `ExecutionPayloadHeaderGloas`: the size of the fields
+/// before it, with 4 bytes for the offset of `extra_data`.
+const HEADER_SLOT_OFFSET: usize = 520;
+
 /// The prunable fields of a Gloas execution payload.
 ///
 /// The remaining payload fields are retained in [`ExecutionPayloadHeaderGloas`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
 pub struct ExecutionPayloadBody<E: EthSpec> {
-    pub transactions: ProgressiveTransactions,
+    pub transactions: ProgressiveTransactions<E>,
     pub withdrawals: ProgressiveWithdrawals<E>,
     pub block_access_list: BlockAccessList,
 }
@@ -194,7 +337,7 @@ impl<E: EthSpec> From<&ExecutionPayloadGloas<E>> for ExecutionPayloadHeaderGloas
 impl<E: EthSpec> ExecutionPayloadHeaderGloas<E> {
     pub fn into_payload(
         self,
-        transactions: ProgressiveTransactions,
+        transactions: ProgressiveTransactions<E>,
         withdrawals: ProgressiveWithdrawals<E>,
         block_access_list: BlockAccessList,
     ) -> ExecutionPayloadGloas<E> {
@@ -226,12 +369,21 @@ impl<E: EthSpec> ExecutionPayloadHeaderGloas<E> {
 ///
 /// The execution payload body is stored separately and can be pruned after finalization. The
 /// summary retains enough information to reconstruct the envelope from a body returned by the EL.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
+#[superstruct(
+    variants(Gloas, Heze, Izar),
+    variant_attributes(derive(Debug, Clone, PartialEq, Encode, Decode),)
+)]
+#[derive(Debug, Clone, PartialEq, Encode)]
+#[ssz(enum_behaviour = "transparent")]
 pub struct SignedExecutionPayloadEnvelopeSummary<E: EthSpec> {
     pub payload_header: ExecutionPayloadHeaderGloas<E>,
-    pub execution_requests: ExecutionRequestsGloas<E>,
+    #[superstruct(flatten)]
+    pub execution_requests: ExecutionRequests<E>,
+    #[superstruct(getter(copy))]
     pub builder_index: u64,
+    #[superstruct(getter(copy))]
     pub beacon_block_root: Hash256,
+    #[superstruct(getter(copy))]
     pub parent_beacon_block_root: Hash256,
     pub signature: Signature,
 }
@@ -240,50 +392,144 @@ impl<E: EthSpec> From<&SignedExecutionPayloadEnvelope<E>>
     for SignedExecutionPayloadEnvelopeSummary<E>
 {
     fn from(envelope: &SignedExecutionPayloadEnvelope<E>) -> Self {
-        Self {
-            payload_header: (&envelope.message.payload).into(),
-            execution_requests: envelope.message.execution_requests.clone(),
-            builder_index: envelope.message.builder_index,
-            beacon_block_root: envelope.message.beacon_block_root,
-            parent_beacon_block_root: envelope.message.parent_beacon_block_root,
-            signature: envelope.signature.clone(),
+        match envelope {
+            SignedExecutionPayloadEnvelope::Gloas(envelope) => {
+                Self::Gloas(SignedExecutionPayloadEnvelopeSummaryGloas {
+                    payload_header: (&envelope.message.payload).into(),
+                    execution_requests: envelope.message.execution_requests.clone(),
+                    builder_index: envelope.message.builder_index,
+                    beacon_block_root: envelope.message.beacon_block_root,
+                    parent_beacon_block_root: envelope.message.parent_beacon_block_root,
+                    signature: envelope.signature.clone(),
+                })
+            }
+            SignedExecutionPayloadEnvelope::Heze(envelope) => {
+                Self::Heze(SignedExecutionPayloadEnvelopeSummaryHeze {
+                    payload_header: (&envelope.message.payload).into(),
+                    execution_requests: envelope.message.execution_requests.clone(),
+                    builder_index: envelope.message.builder_index,
+                    beacon_block_root: envelope.message.beacon_block_root,
+                    parent_beacon_block_root: envelope.message.parent_beacon_block_root,
+                    signature: envelope.signature.clone(),
+                })
+            }
+            SignedExecutionPayloadEnvelope::Izar(envelope) => {
+                Self::Izar(SignedExecutionPayloadEnvelopeSummaryIzar {
+                    payload_header: (&envelope.message.payload).into(),
+                    execution_requests: envelope.message.execution_requests.clone(),
+                    builder_index: envelope.message.builder_index,
+                    beacon_block_root: envelope.message.beacon_block_root,
+                    parent_beacon_block_root: envelope.message.parent_beacon_block_root,
+                    signature: envelope.signature.clone(),
+                })
+            }
         }
     }
 }
 
 impl<E: EthSpec> SignedExecutionPayloadEnvelopeSummary<E> {
+    /// The fork is the one of the slot in the payload header.
+    pub fn from_ssz_bytes(bytes: &[u8], spec: &ChainSpec) -> Result<Self, ssz::DecodeError> {
+        // The payload header is the first variable-length field, so its offset is first.
+        let header_offset = read_offset(bytes)?;
+        let slot_bytes = header_offset
+            .checked_add(HEADER_SLOT_OFFSET)
+            .and_then(|start| bytes.get(start..))
+            .and_then(|bytes| bytes.get(..<Slot as Decode>::ssz_fixed_len()))
+            .ok_or(ssz::DecodeError::OffsetOutOfBounds(header_offset))?;
+        let fork_name = spec.fork_name_at_slot::<E>(Slot::from_ssz_bytes(slot_bytes)?);
+        match fork_name {
+            ForkName::Base
+            | ForkName::Altair
+            | ForkName::Bellatrix
+            | ForkName::Capella
+            | ForkName::Deneb
+            | ForkName::Electra
+            | ForkName::Fulu => Err(ssz::DecodeError::BytesInvalid(format!(
+                "unsupported fork for SignedExecutionPayloadEnvelopeSummary: {fork_name}"
+            ))),
+            ForkName::Gloas => {
+                SignedExecutionPayloadEnvelopeSummaryGloas::from_ssz_bytes(bytes).map(Self::Gloas)
+            }
+            ForkName::Heze => {
+                SignedExecutionPayloadEnvelopeSummaryHeze::from_ssz_bytes(bytes).map(Self::Heze)
+            }
+            ForkName::Izar => {
+                SignedExecutionPayloadEnvelopeSummaryIzar::from_ssz_bytes(bytes).map(Self::Izar)
+            }
+        }
+    }
+
     pub fn block_hash(&self) -> ExecutionBlockHash {
-        self.payload_header.block_hash
+        self.payload_header().block_hash
     }
 
     pub fn slot(&self) -> Slot {
-        self.payload_header.slot_number
+        self.payload_header().slot_number
+    }
+
+    pub fn execution_requests(&self) -> ExecutionRequestsRef<'_, E> {
+        match self {
+            Self::Gloas(inner) => ExecutionRequestsRef::Gloas(&inner.execution_requests),
+            Self::Heze(inner) => ExecutionRequestsRef::Heze(&inner.execution_requests),
+            Self::Izar(inner) => ExecutionRequestsRef::Izar(&inner.execution_requests),
+        }
     }
 
     pub fn into_envelope(
         self,
         payload_body: ExecutionPayloadBody<E>,
     ) -> SignedExecutionPayloadEnvelope<E> {
-        let payload = self.payload_header.into_payload(
-            payload_body.transactions,
-            payload_body.withdrawals,
-            payload_body.block_access_list,
-        );
-        SignedExecutionPayloadEnvelope {
-            message: ExecutionPayloadEnvelope {
-                payload,
-                execution_requests: self.execution_requests,
-                builder_index: self.builder_index,
-                beacon_block_root: self.beacon_block_root,
-                parent_beacon_block_root: self.parent_beacon_block_root,
-            },
-            signature: self.signature,
+        let payload = |header: ExecutionPayloadHeaderGloas<E>| {
+            header.into_payload(
+                payload_body.transactions,
+                payload_body.withdrawals,
+                payload_body.block_access_list,
+            )
+        };
+        match self {
+            Self::Gloas(summary) => {
+                SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
+                    message: ExecutionPayloadEnvelopeGloas {
+                        payload: payload(summary.payload_header),
+                        execution_requests: summary.execution_requests,
+                        builder_index: summary.builder_index,
+                        beacon_block_root: summary.beacon_block_root,
+                        parent_beacon_block_root: summary.parent_beacon_block_root,
+                    },
+                    signature: summary.signature,
+                })
+            }
+            Self::Heze(summary) => {
+                SignedExecutionPayloadEnvelope::Heze(SignedExecutionPayloadEnvelopeHeze {
+                    message: ExecutionPayloadEnvelopeHeze {
+                        payload: payload(summary.payload_header),
+                        execution_requests: summary.execution_requests,
+                        builder_index: summary.builder_index,
+                        beacon_block_root: summary.beacon_block_root,
+                        parent_beacon_block_root: summary.parent_beacon_block_root,
+                    },
+                    signature: summary.signature,
+                })
+            }
+            Self::Izar(summary) => {
+                SignedExecutionPayloadEnvelope::Izar(SignedExecutionPayloadEnvelopeIzar {
+                    message: ExecutionPayloadEnvelopeIzar {
+                        payload: payload(summary.payload_header),
+                        execution_requests: summary.execution_requests,
+                        builder_index: summary.builder_index,
+                        beacon_block_root: summary.beacon_block_root,
+                        parent_beacon_block_root: summary.parent_beacon_block_root,
+                    },
+                    signature: summary.signature,
+                })
+            }
         }
     }
 
     pub fn into_envelope_from_payload_body(
         self,
-        transactions: ProgressiveTransactions,
+        transactions: ProgressiveTransactions<E>,
         withdrawals: ProgressiveWithdrawals<E>,
         block_access_list: BlockAccessList,
     ) -> SignedExecutionPayloadEnvelope<E> {
@@ -294,10 +540,67 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelopeSummary<E> {
         })
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Spec;
 
-    ssz_and_tree_hash_tests!(SignedExecutionPayloadEnvelope<Spec>);
+    ssz_and_tree_hash_tests!(SignedExecutionPayloadEnvelopeGloas<Spec>);
+}
+
+#[cfg(test)]
+mod heze_tests {
+    use super::*;
+    use crate::Spec;
+
+    ssz_and_tree_hash_tests!(SignedExecutionPayloadEnvelopeHeze<Spec>);
+}
+
+#[cfg(test)]
+mod izar_tests {
+    use super::*;
+    use crate::Spec;
+
+    ssz_and_tree_hash_tests!(SignedExecutionPayloadEnvelopeIzar<Spec>);
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+    use crate::{ExecutionRequests, MainnetEthSpec};
+
+    type E = MainnetEthSpec;
+
+    /// Fails if a field of the header changes the position of its slot.
+    #[test]
+    fn round_trip_uses_the_fork_of_the_slot() {
+        let mut spec = ForkName::Gloas.make_genesis_spec(E::default_spec());
+        spec.heze_fork_epoch = Some(Epoch::new(1));
+        spec.izar_fork_epoch = Some(Epoch::new(2));
+        for (fork, epoch) in [
+            (ForkName::Gloas, 0),
+            (ForkName::Heze, 1),
+            (ForkName::Izar, 2),
+        ] {
+            let payload = ExecutionPayloadGloas {
+                slot_number: Epoch::new(epoch).start_slot(E::slots_per_epoch()),
+                ..Default::default()
+            };
+            let requests = ExecutionRequests::empty(fork).unwrap();
+            let root = Hash256::ZERO;
+            let envelope =
+                ExecutionPayloadEnvelope::new(fork, payload, requests, 0, root, root).unwrap();
+            let envelope =
+                SignedExecutionPayloadEnvelope::<E>::from_envelope(envelope, Signature::empty());
+            let summary = SignedExecutionPayloadEnvelopeSummary::from(&envelope);
+            assert_eq!(
+                SignedExecutionPayloadEnvelopeSummary::from_ssz_bytes(
+                    &summary.as_ssz_bytes(),
+                    &spec
+                ),
+                Ok(summary)
+            );
+        }
+    }
 }
