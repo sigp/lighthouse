@@ -1,6 +1,7 @@
 use std::{
     collections::HashSet,
     hash::{Hash, Hasher},
+    sync::Arc,
 };
 
 use bls::{AggregateSignature, SecretKey, Signature};
@@ -100,7 +101,7 @@ pub struct Attestation<E: EthSpec> {
     pub signature: AggregateSignature,
     // [Modified in Izar:EIP8530:EIP8558]
     #[superstruct(only(Izar), partial_getter(rename = "signature_izar"))]
-    pub signature: XmssSignatures<E>,
+    pub signature: Arc<XmssSignatures<E>>,
     #[superstruct(only(Electra, Gloas, Izar))]
     pub committee_bits: BitVector<E::MaxCommitteesPerSlot>,
 }
@@ -148,7 +149,7 @@ impl<E: EthSpec> Attestation<E> {
                     target,
                 },
                 committee_bits,
-                signature: XmssSignatures::<E>::empty(),
+                signature: Arc::new(XmssSignatures::<E>::empty()),
             }))
         } else if spec.fork_name_at_slot::<E>(slot).gloas_enabled() {
             let mut committee_bits: BitVector<E::MaxCommitteesPerSlot> = BitVector::default();

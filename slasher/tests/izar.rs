@@ -23,7 +23,7 @@ fn attestation(source: u64, target: u64, target_root: u64) -> IndexedAttestation
     IndexedAttestationIzar {
         attesting_indices: vec![7].try_into().unwrap(),
         data: attestation.data().clone(),
-        signature: vec![XmssSignature::empty()].try_into().unwrap(),
+        signature: std::sync::Arc::new(vec![XmssSignature::empty()].try_into().unwrap()),
     }
 }
 

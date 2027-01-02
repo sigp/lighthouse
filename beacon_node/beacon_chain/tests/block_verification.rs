@@ -1106,7 +1106,7 @@ async fn invalid_signature_attester_slashing() {
                 let attestation = IndexedAttestationIzar {
                     attesting_indices: ssz_types::ProgressiveVariableList::new(vec![0]).unwrap(),
                     data: slashing.attestation_1.data,
-                    signature: XmssSignatures::<E>::empty(),
+                    signature: Arc::new(XmssSignatures::<E>::empty()),
                 };
                 blk.attester_slashings
                     .push(AttesterSlashingIzar {

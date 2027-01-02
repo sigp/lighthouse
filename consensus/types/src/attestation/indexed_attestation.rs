@@ -1,6 +1,7 @@
 use std::{
     hash::{Hash, Hasher},
     slice::Iter,
+    sync::Arc,
 };
 
 use bls::AggregateSignature;
@@ -80,7 +81,7 @@ pub struct IndexedAttestation<E: EthSpec> {
     pub signature: AggregateSignature,
     // [Modified in Izar:EIP8530:EIP8558]
     #[superstruct(only(Izar), partial_getter(rename = "signature_izar"))]
-    pub signature: XmssSignatures<E>,
+    pub signature: Arc<XmssSignatures<E>>,
 }
 
 impl<E: EthSpec> IndexedAttestation<E> {

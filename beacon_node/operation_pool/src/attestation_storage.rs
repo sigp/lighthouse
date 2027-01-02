@@ -3,6 +3,7 @@ use bls::AggregateSignature;
 use itertools::Itertools;
 use ssz::{BitList, BitVector, ProgressiveBitList};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use superstruct::superstruct;
 use typenum::Unsigned;
 use types::{
@@ -41,7 +42,7 @@ pub struct CompactIndexedAttestation<E: EthSpec> {
     #[superstruct(only(Base, Electra, Gloas), partial_getter(rename = "signature_bls"))]
     pub signature: AggregateSignature,
     #[superstruct(only(Izar), partial_getter(rename = "signature_izar"))]
-    pub signature: XmssSignatures<E>,
+    pub signature: Arc<XmssSignatures<E>>,
     #[superstruct(only(Electra, Gloas, Izar))]
     pub committee_bits: BitVector<E::MaxCommitteesPerSlot>,
 }
