@@ -73,7 +73,7 @@ pub fn core_topics_to_subscribe<E: EthSpec>(
             }
         }
 
-        if opts.enable_light_client_server {
+        if opts.enable_light_client_server && !fork_name.izar_enabled() {
             topics.push(GossipKind::LightClientFinalityUpdate);
             topics.push(GossipKind::LightClientOptimisticUpdate);
         }
@@ -596,8 +596,6 @@ mod tests {
             GossipKind::ProposerSlashing,
             GossipKind::AttesterSlashing,
             GossipKind::SignedContributionAndProof,
-            GossipKind::LightClientFinalityUpdate,
-            GossipKind::LightClientOptimisticUpdate,
             GossipKind::BlsToExecutionChange,
         ];
         for subnet in s {
@@ -610,6 +608,29 @@ mod tests {
                 "Should contain {:?}",
                 expected_topic
             );
+        }
+    }
+
+    #[test]
+    fn test_light_client_topics_removed_at_izar() {
+        let spec = get_spec();
+        let s = HashSet::from_iter([1, 2].map(DataColumnSubnetId::new));
+        let mut topic_config = get_topic_config(&s);
+        topic_config.enable_light_client_server = true;
+        let light_client_topics = [
+            GossipKind::LightClientFinalityUpdate,
+            GossipKind::LightClientOptimisticUpdate,
+        ];
+
+        let heze = core_topics_to_subscribe::<E>(ForkName::Heze, &topic_config, &spec);
+        assert!(light_client_topics.iter().all(|t| heze.contains(t)));
+
+        let izar = core_topics_to_subscribe::<E>(ForkName::Izar, &topic_config, &spec);
+        assert!(light_client_topics.iter().all(|t| !izar.contains(t)));
+
+        for kind in light_client_topics {
+            let topic = GossipTopic::new(kind, GossipEncoding::default(), [0; 4]);
+            assert!(!is_fork_non_core_topic(&topic, ForkName::Izar));
         }
     }
 }
