@@ -489,6 +489,15 @@ impl<E: EthSpec> MockBeaconNode<E> {
 
     /// Mocks `POST /eth/v2/beacon/blocks` (SSZ)
     pub fn mock_post_beacon_blocks_v2_ssz(&mut self, fork_name: ForkName) -> Mock {
+        self.mock_post_beacon_blocks_v2_ssz_with_delay(fork_name, Duration::from_secs(0))
+    }
+
+    /// Mocks `POST /eth/v2/beacon/blocks` (SSZ) with a `delay`.
+    pub fn mock_post_beacon_blocks_v2_ssz_with_delay(
+        &mut self,
+        fork_name: ForkName,
+        delay: Duration,
+    ) -> Mock {
         let path_pattern = Regex::new(r"^/eth/v2/beacon/blocks$").unwrap();
 
         let received_full_blocks = Arc::clone(&self.received_full_blocks);
@@ -498,12 +507,25 @@ impl<E: EthSpec> MockBeaconNode<E> {
             .match_header("content-type", "application/octet-stream")
             .with_status(200)
             .with_body_from_request(move |request| {
+                std::thread::sleep(delay);
                 let body = request.body().expect("Failed to get request body");
                 let block = PublishBlockRequest::<E>::from_ssz_bytes(body, fork_name)
                     .expect("Failed to deserialize PublishBlockRequest from SSZ");
                 received_full_blocks.lock().unwrap().push(block);
                 vec![]
             })
+            .create()
+    }
+
+    /// Mocks `POST /eth/v2/beacon/blocks` (SSZ) returning error.
+    pub fn mock_post_beacon_blocks_v2_ssz_error(&mut self) -> Mock {
+        let path_pattern = Regex::new(r"^/eth/v2/beacon/blocks$").unwrap();
+
+        self.server
+            .mock("POST", Matcher::Regex(path_pattern.to_string()))
+            .match_header("content-type", "application/octet-stream")
+            .with_status(503)
+            .with_body(r#"{"message":"Service unavailable"}"#)
             .create()
     }
 
@@ -730,6 +752,38 @@ impl<E: EthSpec> MockBeaconNode<E> {
         self.post_beacon_execution_payload_envelope_ssz_mock(true)
             .with_status(500)
             .with_body(r#"{"message":"Internal server error"}"#)
+            .create()
+    }
+
+    /// Mocks `POST /eth/v1/beacon/execution_payload_envelopes` (SSZ), failing the first
+    /// `failures` requests and accepting later ones.
+    pub fn mock_post_beacon_execution_payload_envelope_ssz_fail_first(
+        &mut self,
+        failures: usize,
+    ) -> Mock {
+        let attempts = Arc::new(Mutex::new(0usize));
+        let attempts_for_status = Arc::clone(&attempts);
+        let execution_payload_envelope = Arc::clone(&self.execution_payload_envelope);
+
+        self.post_beacon_execution_payload_envelope_ssz_mock(false)
+            .with_status_code_from_request(move |_| {
+                let mut attempts = attempts_for_status.lock().unwrap();
+                *attempts += 1;
+                if *attempts <= failures { 500 } else { 200 }
+            })
+            .with_body_from_request(move |request| {
+                if *attempts.lock().unwrap() <= failures {
+                    return br#"{"message":"Internal server error"}"#.to_vec();
+                }
+                let body = request.body().expect("Failed to get request body");
+                let envelope = SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes_by_fork(
+                    body,
+                    request_fork(request),
+                )
+                .expect("Failed to deserialize SignedExecutionPayloadEnvelope from SSZ");
+                execution_payload_envelope.lock().unwrap().push(envelope);
+                vec![]
+            })
             .create()
     }
 

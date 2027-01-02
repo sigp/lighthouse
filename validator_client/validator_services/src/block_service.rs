@@ -1,5 +1,7 @@
 use crate::request_auth_cache::RequestAuthCache;
-use beacon_node_fallback::{ApiTopic, BeaconNodeFallback, Error as FallbackError, Errors};
+use beacon_node_fallback::{
+    ApiTopic, BeaconNodeFallback, Error as FallbackError, Errors, PendingBroadcast,
+};
 use bls::PublicKeyBytes;
 use builder_store::BuilderStore;
 use builder_types::SignedRequestAuth;
@@ -220,25 +222,30 @@ pub struct ProposerFallback<T> {
 }
 
 impl<T: SlotClock> ProposerFallback<T> {
-    // Try `func` on `self.proposer_nodes` first. If that doesn't work, try `self.beacon_nodes`.
-    pub async fn request_proposers_first<F, Err, R>(&self, func: F) -> Result<(), Errors<Err>>
+    // Try `func` on `self.proposer_nodes` first. If every proposer node fails, try `self.beacon_nodes`.
+    pub async fn publish_proposers_first<F, O, Err, R>(
+        &self,
+        func: F,
+    ) -> Result<PendingBroadcast<Err>, Errors<Err>>
     where
-        F: Fn(BeaconNodeHttpClient) -> R + Clone,
-        R: Future<Output = Result<(), Err>>,
-        Err: Debug,
+        F: Fn(BeaconNodeHttpClient) -> R + Clone + Send + 'static,
+        R: Future<Output = Result<O, Err>> + Send + 'static,
+        O: Send + 'static,
+        Err: Debug + Send + 'static,
     {
-        // If there are proposer nodes, try calling `func` on them and return early if they are successful.
+        // If there are proposer nodes, try calling `func` on them and return early if any succeed.
         if let Some(proposer_nodes) = &self.proposer_nodes
-            && proposer_nodes
-                .request(ApiTopic::Blocks, func.clone())
+            && let Ok(pending) = proposer_nodes
+                .request_until_first_success(ApiTopic::Blocks, func.clone())
                 .await
-                .is_ok()
         {
-            return Ok(());
+            return Ok(pending);
         }
 
-        // If the proposer nodes failed, try on the non-proposer nodes.
-        self.beacon_nodes.request(ApiTopic::Blocks, func).await
+        // If every proposer node failed, try on the non-proposer nodes.
+        self.beacon_nodes
+            .request_until_first_success(ApiTopic::Blocks, func)
+            .await
     }
 
     // Try `func` on `self.beacon_nodes` first. If that doesn't work, try `self.proposer_nodes`.
@@ -284,6 +291,7 @@ pub struct Inner<S, T> {
 }
 
 /// The envelope, KZG proofs and blobs returned with a self-built block when `include_payload=true`.
+#[derive(Clone)]
 struct LocalPayloadContents<E: EthSpec> {
     envelope: ExecutionPayloadEnvelope<E>,
     kzg_proofs: KzgProofs<E>,
@@ -538,7 +546,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         unsigned_block: UnsignedBlock<S::E>,
         local_payload_root: Option<Hash256>,
         builder_url: Option<String>,
-    ) -> Result<Option<Hash256>, BlockError> {
+    ) -> Result<Option<(Hash256, PendingBroadcast<BlockError>)>, BlockError> {
         let signing_timer = validator_metrics::start_timer(&validator_metrics::BLOCK_SIGNING_TIMES);
 
         let res = self
@@ -577,16 +585,25 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             "Publishing signed block"
         );
 
-        // Publish block with first available beacon node.
-        //
         // Try the proposer nodes first, since we've likely gone to efforts to
         // protect them from DoS attacks and they're most likely to successfully
         // publish a block.
-        let builder_url_ref = builder_url.as_deref();
-        proposer_fallback
-            .request_proposers_first(|beacon_node| async {
-                self.publish_signed_block_contents(&signed_block, beacon_node, builder_url_ref)
-                    .await
+        let pending_block_posts = proposer_fallback
+            .publish_proposers_first({
+                let signed_block = signed_block.clone();
+                let builder_url = builder_url.clone();
+                move |beacon_node| {
+                    let signed_block = signed_block.clone();
+                    let builder_url = builder_url.clone();
+                    async move {
+                        Self::publish_signed_block_contents(
+                            &signed_block,
+                            beacon_node,
+                            builder_url.as_deref(),
+                        )
+                        .await
+                    }
+                }
             })
             .await?;
 
@@ -603,7 +620,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             SignedBlock::Full(block) => block.signed_block().canonical_root(),
             SignedBlock::Blinded(block) => block.canonical_root(),
         };
-        Ok(Some(block_root))
+        Ok(Some((block_root, pending_block_posts)))
     }
 
     #[instrument(
@@ -873,7 +890,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
 
         let local_payload_root = envelope_action.local_payload_root();
 
-        let Some(signed_block_root) = self_ref
+        let Some((signed_block_root, pending_block_posts)) = self_ref
             .sign_and_publish_block(
                 &proposer_fallback,
                 slot,
@@ -888,11 +905,47 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             return Ok(());
         };
 
+        // Finish leftover block posts concurrently with the envelope step.
+        let remaining_block_posts = !pending_block_posts.is_empty();
+        let envelope_fut = self_ref.publish_payload_envelope(
+            &proposer_fallback,
+            &envelope_action,
+            slot,
+            fork_name,
+            signed_block_root,
+            &validator_pubkey,
+        );
+        let (envelope_result, ()) = tokio::join!(envelope_fut, pending_block_posts.finish());
+        if envelope_result.is_ok() || !remaining_block_posts {
+            return envelope_result;
+        }
+        // The first envelope attempt failed and leftover block posts have now finished, so retry once.
+        self_ref
+            .publish_payload_envelope(
+                &proposer_fallback,
+                &envelope_action,
+                slot,
+                fork_name,
+                signed_block_root,
+                &validator_pubkey,
+            )
+            .await
+    }
+
+    async fn publish_payload_envelope(
+        &self,
+        proposer_fallback: &ProposerFallback<T>,
+        envelope_action: &EnvelopeAction<S::E>,
+        slot: Slot,
+        fork_name: ForkName,
+        signed_block_root: Hash256,
+        validator_pubkey: &PublicKeyBytes,
+    ) -> Result<(), BlockError> {
         match envelope_action {
-            EnvelopeAction::Skip => {}
+            EnvelopeAction::Skip => Ok(()),
             EnvelopeAction::Fetch(beacon_block_root) => {
                 // The producing node's cache is only useful if the local candidate was signed.
-                if beacon_block_root != signed_block_root {
+                if *beacon_block_root != signed_block_root {
                     debug!(
                         local_block_root = %beacon_block_root,
                         %signed_block_root,
@@ -900,14 +953,13 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                     );
                     return Ok(());
                 }
-                self_ref
-                    .fetch_sign_and_publish_payload_envelope(
-                        &proposer_fallback,
-                        slot,
-                        beacon_block_root,
-                        &validator_pubkey,
-                    )
-                    .await?;
+                self.fetch_sign_and_publish_payload_envelope(
+                    proposer_fallback,
+                    slot,
+                    *beacon_block_root,
+                    validator_pubkey,
+                )
+                .await
             }
             EnvelopeAction::Local(contents) => {
                 // A distributed validator store can sign a different block after consensus.
@@ -920,19 +972,16 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                     );
                     return Ok(());
                 }
-                self_ref
-                    .sign_and_publish_local_payload_envelope(
-                        &proposer_fallback,
-                        slot,
-                        fork_name,
-                        *contents,
-                        &validator_pubkey,
-                    )
-                    .await?;
+                self.sign_and_publish_local_payload_envelope(
+                    proposer_fallback,
+                    slot,
+                    fork_name,
+                    contents.as_ref().clone(),
+                    validator_pubkey,
+                )
+                .await
             }
         }
-
-        Ok(())
     }
 
     /// Fetch, sign, and publish the execution payload envelope for Gloas.
@@ -1080,25 +1129,31 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             kzg_proofs,
             blobs,
         };
-        let signed_contents = &signed_contents;
-
-        proposer_fallback
-            .request_proposers_first(|beacon_node| async move {
-                beacon_node
-                    .post_beacon_execution_payload_envelope_contents_ssz(
-                        signed_contents,
-                        fork_name,
-                        None,
-                    )
-                    .await
-                    .map_err(|e| {
-                        BlockError::Recoverable(format!(
-                            "Error publishing execution payload envelope: {:?}",
-                            e
-                        ))
-                    })
+        let pending_envelope_posts = proposer_fallback
+            .publish_proposers_first({
+                let signed_contents = signed_contents.clone();
+                move |beacon_node| {
+                    let signed_contents = signed_contents.clone();
+                    async move {
+                        beacon_node
+                            .post_beacon_execution_payload_envelope_contents_ssz(
+                                &signed_contents,
+                                fork_name,
+                                None,
+                            )
+                            .await
+                            .map_err(|e| {
+                                BlockError::Recoverable(format!(
+                                    "Error publishing execution payload envelope: {:?}",
+                                    e
+                                ))
+                            })
+                    }
+                }
             })
             .await?;
+
+        pending_envelope_posts.finish().await;
 
         info!(
             slot = slot.as_u64(),
@@ -1111,7 +1166,6 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
 
     #[instrument(skip_all)]
     async fn publish_signed_block_contents(
-        &self,
         signed_block: &SignedBlock<S::E>,
         beacon_node: BeaconNodeHttpClient,
         builder_url: Option<&str>,
@@ -1262,12 +1316,51 @@ mod tests {
             stateless_block_production: bool,
             proposer_node: Option<&MockBeaconNode<Spec>>,
         ) -> Self {
-            let harness = ValidatorClientHarness::new(num_validators).await;
+            Self::new_with_options(
+                num_validators,
+                stateless_block_production,
+                proposer_node.into_iter().collect(),
+                false,
+            )
+            .await
+        }
+
+        async fn new_broadcasting() -> Self {
+            Self::new_with_options(1, false, vec![], true).await
+        }
+
+        async fn new_broadcasting_stateless() -> Self {
+            Self::new_with_options(1, true, vec![], true).await
+        }
+
+        async fn new_broadcasting_with_proposer_nodes(
+            proposer_nodes: Vec<&MockBeaconNode<Spec>>,
+        ) -> Self {
+            Self::new_with_options(1, false, proposer_nodes, true).await
+        }
+
+        async fn new_with_options(
+            num_validators: usize,
+            stateless_block_production: bool,
+            proposer_nodes: Vec<&MockBeaconNode<Spec>>,
+            broadcast_blocks: bool,
+        ) -> Self {
+            let harness = if broadcast_blocks {
+                ValidatorClientHarness::new_broadcasting_blocks(num_validators).await
+            } else {
+                ValidatorClientHarness::new(num_validators).await
+            };
 
             // advance the time to Slot 1
             harness
                 .slot_clock
                 .advance_time(harness.spec.get_slot_duration());
+
+            let broadcast_topics = if broadcast_blocks {
+                vec![ApiTopic::Blocks]
+            } else {
+                vec![]
+            };
 
             let mut builder = BlockServiceBuilder::new()
                 .validator_store(Arc::new(RecordingValidatorStore::new(
@@ -1283,13 +1376,18 @@ mod tests {
                 )
                 .stateless_block_production(stateless_block_production);
 
-            if let Some(proposer_node) = proposer_node {
-                let candidate =
-                    CandidateBeaconNode::new(proposer_node.beacon_api_client.clone(), 0);
+            if !proposer_nodes.is_empty() {
+                let candidates = proposer_nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, proposer_node)| {
+                        CandidateBeaconNode::new(proposer_node.beacon_api_client.clone(), index)
+                    })
+                    .collect();
                 builder = builder.proposer_nodes(Arc::new(BeaconNodeFallback::new(
-                    vec![candidate],
+                    candidates,
                     BeaconNodeConfig::default(),
-                    vec![],
+                    broadcast_topics,
                     harness.spec.clone(),
                 )));
             }
@@ -2212,5 +2310,373 @@ mod tests {
         // first_success tries 2 times, so each BN is hit twice
         mock_post_envelope_1.expect(2).assert();
         mock_post_envelope_2.expect(2).assert();
+    }
+
+    fn mock_fetch_publish(
+        test_harness: &mut TestHarness,
+        slot: Slot,
+        block: &BeaconBlock<Spec>,
+        envelope: &ExecutionPayloadEnvelope<Spec>,
+    ) {
+        test_harness.bn1().mock_post_validator_blocks_v4_ssz(
+            &block_only(block),
+            false,
+            ForkName::Gloas,
+            slot,
+        );
+        test_harness
+            .bn1()
+            .mock_get_validator_execution_payload_envelope_ssz(
+                envelope,
+                slot,
+                block.canonical_root(),
+            );
+    }
+
+    #[tokio::test]
+    async fn broadcast_one_node_503_still_publishes_fetch_envelope() {
+        let mut test_harness = TestHarness::new_broadcasting().await;
+        let slot = Slot::new(1);
+        let block = self_build_block(&test_harness.harness.spec);
+        let envelope = ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas::empty());
+
+        mock_fetch_publish(&mut test_harness, slot, &block, &envelope);
+        let mock_post_block_1 = test_harness.bn1().mock_post_beacon_blocks_v2_ssz_error();
+        let mock_post_block_2 = test_harness
+            .bn2()
+            .mock_post_beacon_blocks_v2_ssz(ForkName::Gloas);
+        let mock_post_envelope = test_harness
+            .bn1()
+            .mock_post_beacon_execution_payload_envelope_ssz();
+
+        test_harness.publish(slot).await;
+
+        mock_post_block_1.expect(1).assert();
+        mock_post_block_2.expect(1).assert();
+        mock_post_envelope.expect(1).assert();
+    }
+
+    #[tokio::test]
+    async fn broadcast_slow_node_starts_envelope_before_slow_post_returns() {
+        let mut test_harness = TestHarness::new_broadcasting().await;
+        let slot = Slot::new(1);
+        let block = self_build_block(&test_harness.harness.spec);
+        let envelope = ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas::empty());
+
+        mock_fetch_publish(&mut test_harness, slot, &block, &envelope);
+        let mock_fast_block = test_harness
+            .bn1()
+            .mock_post_beacon_blocks_v2_ssz(ForkName::Gloas);
+        let mock_slow_block = test_harness
+            .bn2()
+            .mock_post_beacon_blocks_v2_ssz_with_delay(ForkName::Gloas, Duration::from_millis(400));
+        let mock_post_envelope = test_harness
+            .bn1()
+            .mock_post_beacon_execution_payload_envelope_ssz();
+
+        let service = test_harness.service.clone();
+        let validator_pubkey = test_harness.harness.pubkeys[0];
+        let publish = tokio::spawn(async move {
+            service
+                .get_validator_block_and_publish_block(slot, validator_pubkey, None)
+                .await
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !mock_post_envelope.matched() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert!(
+            mock_post_envelope.matched(),
+            "envelope publish should start before the slow block post returns"
+        );
+        assert!(
+            test_harness
+                .harness
+                .mock_beacon_node_2
+                .received_full_blocks
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "slow block post should still be in flight when the envelope is published"
+        );
+
+        let result = publish.await.expect("publish task should join");
+        assert!(
+            result.is_ok(),
+            "Block production failed: {:?}",
+            result.err()
+        );
+        mock_fast_block.expect(1).assert();
+        mock_slow_block.expect(1).assert();
+        mock_post_envelope.expect(1).assert();
+        assert_eq!(
+            test_harness
+                .harness
+                .mock_beacon_node_2
+                .received_full_blocks
+                .lock()
+                .unwrap()
+                .len(),
+            1,
+            "remaining block post should complete before publish returns"
+        );
+    }
+
+    #[tokio::test]
+    async fn broadcast_all_block_posts_fail_skips_envelope() {
+        let mut test_harness = TestHarness::new_broadcasting().await;
+        let slot = Slot::new(1);
+        let block = self_build_block(&test_harness.harness.spec);
+        let envelope = ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas::empty());
+
+        mock_fetch_publish(&mut test_harness, slot, &block, &envelope);
+        let mock_post_block_1 = test_harness.bn1().mock_post_beacon_blocks_v2_ssz_error();
+        let mock_post_block_2 = test_harness.bn2().mock_post_beacon_blocks_v2_ssz_error();
+        let mock_post_envelope = test_harness
+            .bn1()
+            .mock_post_beacon_execution_payload_envelope_ssz();
+
+        let result = test_harness
+            .service
+            .clone()
+            .get_validator_block_and_publish_block(slot, test_harness.harness.pubkeys[0], None)
+            .await;
+
+        assert!(
+            result.is_err(),
+            "every failed block post should fail publish"
+        );
+        mock_post_block_1.expect(1).assert();
+        mock_post_block_2.expect(1).assert();
+        mock_post_envelope.expect(0).assert();
+        assert!(
+            test_harness
+                .harness
+                .mock_beacon_node_1
+                .execution_payload_envelope
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "envelope should be skipped when no block post succeeds"
+        );
+    }
+
+    #[tokio::test]
+    async fn broadcast_proposer_partial_success_does_not_republish_to_beacon_nodes() {
+        let mut proposer_node_1 = MockBeaconNode::<Spec>::new().await;
+        let mut proposer_node_2 = MockBeaconNode::<Spec>::new().await;
+        let mut test_harness = TestHarness::new_broadcasting_with_proposer_nodes(vec![
+            &proposer_node_1,
+            &proposer_node_2,
+        ])
+        .await;
+        let slot = Slot::new(1);
+        let block = self_build_block(&test_harness.harness.spec);
+        let envelope = ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas::empty());
+
+        mock_fetch_publish(&mut test_harness, slot, &block, &envelope);
+        let mock_proposer_fail = proposer_node_1.mock_post_beacon_blocks_v2_ssz_error();
+        let mock_proposer_ok = proposer_node_2.mock_post_beacon_blocks_v2_ssz(ForkName::Gloas);
+        let mock_beacon_post_1 = test_harness
+            .bn1()
+            .mock_post_beacon_blocks_v2_ssz(ForkName::Gloas);
+        let mock_beacon_post_2 = test_harness
+            .bn2()
+            .mock_post_beacon_blocks_v2_ssz(ForkName::Gloas);
+        let mock_post_envelope = test_harness
+            .bn1()
+            .mock_post_beacon_execution_payload_envelope_ssz();
+
+        test_harness.publish(slot).await;
+
+        mock_proposer_fail.expect(1).assert();
+        mock_proposer_ok.expect(1).assert();
+        mock_beacon_post_1.expect(0).assert();
+        mock_beacon_post_2.expect(0).assert();
+        mock_post_envelope.expect(1).assert();
+    }
+
+    #[tokio::test]
+    async fn broadcast_all_proposer_posts_fail_falls_back_to_beacon_nodes() {
+        let mut proposer_node_1 = MockBeaconNode::<Spec>::new().await;
+        let mut proposer_node_2 = MockBeaconNode::<Spec>::new().await;
+        let mut test_harness = TestHarness::new_broadcasting_with_proposer_nodes(vec![
+            &proposer_node_1,
+            &proposer_node_2,
+        ])
+        .await;
+        let slot = Slot::new(1);
+        let block = self_build_block(&test_harness.harness.spec);
+        let envelope = ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas::empty());
+
+        mock_fetch_publish(&mut test_harness, slot, &block, &envelope);
+        let mock_proposer_fail_1 = proposer_node_1.mock_post_beacon_blocks_v2_ssz_error();
+        let mock_proposer_fail_2 = proposer_node_2.mock_post_beacon_blocks_v2_ssz_error();
+        let mock_beacon_post_1 = test_harness
+            .bn1()
+            .mock_post_beacon_blocks_v2_ssz(ForkName::Gloas);
+        let mock_beacon_post_2 = test_harness
+            .bn2()
+            .mock_post_beacon_blocks_v2_ssz(ForkName::Gloas);
+        let mock_post_envelope = test_harness
+            .bn1()
+            .mock_post_beacon_execution_payload_envelope_ssz();
+
+        test_harness.publish(slot).await;
+
+        mock_proposer_fail_1.expect(1).assert();
+        mock_proposer_fail_2.expect(1).assert();
+        mock_beacon_post_1.expect(1).assert();
+        mock_beacon_post_2.expect(1).assert();
+        mock_post_envelope.expect(1).assert();
+    }
+
+    #[tokio::test]
+    async fn broadcast_fetch_envelope_falls_back_to_second_node() {
+        let mut test_harness = TestHarness::new_broadcasting().await;
+        let slot = Slot::new(1);
+        let block = self_build_block(&test_harness.harness.spec);
+        let envelope = ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas::empty());
+
+        mock_fetch_publish(&mut test_harness, slot, &block, &envelope);
+        test_harness
+            .bn1()
+            .mock_post_beacon_blocks_v2_ssz(ForkName::Gloas);
+        test_harness
+            .bn2()
+            .mock_post_beacon_blocks_v2_ssz(ForkName::Gloas);
+        let mock_post_envelope_1 = test_harness
+            .bn1()
+            .mock_post_beacon_execution_payload_envelope_ssz_error();
+        let mock_post_envelope_2 = test_harness
+            .bn2()
+            .mock_post_beacon_execution_payload_envelope_ssz();
+
+        test_harness.publish(slot).await;
+
+        mock_post_envelope_1.expect(1).assert();
+        mock_post_envelope_2.expect(1).assert();
+        assert_eq!(
+            test_harness
+                .harness
+                .mock_beacon_node_2
+                .execution_payload_envelope
+                .lock()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_envelope_retries_after_block_posts_finish() {
+        let mut test_harness = TestHarness::new_broadcasting().await;
+        let slot = Slot::new(1);
+        let block = self_build_block(&test_harness.harness.spec);
+        let envelope = ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas::empty());
+
+        mock_fetch_publish(&mut test_harness, slot, &block, &envelope);
+        test_harness
+            .bn1()
+            .mock_post_beacon_blocks_v2_ssz(ForkName::Gloas);
+        test_harness
+            .bn2()
+            .mock_post_beacon_blocks_v2_ssz(ForkName::Gloas);
+        // `first_success` makes two passes, so the first publish attempt fails on both nodes.
+        let mock_post_envelope_1 = test_harness
+            .bn1()
+            .mock_post_beacon_execution_payload_envelope_ssz_fail_first(2);
+        let mock_post_envelope_2 = test_harness
+            .bn2()
+            .mock_post_beacon_execution_payload_envelope_ssz_error();
+
+        test_harness.publish(slot).await;
+
+        mock_post_envelope_1.expect(3).assert();
+        mock_post_envelope_2.expect(2).assert();
+        assert_eq!(
+            test_harness
+                .harness
+                .mock_beacon_node_1
+                .execution_payload_envelope
+                .lock()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            test_harness
+                .harness
+                .mock_beacon_node_2
+                .execution_payload_envelope
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn local_broadcast_envelope_partial_success() {
+        let mut test_harness = TestHarness::new_broadcasting_stateless().await;
+        let slot = Slot::new(1);
+        let block = self_build_block(&test_harness.harness.spec);
+        let contents = local_contents(&block);
+
+        test_harness.bn1().mock_post_validator_blocks_v4_ssz(
+            &ProduceBlockV4Response::BlockAndEnvelope(contents.clone()),
+            true,
+            ForkName::Gloas,
+            slot,
+        );
+        test_harness
+            .bn1()
+            .mock_post_beacon_blocks_v2_ssz(ForkName::Gloas);
+        test_harness
+            .bn2()
+            .mock_post_beacon_blocks_v2_ssz(ForkName::Gloas);
+        let mock_post_contents_1 = test_harness
+            .bn1()
+            .mock_post_beacon_execution_payload_envelope_contents_ssz();
+        let mock_post_contents_2 = test_harness
+            .bn2()
+            .mock_post_beacon_execution_payload_envelope_contents_ssz_error();
+
+        test_harness.publish(slot).await;
+
+        mock_post_contents_1.expect(1).assert();
+        mock_post_contents_2.expect(1).assert();
+        assert_published_contents(&test_harness.harness.mock_beacon_node_1, &contents);
+    }
+
+    #[tokio::test]
+    async fn default_path_without_broadcast_does_not_retry_failed_envelope() {
+        let mut test_harness = TestHarness::new_with_validators(1).await;
+        let slot = Slot::new(1);
+        let block = self_build_block(&test_harness.harness.spec);
+        let envelope = ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas::empty());
+
+        mock_fetch_publish(&mut test_harness, slot, &block, &envelope);
+        let mock_post_block = test_harness
+            .bn1()
+            .mock_post_beacon_blocks_v2_ssz(ForkName::Gloas);
+        let mock_post_envelope = test_harness
+            .bn1()
+            .mock_post_beacon_execution_payload_envelope_ssz_error();
+
+        let result = test_harness
+            .service
+            .clone()
+            .get_validator_block_and_publish_block(slot, test_harness.harness.pubkeys[0], None)
+            .await;
+
+        assert!(
+            result.is_err(),
+            "failed envelope publish should fail the proposal"
+        );
+        mock_post_block.expect(1).assert();
+        // `first_success` makes two passes. With no remaining block posts, there is no extra retry.
+        mock_post_envelope.expect(2).assert();
     }
 }
