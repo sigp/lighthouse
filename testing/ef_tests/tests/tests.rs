@@ -804,7 +804,7 @@ mod ssz_static {
         #[test]
         fn proposer_slashings() {
             SszLimitHandler::<
-                Limited<ProposerSlashing, <Spec as EthSpec>::MaxProposerSlashings>,
+                Limited<ProposerSlashingBase, <Spec as EthSpec>::MaxProposerSlashings>,
                 Spec,
             >::new("ProposerSlashings")
             .run();
