@@ -202,7 +202,7 @@ fn assigned_slot(
 mod tests {
     use super::*;
     use state_processing::{GloasVerificationContext, per_slot_processing};
-    use types::{Spec, Validator};
+    use types::{Spec, ValidatorBase};
 
     type E = Spec;
 
@@ -212,7 +212,7 @@ mod tests {
         for _ in 0..n {
             state
                 .validators_mut()
-                .push(Validator {
+                .push(ValidatorBase {
                     effective_balance: spec.max_effective_balance,
                     activation_epoch: Epoch::new(0),
                     exit_epoch: spec.far_future_epoch,

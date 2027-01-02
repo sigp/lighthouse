@@ -5,7 +5,7 @@ use ssz::Encode;
 use std::hint::black_box;
 use std::sync::Arc;
 use types::{
-    BeaconState, Epoch, Eth1Data, EthSpec, Hash256, Spec, Validator,
+    BeaconState, Epoch, Eth1Data, EthSpec, Hash256, Spec, ValidatorBase,
     test_utils::generate_deterministic_keypair,
 };
 
@@ -26,10 +26,10 @@ fn get_state<E: EthSpec>(validator_count: usize) -> BeaconState<E> {
             .expect("should add balance");
     }
 
-    let validators: Vec<Validator> = (0..validator_count)
+    let validators: Vec<ValidatorBase> = (0..validator_count)
         .collect::<Vec<_>>()
         .par_iter()
-        .map(|&i| Validator {
+        .map(|&i| ValidatorBase {
             pubkey: generate_deterministic_keypair(i).pk.compress(),
             withdrawal_credentials: Hash256::from_low_u64_le(i as u64),
             effective_balance: spec.max_effective_balance,
@@ -151,7 +151,7 @@ fn all_benches(c: &mut Criterion) {
                     for _ in 0..16 {
                         state
                             .validators_mut()
-                            .push(Validator::default())
+                            .push(ValidatorBase::default())
                             .expect("should push validator");
                         state
                             .balances_mut()

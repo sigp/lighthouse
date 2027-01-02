@@ -222,7 +222,7 @@ type_name!(SyncCommitteeMessage);
 type_name!(SyncAggregatorSelectionData);
 type_name_generic!(SyncAggregate);
 type_name_generic!(SyncCommittee);
-type_name!(Validator);
+type_name!(ValidatorBase, "Validator");
 type_name!(VoluntaryExit);
 type_name!(Withdrawal);
 type_name!(BlsToExecutionChange, "BLSToExecutionChange");

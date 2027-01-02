@@ -12,7 +12,7 @@ use std::str::FromStr;
 use std::sync::LazyLock;
 use superstruct::superstruct;
 use types::state::HistoricalSummary;
-use types::{BeaconState, ChainSpec, Epoch, EthSpec, Hash256, Slot, Validator};
+use types::{BeaconState, ChainSpec, Epoch, EthSpec, Hash256, Slot, ValidatorBase};
 
 static EMPTY_PUBKEY: LazyLock<PublicKeyBytes> = LazyLock::new(PublicKeyBytes::empty);
 
@@ -99,7 +99,7 @@ pub struct HDiffBuffer {
     state: Vec<u8>,
     balances: Vec<u64>,
     inactivity_scores: Vec<u64>,
-    validators: Vec<Validator>,
+    validators: Vec<ValidatorBase>,
     historical_roots: Vec<Hash256>,
     historical_summaries: Vec<HistoricalSummary>,
 }
@@ -243,7 +243,7 @@ impl HDiffBuffer {
         self.state.len()
             + self.balances.len() * std::mem::size_of::<u64>()
             + self.inactivity_scores.len() * std::mem::size_of::<u64>()
-            + self.validators.len() * std::mem::size_of::<Validator>()
+            + self.validators.len() * std::mem::size_of::<ValidatorBase>()
             + self.historical_roots.len() * std::mem::size_of::<Hash256>()
             + self.historical_summaries.len() * std::mem::size_of::<HistoricalSummary>()
     }
@@ -437,8 +437,8 @@ impl CompressedU64Diff {
 
 impl ValidatorsDiff {
     pub fn compute(
-        xs: &[Validator],
-        ys: &[Validator],
+        xs: &[ValidatorBase],
+        ys: &[ValidatorBase],
         config: &StoreConfig,
     ) -> Result<Self, Error> {
         if xs.len() > ys.len() {
@@ -456,7 +456,7 @@ impl ValidatorsDiff {
                         let pubkey_changed = y.pubkey != x.pubkey;
                         // Note: If researchers attempt to change the Validator container, go quickly to
                         // All Core Devs and push hard to add another List in the BeaconState instead.
-                        Validator {
+                        ValidatorBase {
                             // The pubkey can be changed on index re-use
                             pubkey: if pubkey_changed {
                                 y.pubkey
@@ -531,7 +531,7 @@ impl ValidatorsDiff {
         })
     }
 
-    pub fn apply(&self, xs: &mut Vec<Validator>, config: &StoreConfig) -> Result<(), Error> {
+    pub fn apply(&self, xs: &mut Vec<ValidatorBase>, config: &StoreConfig) -> Result<(), Error> {
         let validator_diff_bytes = config
             .decompress_bytes(&self.bytes)
             .map_err(Error::Compression)?;
@@ -591,7 +591,7 @@ impl ValidatorsDiff {
 #[derive(Debug, Encode, Decode)]
 struct ValidatorDiffEntry {
     index: u64,
-    validator_diff: Validator,
+    validator_diff: ValidatorBase,
 }
 
 impl<T: Decode + Encode + Copy> AppendOnlyDiff<T> {
@@ -930,12 +930,12 @@ mod tests {
         assert_eq!(xs_out, ys);
     }
 
-    fn rand_validator(mut rng: impl Rng) -> Validator {
+    fn rand_validator(mut rng: impl Rng) -> ValidatorBase {
         let mut pubkey = [0u8; 48];
         rng.fill_bytes(&mut pubkey);
         let withdrawal_credentials: [u8; 32] = rng.random();
 
-        Validator {
+        ValidatorBase {
             pubkey: PublicKeyBytes::from_ssz_bytes(&pubkey).unwrap(),
             withdrawal_credentials: withdrawal_credentials.into(),
             slashed: false,

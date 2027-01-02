@@ -6,7 +6,7 @@ use store::{
     StoreConfig,
     hdiff::{HDiff, HDiffBuffer},
 };
-use types::{BeaconState, Epoch, Eth1Data, EthSpec, Spec as E, Validator};
+use types::{BeaconState, Epoch, Eth1Data, EthSpec, Spec as E, ValidatorBase};
 
 pub fn all_benches(c: &mut Criterion) {
     let spec = E::default_spec();
@@ -77,12 +77,12 @@ fn bench_against_states(
     });
 }
 
-fn rand_validator(mut rng: impl Rng) -> Validator {
+fn rand_validator(mut rng: impl Rng) -> ValidatorBase {
     let mut pubkey = [0u8; 48];
     rng.fill_bytes(&mut pubkey);
     let withdrawal_credentials: [u8; 32] = rng.random();
 
-    Validator {
+    ValidatorBase {
         pubkey: PublicKeyBytes::from_ssz_bytes(&pubkey).unwrap(),
         withdrawal_credentials: withdrawal_credentials.into(),
         slashed: false,

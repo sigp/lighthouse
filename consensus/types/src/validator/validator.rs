@@ -3,11 +3,13 @@ use context_deserialize::context_deserialize;
 use fixed_bytes::FixedBytesExtended;
 use serde::{Deserialize, Serialize};
 use ssz_derive::{Decode, Encode};
+use superstruct::superstruct;
 use tree_hash_derive::TreeHash;
+use xmss::XmssPublicKey;
 
 use crate::{
     attestation::Checkpoint,
-    core::{Address, ChainSpec, Epoch, EthSpec, Hash256},
+    core::{Address, Bytes40, ChainSpec, Epoch, EthSpec, Hash256},
     fork::ForkName,
     state::BeaconState,
 };
@@ -15,22 +17,75 @@ use crate::{
 /// Information about a `BeaconChain` validator.
 ///
 /// Spec v0.12.1
-#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode, TreeHash)]
-#[context_deserialize(ForkName)]
+#[superstruct(
+    variants(Base, Izar),
+    variant_attributes(
+        derive(
+            Debug,
+            Clone,
+            PartialEq,
+            Eq,
+            Serialize,
+            Deserialize,
+            Encode,
+            Decode,
+            TreeHash
+        ),
+        context_deserialize(ForkName),
+        cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary)),
+    ),
+    specific_variant_attributes(Izar(tree_hash(
+        struct_behaviour = "progressive_container",
+        active_fields(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+    )))
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, TreeHash)]
+#[serde(untagged)]
+#[tree_hash(enum_behaviour = "transparent")]
+#[ssz(enum_behaviour = "transparent")]
 pub struct Validator {
+    #[superstruct(only(Izar))]
+    #[serde(with = "serde_utils::quoted_u8")]
+    pub version: u8,
+    #[superstruct(only(Base), partial_getter(rename = "pubkey_base"))]
     pub pubkey: PublicKeyBytes,
+    #[superstruct(only(Base))]
     pub withdrawal_credentials: Hash256,
+    #[superstruct(only(Izar), partial_getter(rename = "pubkey_izar"))]
+    pub pubkey: XmssPublicKey,
+    #[superstruct(only(Izar))]
+    pub vrf_root: Bytes40,
+    #[superstruct(only(Izar))]
+    pub execution_address: Address,
+    #[superstruct(only(Izar))]
     #[serde(with = "serde_utils::quoted_u64")]
+    pub max_effective_balance: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    #[superstruct(getter(copy))]
     pub effective_balance: u64,
+    #[superstruct(getter(copy))]
     pub slashed: bool,
+    #[superstruct(getter(copy))]
     pub activation_eligibility_epoch: Epoch,
+    #[superstruct(getter(copy))]
     pub activation_epoch: Epoch,
+    #[superstruct(getter(copy))]
     pub exit_epoch: Epoch,
+    #[superstruct(getter(copy))]
     pub withdrawable_epoch: Epoch,
 }
 
-impl Validator {
+impl ValidatorRef<'_> {
+    pub fn is_active_at(&self, epoch: Epoch) -> bool {
+        self.activation_epoch() <= epoch && epoch < self.exit_epoch()
+    }
+
+    pub fn is_slashable_at(&self, epoch: Epoch) -> bool {
+        !self.slashed() && self.activation_epoch() <= epoch && epoch < self.withdrawable_epoch()
+    }
+}
+
+impl ValidatorBase {
     #[allow(clippy::arithmetic_side_effects)]
     pub fn from_deposit(
         pubkey: PublicKeyBytes,
@@ -39,7 +94,7 @@ impl Validator {
         fork_name: ForkName,
         spec: &ChainSpec,
     ) -> Self {
-        let mut validator = Validator {
+        let mut validator = ValidatorBase {
             pubkey,
             withdrawal_credentials,
             activation_eligibility_epoch: spec.far_future_epoch,
@@ -62,12 +117,12 @@ impl Validator {
 
     /// Returns `true` if the validator is considered active at some epoch.
     pub fn is_active_at(&self, epoch: Epoch) -> bool {
-        self.activation_epoch <= epoch && epoch < self.exit_epoch
+        ValidatorRef::Base(self).is_active_at(epoch)
     }
 
     /// Returns `true` if the validator is slashable at some epoch.
     pub fn is_slashable_at(&self, epoch: Epoch) -> bool {
-        !self.slashed && self.activation_epoch <= epoch && epoch < self.withdrawable_epoch
+        ValidatorRef::Base(self).is_slashable_at(epoch)
     }
 
     /// Returns `true` if the validator is considered exited at some epoch.
@@ -288,7 +343,7 @@ impl Validator {
     }
 }
 
-impl Default for Validator {
+impl Default for ValidatorBase {
     /// Yields a "default" `Validator`. Primarily used for testing.
     fn default() -> Self {
         Self {
@@ -329,7 +384,7 @@ mod tests {
 
     #[test]
     fn default() {
-        let v = Validator::default();
+        let v = ValidatorBase::default();
 
         let epoch = Epoch::new(0);
 
@@ -343,9 +398,9 @@ mod tests {
     fn is_active_at() {
         let epoch = Epoch::new(10);
 
-        let v = Validator {
+        let v = ValidatorBase {
             activation_epoch: epoch,
-            ..Validator::default()
+            ..ValidatorBase::default()
         };
 
         assert!(!v.is_active_at(epoch - 1));
@@ -357,9 +412,9 @@ mod tests {
     fn is_exited_at() {
         let epoch = Epoch::new(10);
 
-        let v = Validator {
+        let v = ValidatorBase {
             exit_epoch: epoch,
-            ..Validator::default()
+            ..ValidatorBase::default()
         };
 
         assert!(!v.is_exited_at(epoch - 1));
@@ -371,9 +426,9 @@ mod tests {
     fn is_withdrawable_at() {
         let epoch = Epoch::new(10);
 
-        let v = Validator {
+        let v = ValidatorBase {
             withdrawable_epoch: epoch,
-            ..Validator::default()
+            ..ValidatorBase::default()
         };
 
         assert!(!v.is_withdrawable_at(epoch - 1));
@@ -381,5 +436,10 @@ mod tests {
         assert!(v.is_withdrawable_at(epoch + 1));
     }
 
-    ssz_and_tree_hash_tests!(Validator);
+    ssz_and_tree_hash_tests!(ValidatorBase);
+
+    mod izar {
+        use super::*;
+        ssz_and_tree_hash_tests!(ValidatorIzar);
+    }
 }

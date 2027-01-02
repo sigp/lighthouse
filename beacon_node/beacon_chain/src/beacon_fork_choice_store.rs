@@ -410,7 +410,7 @@ pub struct PersistedForkChoiceStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use types::{Spec, Validator};
+    use types::{Spec, ValidatorBase};
 
     type E = Spec;
 
@@ -421,7 +421,7 @@ mod tests {
         for i in 0..4u64 {
             state
                 .validators_mut()
-                .push(Validator {
+                .push(ValidatorBase {
                     effective_balance: 32_000_000_000,
                     slashed: i == 1,
                     activation_epoch: Epoch::new(0),

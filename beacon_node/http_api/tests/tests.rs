@@ -901,7 +901,7 @@ impl ApiTester {
         for state_id in self.interesting_state_ids() {
             for validator_indices in self.interesting_validator_indices() {
                 let state_opt = state_id.state(&self.chain).ok();
-                let validators: Vec<Validator> = match state_opt.as_ref() {
+                let validators: Vec<ValidatorBase> = match state_opt.as_ref() {
                     Some((state, _execution_optimistic, _finalized)) => state.validators().to_vec(),
                     None => vec![],
                 };
@@ -995,7 +995,7 @@ impl ApiTester {
     pub async fn test_beacon_states_validator_balances_ssz(self) -> Self {
         for state_id in self.interesting_state_ids() {
             let state_opt = state_id.state(&self.chain).ok();
-            let validators: Vec<Validator> = match state_opt.as_ref() {
+            let validators: Vec<ValidatorBase> = match state_opt.as_ref() {
                 Some((state, _, _)) => state.validators().to_vec(),
                 None => vec![],
             };
@@ -1136,7 +1136,7 @@ impl ApiTester {
         for state_id in self.interesting_state_ids() {
             for validator_indices in self.interesting_validator_indices() {
                 let state_opt = state_id.state(&self.chain).ok();
-                let validators: Vec<Validator> = match state_opt.as_ref() {
+                let validators: Vec<ValidatorBase> = match state_opt.as_ref() {
                     Some((state, _execution_optimistic, _finalized)) => state.validators().to_vec(),
                     None => vec![],
                 };
@@ -1216,7 +1216,7 @@ impl ApiTester {
             for validator_indices in self.interesting_validator_indices() {
                 let state_opt = state_id.state(&self.chain).ok();
 
-                let validators: Vec<Validator> = match state_opt.as_ref() {
+                let validators: Vec<ValidatorBase> = match state_opt.as_ref() {
                     Some((state, _, _)) => state.validators().to_vec(),
                     None => vec![],
                 };
@@ -1310,7 +1310,7 @@ impl ApiTester {
                         .state(&self.chain)
                         .ok()
                         .map(|(state, _execution_optimistic, _finalized)| state);
-                    let validators: Vec<Validator> = match state_opt.as_ref() {
+                    let validators: Vec<ValidatorBase> = match state_opt.as_ref() {
                         Some(state) => state.validators().to_vec(),
                         None => vec![],
                     };

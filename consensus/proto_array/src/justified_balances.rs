@@ -76,7 +76,7 @@ impl JustifiedBalances {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use types::{ChainSpec, Epoch, Spec, Validator};
+    use types::{ChainSpec, Epoch, Spec, ValidatorBase};
 
     type E = Spec;
 
@@ -89,7 +89,7 @@ mod tests {
     ) {
         state
             .validators_mut()
-            .push(Validator {
+            .push(ValidatorBase {
                 effective_balance,
                 slashed,
                 activation_epoch,

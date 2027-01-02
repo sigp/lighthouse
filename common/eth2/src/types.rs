@@ -357,7 +357,7 @@ pub struct ValidatorData {
     #[serde(with = "serde_utils::quoted_u64")]
     pub balance: u64,
     pub status: ValidatorStatus,
-    pub validator: Validator,
+    pub validator: ValidatorBase,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
@@ -435,7 +435,11 @@ pub enum ValidatorStatus {
 }
 
 impl ValidatorStatus {
-    pub fn from_validator(validator: &Validator, epoch: Epoch, far_future_epoch: Epoch) -> Self {
+    pub fn from_validator(
+        validator: &ValidatorBase,
+        epoch: Epoch,
+        far_future_epoch: Epoch,
+    ) -> Self {
         if validator.is_withdrawable_at(epoch) {
             if validator.effective_balance == 0 {
                 ValidatorStatus::WithdrawalDone

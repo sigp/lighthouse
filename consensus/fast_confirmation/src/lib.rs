@@ -1606,8 +1606,8 @@ mod tests {
     }
 
     /// An active validator with the maximum effective balance.
-    fn active_validator(spec: &ChainSpec, slashed: bool) -> types::Validator {
-        types::Validator {
+    fn active_validator(spec: &ChainSpec, slashed: bool) -> types::ValidatorBase {
+        types::ValidatorBase {
             effective_balance: spec.max_effective_balance,
             slashed,
             activation_epoch: Epoch::new(0),
@@ -1619,7 +1619,7 @@ mod tests {
 
     /// A genesis state holding `validators`, without committee caches.
     fn state_with_validators(
-        validators: Vec<types::Validator>,
+        validators: Vec<types::ValidatorBase>,
         spec: &ChainSpec,
     ) -> BeaconState<E> {
         let mut state: BeaconState<E> = BeaconState::new(0, Default::default(), spec);
@@ -1775,7 +1775,7 @@ mod tests {
     fn balance_source_totals_floored_at_effective_balance_increment() {
         let spec = E::default_spec();
 
-        let inactive_validator = types::Validator {
+        let inactive_validator = types::ValidatorBase {
             activation_epoch: spec.far_future_epoch,
             ..active_validator(&spec, false)
         };
@@ -1813,7 +1813,7 @@ mod tests {
         let spec = E::default_spec();
         let mut state: BeaconState<E> = BeaconState::new(0, Default::default(), &spec);
         for _ in 0..32 {
-            let validator = types::Validator {
+            let validator = types::ValidatorBase {
                 effective_balance: spec.max_effective_balance,
                 activation_epoch: Epoch::new(0),
                 exit_epoch: spec.far_future_epoch,
