@@ -1,10 +1,10 @@
-//! The secrets of a post-quantum validator, as specified by ERC-8517.
+//! The secrets of a post-quantum validator or builder, as specified by ERC-8517.
 
 use crate::derived_key::hkdf_expand;
 use ring::hkdf::{HKDF_SHA256, Prk};
 use zeroize::{Zeroize, Zeroizing};
 
-/// The secret of one validator on one network.
+/// The secret of one generation of the keys of a validator or builder on one network.
 #[derive(Zeroize)]
 #[zeroize(drop)]
 pub struct PqAccountSeed([u8; 32]);

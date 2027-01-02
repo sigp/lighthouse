@@ -18,8 +18,10 @@ use url::Url;
 use web3signer::{ForkInfo, MessageType, SigningRequest, SigningResponse};
 
 pub use web3signer::Web3SignerObject;
+pub use xmss_signing_method::XmssSigningMethod;
 
 mod web3signer;
+mod xmss_signing_method;
 
 #[derive(Debug, PartialEq)]
 pub enum Error {

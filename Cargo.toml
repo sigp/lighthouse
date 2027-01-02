@@ -146,6 +146,7 @@ eip_3076 = { path = "common/eip_3076" }
 either = "1.9"
 enr = { version = "0.14.0", features = ["ed25519"] }
 environment = { path = "lighthouse/environment" }
+eth-xmss-vrf = { version = "=0.8.0", default-features = false, features = ["std"] }
 eth2 = { path = "common/eth2" }
 eth2_config = { path = "common/eth2_config" }
 eth2_key_derivation = { path = "crypto/eth2_key_derivation" }
@@ -176,8 +177,6 @@ initialized_validators = { path = "validator_client/initialized_validators" }
 int_to_bytes = { path = "consensus/int_to_bytes" }
 itertools = "0.14"
 kzg = { path = "crypto/kzg" }
-# leanVM bindings-v0.26.0
-lean_xmss = { git = "https://github.com/leanEthereum/leanVM", rev = "5693a0f899bf77f02e59c567e88c8ac22302555a" }
 libp2p = { git = "https://github.com/libp2p/rust-libp2p", rev = "9eb8691cd760418305baab4d87c8f4e23573222f", default-features = false, features = ["identify", "yamux", "noise", "dns", "tcp", "tokio", "secp256k1", "macros", "metrics", "quic", "upnp", "gossipsub", "gossipsub-partial-messages"] }
 libp2p-mplex = { git = "https://github.com/libp2p/rust-libp2p", rev = "9eb8691cd760418305baab4d87c8f4e23573222f" }
 lighthouse_network = { path = "beacon_node/lighthouse_network" }
@@ -291,10 +290,10 @@ zip = { version = "9.0", default-features = false, features = ["deflate"] }
 zstd = "0.14"
 
 # Keep key generation and signing practical in debug builds and tests.
-[profile.dev.package.keccak256]
+[profile.dev.package.eth-xmss-vrf]
 opt-level = 3
 
-[profile.dev.package.lean_xmss]
+[profile.dev.package.keccak]
 opt-level = 3
 
 [profile.maxperf]

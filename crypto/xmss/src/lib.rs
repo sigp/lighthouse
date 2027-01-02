@@ -7,8 +7,8 @@
 //! For SSZ and tree hashing, public keys and signatures are fixed byte vectors of 40
 //! and 2264 bytes respectively. A signature carries its own big-endian leaf index.
 
-pub use lean_xmss::LeafIndex;
-use lean_xmss::{LeanXmssExpandedSecretKey, LeanXmssPublicKey, LeanXmssSignature};
+pub use eth_xmss_vrf::xmss::LeafIndex;
+use eth_xmss_vrf::xmss::{self, PublicKey, SecretKey, Signature};
 use serde::de::{Deserialize, Deserializer};
 use serde::ser::{Serialize, Serializer};
 use ssz_derive::{Decode, Encode};
@@ -18,13 +18,13 @@ use std::str::FromStr;
 use tree_hash::{Hash256, PackedEncoding, TreeHash, TreeHashType};
 
 /// Length of a serialized public key (public parameter followed by Merkle root).
-pub const XMSS_PUBLIC_KEY_BYTES_LEN: usize = lean_xmss::PUB_KEY_SIZE;
+pub const XMSS_PUBLIC_KEY_BYTES_LEN: usize = xmss::PUBLIC_KEY_LEN;
 /// Length of a signature, including its leaf index.
-pub const XMSS_SIGNATURE_BYTES_LEN: usize = lean_xmss::SIG_SIZE;
+pub const XMSS_SIGNATURE_BYTES_LEN: usize = xmss::SIGNATURE_LEN;
 /// Length of a secret key seed.
-pub const XMSS_SECRET_KEY_BYTES_LEN: usize = lean_xmss::SECRET_KEY_LEN;
+pub const XMSS_SECRET_KEY_BYTES_LEN: usize = xmss::SEED_LEN;
 /// Length of a signed message.
-pub const XMSS_MESSAGE_BYTES_LEN: usize = lean_xmss::MESSAGE_LEN;
+pub const XMSS_MESSAGE_BYTES_LEN: usize = xmss::MESSAGE_LEN;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -173,26 +173,26 @@ impl_bytes_traits!(XmssSignature, XMSS_SIGNATURE_BYTES_LEN);
 impl XmssSignature {
     /// The leaf index claimed by this signature.
     pub fn leaf_index(&self) -> LeafIndex {
-        LeanXmssSignature::from_bytes(&self.0).leaf_index()
+        Signature::from(self.0).leaf_index()
     }
 }
 
 /// A seed expanded for signing. Deliberately neither `Clone` nor serializable.
-pub struct XmssSecretKey(LeanXmssExpandedSecretKey);
+pub struct XmssSecretKey(SecretKey);
 
 impl XmssSecretKey {
     /// Builds a key with leaves `0..2^log2_leaves`. A full key has `log2_leaves = 32`, the
     /// maximum. Never use one seed with two values of `log2_leaves`.
     ///
-    /// This hashes every one-time key and can take hours for a full key.
+    /// This hashes every one-time key on all CPUs and can take hours for a full key.
     /// Run it off the async executor and save the public tree cache for future use.
     pub fn from_seed_pruned(
         seed: &[u8; XMSS_SECRET_KEY_BYTES_LEN],
         log2_leaves: u32,
     ) -> Result<Self, Error> {
-        LeanXmssExpandedSecretKey::pruned(seed, log2_leaves)
+        SecretKey::from_seed(seed, log2_leaves)
             .map(Self)
-            .ok_or(Error::TooManyLeaves(log2_leaves))
+            .map_err(|_| Error::TooManyLeaves(log2_leaves))
     }
 
     /// Reloads a key from its seed and public tree cache. Returns `None` on mismatch.
@@ -204,8 +204,9 @@ impl XmssSecretKey {
         public_key: XmssPublicKey,
         bytes: &[u8],
     ) -> Option<Self> {
-        let public_key = LeanXmssPublicKey::from_bytes(public_key.as_bytes());
-        LeanXmssExpandedSecretKey::from_cache_bytes(seed, &public_key, bytes).map(Self)
+        SecretKey::from_cache_bytes(seed, &PublicKey::from(public_key.0), bytes)
+            .ok()
+            .map(Self)
     }
 
     /// The public leaf range and cached tree nodes. This contains no signing history.
@@ -236,9 +237,10 @@ impl XmssSecretKey {
             });
         }
         // The upstream signer can panic if it exhausts all randomizer trials.
-        std::panic::catch_unwind(|| lean_xmss::sign(&self.0, message, leaf_index))
-            .map(|signature| XmssSignature(signature.to_bytes()))
-            .map_err(|_| Error::SigningFailed)
+        match std::panic::catch_unwind(|| self.0.sign(message, leaf_index)) {
+            Ok(Ok(signature)) => Ok(XmssSignature(signature.to_bytes())),
+            Ok(Err(_)) | Err(_) => Err(Error::SigningFailed),
+        }
     }
 }
 
@@ -258,11 +260,7 @@ pub fn verify(
     message: &[u8; XMSS_MESSAGE_BYTES_LEN],
     signature: &XmssSignature,
 ) -> bool {
-    lean_xmss::verify(
-        &LeanXmssPublicKey::from_bytes(public_key.as_bytes()),
-        message,
-        &LeanXmssSignature::from_bytes(signature.as_bytes()),
-    )
+    xmss::verify_bytes(&public_key.0, message, &signature.0).is_ok()
 }
 
 #[cfg(test)]
